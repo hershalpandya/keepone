@@ -172,7 +172,7 @@ Phase 2  Analyse      find duplicate groups, see how much space is wasted
 Phase 3  Consolidate  copy one verified copy of every unique file to Master
 Phase 4  Verify       hash-check the Master against the catalog; mirror to Backup
 Phase 5  Clean up     plan → review → apply (quarantine) → wait → purge
-Phase 6  Organise     (later) sort Master into Photos/Year, Music/Artist, …
+Phase 6  Organise     sort the Master by year / school / job / album … (server-side moves)
 ```
 
 ### Phase 1 — Inventory (all read-only)
@@ -277,6 +277,130 @@ Which copy is kept is decided by, in order: source priority (Master highest),
 files not in obvious junk locations (`Trash`, `Copy of`, `(1)`, temp folders),
 shallower/shorter path, older modification time.
 
+### Phase 6 — Organise the final library (design for v0.3)
+
+Goal: the Master ends up sorted by the dimension that suits each kind of
+data, for example photos by year, music by artist and album, documents by
+school or job, and code by project.
+
+#### Principles
+
+1. **Upload first, organise in place afterwards.** Files go up as
+   `<source>/<original path>` (v0.2), then are *moved inside* the Master.
+   On Google Drive a move inside the same Drive happens on Google's side
+   (`rclone moveto`): instant, nothing re-uploaded, and it does not count
+   against the 750 GB/day limit. So we can refine the rules and re-run as
+   often as we like.
+2. **Same safety pattern as cleanup.** `keepone organize plan` writes
+   `organize.csv` (current path → proposed path → rule and reason). You
+   review and edit it, `apply` performs the moves, and `undo RUN_ID` moves
+   everything back. It never overwrites: a clash becomes `name (2).ext`.
+3. **Organise before refilling the drives.** `restore` then copies the
+   organised layout onto the wiped SSD/HDD.
+4. **Metadata belongs to the content.** Dates and tags are stored per
+   SHA-256, not per path. All copies of a photo share them, and the
+   *oldest* modification time seen on *any* copy across 20 years of drives
+   is kept as a fallback date. That is usually closer to the truth than
+   any single copy's date.
+5. **Unsure means a review folder, never a guess.** Files no rule can place
+   go to `_Review/<source>/<original path>`, keeping their old structure.
+
+#### Proposed top-level layout (to confirm with you)
+
+```
+Library/
+  Photos/{year}/{year}-{month} {event}/          camera photos, phone pictures, scans
+  Videos/Home/{year}/{year}-{month} {event}/     home videos (have camera metadata)
+  Videos/Movies/{title} ({year})/                films (recognised from the file name)
+  Videos/TV/{show}/Season {nn}/
+  Music/{album artist}/{album} ({year})/{nn} {title}
+  Documents/School/{school}/{…original sub-folders}
+  Documents/Work/{employer}/{…original sub-folders}
+  Documents/Personal/{topic}/{year}/             finance, medical, house, cars, …
+  Code/{project}/                                whole project folders, never split
+  Software/                                      installers, ISOs, drivers
+  _Review/                                       anything no rule could place
+```
+
+#### How each kind of data is recognised and placed
+
+| Kind | Detected by | Date / grouping comes from | Reuse |
+|------|-------------|----------------------------|-------|
+| Photos | extension + MIME (jpg, heic, png, raw…) | EXIF `DateTimeOriginal` → `CreateDate` → date in file name (`IMG_20120513_…`) → year in folder name → oldest mtime across copies. *Event* = original folder name unless generic (`DCIM`, `100CANON`, `Camera Roll`) | **ExifTool** (via `pyexiftool`): the reference reader that Phockup, Elodie and sortphotos all wrap |
+| Home videos | mov/mp4/avi/mts **with** camera metadata | QuickTime `CreateDate`, then same fallbacks | ExifTool |
+| Movies / TV | video **without** camera metadata, name looks like a release | title / year / season / episode parsed from the file name | **guessit** (Python) |
+| Music | mp3, m4a, flac, ogg, wma | ID3 / MP4 / Vorbis tags: album artist, album, year, track | **mutagen** for reading tags; **beets** (MusicBrainz) optionally to fix badly tagged albums before they move |
+| Documents | pdf, doc(x), xls(x), ppt(x), txt, pages… | **your rules** (below) + original folder names + oldest mtime | — |
+| Code projects | a folder containing `.git`, `setup.py`, `package.json`, `*.sln`, `pom.xml`, `Makefile`… | the whole project root moves as one unit | — |
+| Software | dmg, exe, msi, iso, pkg | — | — |
+
+#### "By school, by job": your rules file
+
+No file metadata says "this belongs to my university" or "this belongs to
+my job at X". The old folder names usually do, scattered across 20 years
+of copies. So:
+
+1. `keepone organize suggest` lists the most frequent folder names in the
+   whole catalog, with counts and examples (`UCLA` 1,204 files, `Acme
+   Corp` 310, `Resume` 45 …).
+2. You turn those into a small, readable rules file (`keepone-rules.toml`):
+
+   ```toml
+   [[rule]]
+   match = ["UCLA", "Bruin", "CS 31"]     # any path containing these words
+   to    = "Documents/School/UCLA"
+
+   [[rule]]
+   match = ["Acme", "acme-corp"]
+   to    = "Documents/Work/Acme"
+
+   [[rule]]
+   match = ["Taxes", "W-2", "1099"]
+   to    = "Documents/Personal/Finance/{year}"
+   ```
+3. `organize plan` applies the rules. The first matching rule wins, rules
+   beat the built-in type defaults, and the CSV shows which rule placed
+   each file, so a wrong rule is easy to spot.
+4. Optional later (opt-in only, because it sends content to an API):
+   Claude-assisted *suggestions* for what is left in `_Review`, using
+   file names and first-page text. These are suggestions in the CSV for you
+   to accept, never automatic moves.
+
+#### Where the metadata is read
+
+* **Local drives:** in the same pass that computes the fingerprints, so the
+  drive is read only once. ExifTool's batch mode gives about one process
+  per folder, not one per file.
+* **Cloud-only files:** only the first ~256 KB is fetched with
+  `rclone cat --head 262144` and given to ExifTool. EXIF sits at the start
+  of JPEG/HEIC files. For MP4/MOV whose metadata is at the end, fall back to
+  `--tail`. No full downloads.
+
+```mermaid
+flowchart LR
+    CAT[("catalog<br/>files + hashes")] --> META["metadata pass<br/>ExifTool · mutagen · guessit<br/>(local read or rclone cat --head)"]
+    META --> MT[("media table<br/>per SHA-256: date, camera,<br/>artist, album, title…")]
+    RULES[/"keepone-rules.toml<br/>school · job · topics"/] --> ORG
+    MT --> ORG["organize plan<br/>type → template → rules →<br/>_Review fallback"]
+    CAT --> ORG
+    ORG --> CSV[/"organize.csv<br/>old → new · rule · reason"/]
+    CSV --> YOU(("You review"))
+    YOU --> APPLY["organize apply<br/>rclone moveto (server-side)<br/>never overwrite · journal"]
+    APPLY --> MASTER[("Master<br/>Library/…")]
+    APPLY -.->|"undo RUN_ID"| MASTER
+```
+
+#### Tools considered and not used as the engine
+
+**Phockup**, **Elodie**, **sortphotos** and **PhotoSort** organise photos
+well, but they move or copy files themselves on a local disk, without our
+review CSV, undo journal, cloud server-side moves, or knowledge of all the
+other copies. We reuse what they are built on (ExifTool) and copy their
+proven fallback order: EXIF, then file name, then folder, then file date.
+For music, **beets** is excellent and stays an optional "fix tags first"
+step. **FileBot** / **tinyMediaManager** are options if the movie collection
+is large and messy.
+
 ## 6. What "duplicate" deliberately does NOT cover (yet)
 
 * The same photo re-saved, resized or with edited EXIF tags is **not** byte-identical.
@@ -319,7 +443,11 @@ and write code only for the glue none of them provide.
 | `sqlite3` (stdlib) | **Use** for the catalog: one file, zero setup, robust. (DuckDB considered; unnecessary at this scale.) |
 | `pytest` | **Use** for tests (dev dependency). |
 | `send2trash` | Not used: our same-drive quarantine is journaled and supports `undo`. |
-| `imagehash`, `exiftool`/`pyexiftool`, `mutagen`, `osxphotos` | **Later phases** (similar-photo report, organising by date/tags). |
+| `exiftool` + `pyexiftool` | **v0.3 organiser**: photo/video dates and camera metadata (the reference tool; Phockup/Elodie/sortphotos wrap it). |
+| `mutagen` | **v0.3 organiser**: music tags (artist, album, year, track). Pure Python. |
+| `guessit` | **v0.3 organiser**: movie/TV title, year, season and episode from file names. |
+| `beets` | Optional, before organising: fix bad music tags via MusicBrainz. |
+| `imagehash`, `osxphotos` | Later: similar-photo report; exporting an Apple Photos library with its albums. |
 | Existing PyPI "dupe finder" packages (dup-file-finder, fscatalog, hoardy, dedrive…) | Small/young projects, local-only or single-cloud; none matches across local + Google + OneDrive with a safety journal. |
 
 ### So what does KeepOne actually add?
@@ -459,7 +587,9 @@ stateDiagram-v2
     Analyse --> UploadToCloud: consolidate --to master
     UploadToCloud --> VerifyCloud: re-list, every hash present?
     VerifyCloud --> UploadToCloud: missing files
-    VerifyCloud --> WipeSSD: all verified (HDD still has originals)
+    VerifyCloud --> Organise: organize plan → review → apply
+    Organise --> Organise: refine rules, re-run
+    Organise --> WipeSSD: layout final (HDD still has originals)
     WipeSSD --> RefillSSD: restore --from master
     RefillSSD --> VerifySSD: restore verifies every file
     VerifySSD --> WipeHDD: cloud + SSD verified
@@ -486,8 +616,11 @@ src/keepone/
 tests/           pytest suite (uses temp folders, never real data)
 ```
 
-Dependencies: Python ≥ 3.10 standard library only (rclone is an external tool for
-cloud listing). This keeps it easy to install for the family.
+Dependencies: the core (catalog, dedupe, cloud Master, restore) stays Python ≥ 3.10
+standard library only, plus the external rclone tool. The v0.3 organiser is an
+optional extra (`pip install "keepone[organize]"` → pyexiftool, mutagen, guessit,
+plus the ExifTool program from Homebrew/apt), so people who only dedupe install
+nothing more.
 
 ## 9. Roadmap
 
@@ -499,6 +632,10 @@ cloud listing). This keeps it easy to install for the family.
   `--only` a folder) with full verification; cloud `verify`; nested sources
   (Master folder inside `gdrive:`) not double counted; Masters (priority ≥ 100)
   protected from cleanup; hashing progress with ETA.
-* v0.3: `report --html`; simple GUI (or local web page) for the family;
-  perceptual photo similarity report; Phase 6 organiser (by EXIF date / ID3
-  tags); a real-rclone smoke test against a throwaway Google Drive folder.
+* v0.3: **organiser** (Phase 6): metadata pass (ExifTool, mutagen, guessit;
+  header-only reads for cloud files), per-content media table, `organize
+  suggest`, rules file, `organize plan/apply/undo` with server-side moves;
+  a real-rclone smoke test against a throwaway Google Drive folder.
+* v0.4: `report --html`; simple GUI (or local web page) for the family;
+  perceptual photo similarity report; optional Claude-assisted suggestions
+  for `_Review`.
