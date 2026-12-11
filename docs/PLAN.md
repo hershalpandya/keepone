@@ -211,18 +211,58 @@ have a duplicate, so by default only size-colliding files are hashed. Use
 datasafe report             # wasted space per source, biggest duplicate groups
 ```
 
-### Phase 3–4 — Consolidate & verify
+### Phase 3–4 — Consolidate into the cloud Master & verify (v0.2)
 
 ```bash
-datasafe add-source master /Volumes/Master4TB --priority 100
-datasafe consolidate --to master --from ssd     # copy uniques, verify after copy
-datasafe consolidate --to master --from hdd
-datasafe hash master --all && datasafe verify master
+# the Master is a folder inside Google Drive; priority >= 100 = never cleaned up
+datasafe add-source master "gdrive:DataSafe Library" --kind rclone --priority 100
+datasafe hash ssd --all && datasafe hash hdd --all       # every file needs a fingerprint
+datasafe consolidate --from ssd --to master --dry-run    # what would be uploaded
+datasafe consolidate --from ssd --to master --max-transfer 700G
+datasafe consolidate --from hdd --to master --max-transfer 700G
+datasafe consolidate --from onedrive --to master         # cloud -> cloud, streamed
+datasafe consolidate --from gdrive --to master           # loose Google files too
+datasafe verify master                                   # re-list, compare with catalog
 ```
 
-Cloud-only files: `datasafe report --cloud-only` lists them; they are fetched
-with `rclone copy --files-from` into the Master (in batches small enough for the
-laptop's free space, or directly onto the Master drive).
+What `consolidate` does to a cloud Master:
+
+1. It re-lists the Master, so the decisions use fresh data.
+2. It uploads only content the Master does not already have. "Same content"
+   is decided by fingerprints, never by names, so a photo already uploaded
+   from the SSD is skipped when it is found again on the HDD under another
+   name. The upload keeps the folder layout as
+   `<Master>/<source name>/<original path>`.
+3. It **never overwrites**. If a different file already has that name, the
+   new file is uploaded as `name (2).ext`.
+4. It re-lists the Master and checks that every upload has the right size
+   and fingerprints. OneDrive → Google copies share no fingerprint type, so
+   rclone streams both copies and compares the bytes (`rclone check
+   --download`). That needs no laptop disk space.
+5. It refuses to start if the Master lacks the free space (override with
+   `--force`).
+6. It is safe to interrupt. Running the same command again uploads only
+   what is still missing. `--max-transfer 700G` stays under Google's daily
+   upload limit; just run it again the next day.
+
+`datasafe hash` shows progress with throughput and an ETA.
+
+### Phase 4b — Wipe and refill the old drives (v0.2)
+
+After the Master is complete and verified, follow the wipe order in section 3:
+
+```bash
+# format the SSD yourself (Disk Utility / Ubuntu Disks), then:
+datasafe add-source ssd-new /Volumes/SSD --priority 50
+datasafe restore --from master --to ssd-new --dry-run     # size check
+datasafe restore --from master --to ssd-new               # copy + hash + verify every file
+# library bigger than the drive? restore part of it:
+datasafe restore --from master --to ssd-new --only ssd/Photos
+```
+
+`restore` refuses to start if the drive is too small. Afterwards it hashes
+every restored file and compares it with the Master's fingerprints, and it
+lists anything that is missing or different.
 
 ### Phase 5 — Clean up
 
@@ -344,6 +384,7 @@ flowchart TB
         PLAN["planner.py<br/>choose keeper → plan.csv"]
         EXEC["executor.py<br/>re-verify · quarantine ·<br/>undo · purge"]
         CONS["consolidate.py<br/>copy uniques → verify ·<br/>bit-rot check"]
+        CM["cloudmaster.py<br/>upload missing content ·<br/>re-list + verify · restore"]
         CLI["cli.py — datasafe"]
     end
 
@@ -359,6 +400,9 @@ flowchart TB
     EXEC -->|"journal"| CAT
     EXEC -->|"--files-from lists"| REMOTE
     CAT --> CONS -->|"copy + SHA-256 check"| LOCAL
+    CAT --> CM -->|"rclone copy --files-from-raw<br/>then lsjson --hash"| REMOTE
+    REMOTE -->|"restore: rclone copy<br/>then hash + compare"| CM
+    CLI -.-> CM
     CLI -.-> SCAN & CLOUD & REPORT & PLAN & EXEC & CONS
 ```
 
@@ -412,12 +456,12 @@ sequenceDiagram
 stateDiagram-v2
     [*] --> Inventory: scan / import-rclone / hash
     Inventory --> Analyse: report
-    Analyse --> UploadToCloud: consolidate → Google One (v0.2)
+    Analyse --> UploadToCloud: consolidate --to master
     UploadToCloud --> VerifyCloud: re-list, every hash present?
     VerifyCloud --> UploadToCloud: missing files
     VerifyCloud --> WipeSSD: all verified (HDD still has originals)
-    WipeSSD --> RefillSSD: copy library down
-    RefillSSD --> VerifySSD: datasafe verify ssd
+    WipeSSD --> RefillSSD: restore --from master
+    RefillSSD --> VerifySSD: restore verifies every file
     VerifySSD --> WipeHDD: cloud + SSD verified
     WipeHDD --> RefillHDD
     RefillHDD --> VerifyHDD
@@ -436,7 +480,8 @@ src/datasafe/
   matching.py    union-find over shared hashes → duplicate groups
   planner.py     pick keeper per group, write reviewable CSV plan
   executor.py    re-verify, quarantine, journal, undo, purge
-  consolidate.py copy uniques to Master with post-copy verification
+  consolidate.py copy uniques to a Master *drive* with post-copy verification
+  cloudmaster.py upload to / restore from a *cloud* Master, with verification
   cli.py         `datasafe` command
 tests/           pytest suite (uses temp folders, never real data)
 ```
@@ -446,11 +491,14 @@ cloud listing). This keeps it easy to install for the family.
 
 ## 9. Roadmap
 
-* v0.1 (this commit): catalog, scan, hash, rclone import, matching, report,
-  plan, apply/undo/purge, consolidate, verify, tests.
-* v0.2: **consolidate into a cloud Master** (`rclone copy --files-from` of
-  content missing in the cloud, then re-list and hash-check every upload);
-  `restore` the library from the cloud onto a wiped drive with verification;
-  progress bars / ETA; `report --html`.
-* v0.3: simple GUI (or local web page) for the family; perceptual photo
-  similarity report; Phase 6 organiser (by EXIF date / ID3 tags).
+* v0.1 ✅ catalog, scan, hash, rclone import, matching, report, plan,
+  apply/undo/purge, consolidate to a drive, verify.
+* v0.2 ✅ consolidate into a **cloud Master** with re-list + hash verification
+  (byte check for cloud→cloud without a shared hash), never-overwrite, resumable,
+  free-space check, `--max-transfer`; `restore` onto a wiped drive (whole or
+  `--only` a folder) with full verification; cloud `verify`; nested sources
+  (Master folder inside `gdrive:`) not double counted; Masters (priority ≥ 100)
+  protected from cleanup; hashing progress with ETA.
+* v0.3: `report --html`; simple GUI (or local web page) for the family;
+  perceptual photo similarity report; Phase 6 organiser (by EXIF date / ID3
+  tags); a real-rclone smoke test against a throwaway Google Drive folder.

@@ -48,3 +48,20 @@ def drives(tmp_path):
 def lsjson(entries: list[dict]) -> str:
     """Format like real rclone lsjson: one object per line."""
     return "[\n" + ",\n".join(json.dumps(e) for e in entries) + "\n]\n"
+
+
+@pytest.fixture
+def fake_rclone(tmp_path, monkeypatch):
+    """Put a fake `rclone` (tests/fake_rclone.py) first on PATH."""
+    import sys
+
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    script = Path(__file__).with_name("fake_rclone.py")
+    exe = bindir / "rclone"
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    for var in ("FAKE_RCLONE_CORRUPT", "FAKE_RCLONE_FAIL_AFTER", "FAKE_RCLONE_FREE"):
+        monkeypatch.delenv(var, raising=False)
+    return monkeypatch

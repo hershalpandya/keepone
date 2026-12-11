@@ -103,8 +103,7 @@ class Source:
     def display_path(self, rel_path: str) -> str:
         if self.is_local:
             return str(Path(self.root) / rel_path)
-        root = self.root if self.root.endswith((":", "/")) else self.root + "/"
-        return root + rel_path
+        return remote_join(self.root, rel_path)
 
 
 class Catalog:
@@ -152,6 +151,29 @@ class Catalog:
 
     def sources(self) -> list[Source]:
         return [_source(r) for r in self.db.execute("SELECT * FROM sources ORDER BY priority DESC, name")]
+
+    def nested_prefixes(self, source: Source) -> list[str]:
+        """Relative paths inside ``source`` that belong to *other* sources (e.g. a
+        cloud Master folder ``gdrive:DataSafe Library`` inside ``gdrive:``). They
+        are skipped when scanning/importing ``source`` so nothing is counted twice."""
+        out = []
+        for other in self.sources():
+            if other.id == source.id or other.kind != source.kind:
+                continue
+            if source.is_local:
+                try:
+                    rel = Path(other.root).relative_to(Path(source.root))
+                except ValueError:
+                    continue
+                if str(rel) != ".":
+                    out.append(rel.as_posix())
+            else:
+                prefix = remote_join(source.root, "")
+                if other.root.startswith(prefix) and other.root != source.root:
+                    rel = other.root[len(prefix):].strip("/")
+                    if rel:
+                        out.append(rel)
+        return out
 
     # ---- files ------------------------------------------------------------
     def upsert_file(
@@ -262,6 +284,19 @@ class Catalog:
             q += " AND action = ?"
             args.append(action)
         return list(self.db.execute(q + " ORDER BY id", args))
+
+
+def remote_join(root: str, rel: str) -> str:
+    """Join an rclone remote root and a relative path: ``gdrive:`` + ``a/b`` ->
+    ``gdrive:a/b``; ``gdrive:Lib`` + ``a`` -> ``gdrive:Lib/a``. Plain folders work too."""
+    rel = rel.strip("/")
+    if root.endswith((":", "/")):
+        return root + rel
+    return f"{root}/{rel}" if rel else root + "/"
+
+
+def under_prefix(rel_path: str, prefixes: list[str]) -> bool:
+    return any(rel_path == p or rel_path.startswith(p + "/") for p in prefixes)
 
 
 def _source(row: sqlite3.Row) -> Source:

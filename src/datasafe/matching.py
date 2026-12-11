@@ -118,6 +118,13 @@ def _link(members: dict[int, Member]) -> _UnionFind:
     return uf
 
 
+def link_all(catalog: Catalog, *, min_size: int = 0) -> tuple[dict[int, Member], "_UnionFind"]:
+    """All hashed members and the union-find linking identical content.
+    ``uf.find(file_id)`` gives a content id shared by every identical file."""
+    members = _load_members(catalog, min_size)
+    return members, _link(members)
+
+
 def find_groups(catalog: Catalog, *, min_size: int = 1) -> list[Group]:
     """Duplicate groups (2+ members), largest wasted space first.
 

@@ -8,6 +8,7 @@ Rules:
 * Cloud duplicates -> ``cloud-delete`` only with ``include_cloud`` (by default the
   cloud is treated as your off-site backup and left alone).
 * Groups whose members disagree on any hash are skipped entirely.
+* Sources with priority >= 100 (your Master copies) are never proposed for removal.
 """
 
 from __future__ import annotations
@@ -49,6 +50,9 @@ PLAN_FIELDS = [
 ]
 
 KEEP, QUARANTINE, CLOUD_DELETE = "keep", "quarantine", "cloud-delete"
+
+# Sources with at least this priority are Masters: never proposed for removal.
+PROTECTED_PRIORITY = 100
 
 
 def junk_score(rel_path: str) -> int:
@@ -114,7 +118,9 @@ def build_plan(
         for m in g.members:
             if m is keeper:
                 continue
-            if delete_from is not None and m.source.name not in delete_from:
+            if m.source.priority >= PROTECTED_PRIORITY:
+                rows.append(PlanRow(g.id, KEEP, m, keeper, "protected Master (priority >= 100)"))
+            elif delete_from is not None and m.source.name not in delete_from:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "source not selected for cleanup"))
             elif m.source.is_local:
                 rows.append(PlanRow(g.id, QUARANTINE, m, keeper, "identical content, keeper is local"))

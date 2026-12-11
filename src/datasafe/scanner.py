@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .catalog import Catalog, Source
+from .catalog import Catalog, Source, under_prefix
 from .hashing import hash_file
 
 QUARANTINE_DIR = ".datasafe-quarantine"
@@ -53,12 +53,18 @@ def scan_source(catalog: Catalog, source: Source, progress: Callable[[int], None
         raise FileNotFoundError(f"{root} is not available — is the drive plugged in?")
     started = time.time()
     stats = ScanStats()
+    nested = catalog.nested_prefixes(source)
 
     def onerror(err: OSError) -> None:
         stats.errors.append(f"{err.filename}: {err.strerror}")
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        rel_dir = os.path.relpath(dirpath, root)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS
+            and not under_prefix(d if rel_dir == "." else f"{rel_dir}/{d}".replace(os.sep, "/"), nested)
+        )
         for name in sorted(filenames):
             if should_skip_file(name):
                 stats.skipped += 1
@@ -72,7 +78,7 @@ def scan_source(catalog: Catalog, source: Source, progress: Callable[[int], None
             if not _is_regular(st.st_mode):  # symlinks, sockets, devices
                 stats.skipped += 1
                 continue
-            rel = os.path.relpath(full, root)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
             catalog.upsert_file(
                 source.id, rel, st.st_size, st.st_mtime, device=st.st_dev, inode=st.st_ino, seen_at=started
             )
@@ -123,11 +129,16 @@ def hash_source(
     source: Source,
     *,
     all_files: bool = False,
-    progress: Callable[[int, int], None] | None = None,
+    progress: Callable[[int, int, int, int], None] | None = None,
 ) -> HashStats:
+    """``progress(files_done, files_total, bytes_done, bytes_total)`` is called
+    about every 2 seconds."""
     stats = HashStats()
     todo = files_needing_hash(catalog, source, all_files=all_files)
+    total_bytes = sum(r["size"] for r in todo)
+    done_bytes, last = 0, time.time()
     for i, row in enumerate(todo, 1):
+        done_bytes += row["size"]
         path = source.abspath(row["rel_path"])
         try:
             st = os.stat(path)
@@ -143,7 +154,8 @@ def hash_source(
         stats.bytes += h.size
         if i % 100 == 0:
             catalog.commit()
-            if progress:
-                progress(i, len(todo))
+        if progress and time.time() - last >= 2:
+            last = time.time()
+            progress(i, len(todo), done_bytes, total_bytes)
     catalog.commit()
     return stats

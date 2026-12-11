@@ -1,0 +1,145 @@
+"""A tiny stand-in for rclone used by the tests. Remotes are plain folders.
+
+Behaviour switches (environment variables):
+  FAKE_RCLONE_CORRUPT=substr   flip one byte of every copied file whose path contains substr
+  FAKE_RCLONE_FAIL_AFTER=N     copy only N files, then exit 8 (like an interrupted transfer)
+  FAKE_RCLONE_FREE=bytes       free space reported by `about`
+A file named .fake-rclone-hashes in a remote folder (or a parent) lists which
+hash types that "provider" reports, e.g. "quickxor" for OneDrive. Default:
+md5,sha1,sha256 (like Google Drive).
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from datasafe.quickxor import QuickXorHash  # noqa: E402
+
+MARKER = ".fake-rclone-hashes"
+copied = 0
+
+
+def hash_types(root: Path) -> list[str]:
+    for p in [root, *root.parents]:
+        m = p / MARKER
+        if m.exists():
+            return [t.strip() for t in m.read_text().split(",") if t.strip()]
+    return ["md5", "sha1", "sha256"]
+
+
+def file_hashes(path: Path, types: list[str]) -> dict:
+    data = path.read_bytes()
+    out = {}
+    for t in types:
+        if t == "quickxor":
+            out[t] = QuickXorHash(data).hexdigest()
+        else:
+            out[t] = hashlib.new(t, data).hexdigest()
+    return out
+
+
+def walk(root: Path):
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            if f == MARKER:
+                continue
+            p = Path(dirpath) / f
+            yield p.relative_to(root).as_posix(), p
+
+
+def opt(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def positional(args):
+    out, skip = [], False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a.startswith("--"):
+            if a in ("--files-from-raw", "--combined", "--stats", "--max-transfer", "--cutoff-mode"):
+                skip = True
+            continue
+        if a.startswith("-"):
+            continue
+        out.append(a)
+    return out
+
+
+def copy_one(src: Path, dst: Path, ignore_existing: bool) -> None:
+    global copied
+    if dst.exists() and (ignore_existing or dst.read_bytes() == src.read_bytes()):
+        return
+    limit = os.environ.get("FAKE_RCLONE_FAIL_AFTER")
+    if limit is not None and copied >= int(limit):
+        sys.exit(8)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    copied += 1
+    bad = os.environ.get("FAKE_RCLONE_CORRUPT")
+    if bad and bad in str(dst):
+        data = bytearray(dst.read_bytes())
+        if data:
+            data[len(data) // 2] ^= 0xFF
+            dst.write_bytes(bytes(data))
+
+
+def main(argv):
+    cmd, args = argv[0], argv[1:]
+    pos = positional(args)
+    if cmd == "lsjson":
+        root = Path(pos[0])
+        types = hash_types(root)
+        print("[")
+        lines = []
+        for rel, p in sorted(walk(root)):
+            st = p.stat()
+            lines.append(json.dumps({
+                "Path": rel, "Name": p.name, "Size": st.st_size, "IsDir": False,
+                "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                "Hashes": file_hashes(p, types),
+            }))
+        print(",\n".join(lines))
+        print("]")
+    elif cmd == "copy":
+        src, dst = Path(pos[0]), Path(pos[1])
+        listing = opt(args, "--files-from-raw")
+        rels = Path(listing).read_text().splitlines() if listing else [r for r, _ in walk(src)]
+        for rel in rels:
+            if rel:
+                copy_one(src / rel, dst / rel, "--ignore-existing" in args)
+    elif cmd == "copyto":
+        copy_one(Path(pos[0]), Path(pos[1]), "--ignore-existing" in args)
+    elif cmd == "check":
+        src, dst = Path(pos[0]), Path(pos[1])
+        rels = Path(opt(args, "--files-from-raw")).read_text().splitlines()
+        out, bad = [], 0
+        for rel in rels:
+            if not (dst / rel).exists():
+                out.append(f"- {rel}")
+                bad += 1
+            elif (src / rel).read_bytes() == (dst / rel).read_bytes():
+                out.append(f"= {rel}")
+            else:
+                out.append(f"* {rel}")
+                bad += 1
+        Path(opt(args, "--combined")).write_text("\n".join(out) + "\n")
+        return 1 if bad else 0
+    elif cmd == "about":
+        root = Path(pos[0])
+        free = int(os.environ.get("FAKE_RCLONE_FREE", shutil.disk_usage(root).free))
+        print(json.dumps({"total": free * 2, "used": free, "free": free}))
+    else:
+        print(f"fake rclone: unsupported command {cmd}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

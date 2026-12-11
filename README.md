@@ -40,6 +40,12 @@ datasafe apply plan.csv --dry-run               # verifies, moves nothing
 datasafe apply plan.csv                         # quarantines; prints a run id
 datasafe undo RUN_ID                            # put everything back
 datasafe purge RUN_ID                           # permanent, asks you to type the id
+
+# v0.2: a cloud folder as the consolidated Master library
+datasafe add-source master "gdrive:DataSafe Library" --kind rclone --priority 100
+datasafe hash ssd --all
+datasafe consolidate --from ssd --to master --max-transfer 700G   # upload + verify; rerun to resume
+datasafe restore --from master --to ssd-new                       # refill a wiped drive + verify
 ```
 
 The catalog lives at `~/.datasafe/catalog.db` (override with `--catalog` or
@@ -53,5 +59,8 @@ commit it.
 ```
 
 The tests build fake drives in temporary folders and never touch real data.
+Cloud features are tested against `tests/fake_rclone.py`, a stand-in that treats
+folders as "Google Drive" / "OneDrive" remotes and can simulate corrupted or
+interrupted transfers.
 They also cross-check the built-in OneDrive QuickXorHash against Microsoft's C
 implementation (the `quickxorhash` package) when that package is installed.

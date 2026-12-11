@@ -7,7 +7,10 @@ import sys
 from pathlib import Path
 
 from . import __version__
+import time
+
 from .catalog import Catalog, default_catalog_path
+from .cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
 from .cloud import import_rclone
 from .consolidate import consolidate, verify_source
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
@@ -52,11 +55,34 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def _eta_printer():
+    start = time.time()
+
+    def show(i: int, n: int, done: int, total: int) -> None:
+        elapsed = max(time.time() - start, 1e-6)
+        rate = done / elapsed
+        eta = (total - done) / rate if rate else 0
+        h, rem = divmod(int(eta), 3600)
+        print(f"\r  {i:,}/{n:,} files  {human(done)} of {human(total)}  {human(int(rate))}/s  "
+              f"ETA {h}h{rem // 60:02d}m   ", end="", file=sys.stderr, flush=True)
+
+    _orig = show
+
+    def wrapped(*a) -> None:
+        wrapped.used = True  # type: ignore[attr-defined]
+        _orig(*a)
+
+    wrapped.used = False  # type: ignore[attr-defined]
+    return wrapped
+
+
 def cmd_hash(args) -> int:
     with _catalog(args) as c:
         s = c.source(args.source)
-        st = hash_source(c, s, all_files=args.all,
-                         progress=lambda i, n: print(f"  … {i:,}/{n:,}", file=sys.stderr))
+        eta = _eta_printer()
+        st = hash_source(c, s, all_files=args.all, progress=eta)
+        if eta.used:
+            print(file=sys.stderr)
         print(f"Hashed {st.hashed:,} files ({human(st.bytes)}) on {s.name}")
         if not args.all:
             print("  (only files whose size matches another file; use --all before consolidating)")
@@ -137,7 +163,10 @@ def cmd_purge(args) -> int:
 
 def cmd_consolidate(args) -> int:
     with _catalog(args) as c:
-        res = consolidate(c, c.source(args.from_), c.source(args.to), subdir=args.subdir, dry_run=args.dry_run)
+        src, master = c.source(args.from_), c.source(args.to)
+        if master.kind == "rclone":
+            return _consolidate_cloud(c, src, master, args)
+        res = consolidate(c, src, master, subdir=args.subdir, dry_run=args.dry_run)
         verb = "Would copy" if args.dry_run else "Copied and verified"
         print(f"{verb} {len(res.copied):,} files ({human(res.bytes)}); already on master {res.already_present:,}")
         if res.not_hashed:
@@ -147,9 +176,56 @@ def cmd_consolidate(args) -> int:
     return 0 if not res.errors else 1
 
 
+def _consolidate_cloud(c, src, master, args) -> int:
+    res = consolidate_to_remote(
+        c, src, master, subdir=args.subdir, dry_run=args.dry_run, force=args.force, max_transfer=args.max_transfer
+    )
+    print(f"{len(res.planned):,} files ({human(res.bytes)}) to upload; already in the Master {res.already_present:,}"
+          + (f"; no content (e.g. Google Docs) {res.no_content:,}" if res.no_content else ""))
+    if res.not_hashed:
+        print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: datasafe hash {src.name} --all")
+    if args.dry_run:
+        for rel, dest in res.planned[:20]:
+            print(f"  {rel}  ->  {master.name}:{dest}")
+        return 0
+    for w in res.rclone_warnings:
+        print(f"  warning: {w}")
+    print(f"Verified in the Master: {len(res.verified):,} of {len(res.planned):,}")
+    for p, why in res.failed[:50]:
+        print(f"  NOT VERIFIED {p}: {why}")
+    if res.planned and not res.complete:
+        print("Run the same command again to upload what is still missing.")
+    return 0 if res.complete else 1
+
+
+def cmd_restore(args) -> int:
+    with _catalog(args) as c:
+        res = restore_from_remote(c, c.source(args.from_), c.source(args.to), subdir=args.subdir,
+                                  only=args.only, dry_run=args.dry_run, force=args.force)
+        print(f"{res.files:,} files ({human(res.bytes)}) in the selection")
+        if args.dry_run:
+            return 0
+        for w in res.rclone_warnings:
+            print(f"  warning: {w}")
+        print(f"Verified on {args.to}: {res.verified:,}; failed {len(res.failed):,}; "
+              f"no hash to compare {len(res.unverifiable):,}")
+        for p, why in res.failed[:50]:
+            print(f"  FAILED {p}: {why}")
+    return 0 if not res.failed else 1
+
+
 def cmd_verify(args) -> int:
     with _catalog(args) as c:
-        res = verify_source(c, c.source(args.source))
+        src = c.source(args.source)
+        if src.kind == "rclone":
+            r = verify_remote(c, src)
+            print(f"OK {r.ok:,}; changed {len(r.changed):,}; missing {len(r.missing):,}; new {r.new:,}")
+            for p in r.changed[:50]:
+                print(f"  CHANGED {p}")
+            for p in r.missing[:50]:
+                print(f"  missing {p}")
+            return 0 if not (r.changed or r.missing) else 2
+        res = verify_source(c, src)
         print(f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; not hashed {res.not_hashed:,}")
         for p in res.corrupted:
             print(f"  CORRUPTED {p}")
@@ -215,14 +291,25 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--yes", action="store_true", help="skip the typed confirmation (scripts/tests)")
     a.set_defaults(func=cmd_purge)
 
-    a = sub.add_parser("consolidate", help="copy content missing from the master drive, with verification")
+    a = sub.add_parser("consolidate", help="copy content missing from the Master (drive or cloud), with verification")
     a.add_argument("--from", dest="from_", required=True)
     a.add_argument("--to", required=True)
-    a.add_argument("--subdir", help="folder on master (default: the source name)")
+    a.add_argument("--subdir", help="folder in the Master (default: the source name)")
     a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--force", action="store_true", help="cloud: ignore the free-space check")
+    a.add_argument("--max-transfer", help="cloud: stop after this much, e.g. 700G (Google's daily limit is ~750G)")
     a.set_defaults(func=cmd_consolidate)
 
-    a = sub.add_parser("verify", help="re-hash a source and report corrupted or missing files")
+    a = sub.add_parser("restore", help="copy the cloud Master onto a (wiped) drive and verify every file")
+    a.add_argument("--from", dest="from_", required=True)
+    a.add_argument("--to", required=True)
+    a.add_argument("--subdir", help="folder on the drive to restore into (default: drive root)")
+    a.add_argument("--only", help="restore only this folder of the Master, e.g. Photos")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--force", action="store_true", help="ignore the free-space check")
+    a.set_defaults(func=cmd_restore)
+
+    a = sub.add_parser("verify", help="re-check a drive (re-hash) or cloud source (re-list) against the catalog")
     a.add_argument("source")
     a.set_defaults(func=cmd_verify)
     return p

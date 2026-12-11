@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Iterable, Iterator
 
-from .catalog import Catalog, Source
+from .catalog import Catalog, Source, under_prefix
 from .quickxor import normalize_quickxor
 
 # rclone hash names -> catalog columns
@@ -87,11 +87,12 @@ def import_entries(
 ) -> ImportStats:
     started = started or time.time()
     stats = ImportStats()
+    nested = catalog.nested_prefixes(source)
     for e in entries:
         if e.get("IsDir"):
             continue
         rel = e.get("Path") or e.get("Name")
-        if not rel:
+        if not rel or under_prefix(rel, nested):
             continue
         size = int(e.get("Size", -1))
         hashes: dict[str, str] = {}
@@ -153,3 +154,32 @@ def write_files_from(paths: Iterable[str], out: Path) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(p + "\n" for p in paths), encoding="utf-8")
     return len(paths)
+
+
+def run_rclone(args: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+    """Run rclone. Progress/errors go straight to the terminal unless ``capture``."""
+    if not rclone_available():
+        raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
+    proc = subprocess.run(
+        ["rclone", *args],
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        text=True,
+        encoding="utf-8",
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or "").strip()[-2000:] if capture else "see messages above"
+        raise RuntimeError(f"rclone {args[0]} failed ({proc.returncode}): {detail}")
+    return proc
+
+
+def remote_free_bytes(root: str) -> int | None:
+    """Free space reported by ``rclone about`` (None if the backend cannot say)."""
+    proc = run_rclone(["about", root, "--json"], capture=True, check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        free = json.loads(proc.stdout).get("free")
+    except json.JSONDecodeError:
+        return None
+    return int(free) if free is not None else None
