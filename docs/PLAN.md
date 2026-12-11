@@ -1,5 +1,45 @@
 # KeepOne — plan for consolidating 20 years of files
 
+Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
+**PLAN.md** (this file: strategy and phases) ·
+**[ARCHITECTURE.md](ARCHITECTURE.md)** (diagrams) ·
+**[STORAGE.md](STORAGE.md)** (how each drive and cloud account is connected)
+
+## 0. Current status and next steps (December 2026)
+
+**Built and tested (v0.2, 83 tests):** catalog across drives and clouds;
+fingerprints without cloud downloads; duplicate report; reviewable clean-up
+with quarantine, undo and purge; consolidation into a drive or **cloud Master**
+with verification; **restore** onto wiped drives with verification; health checks.
+Not yet run against a real Google Drive or OneDrive: tests use a stand-in for
+rclone.
+
+**Designed, not built:** tags (Phase 6a) and organising (Phase 6), below.
+
+**Implementation is paused** until the owner has reviewed these documents.
+
+### Next steps for the owner (no code needed)
+1. Read [REQUIREMENTS.md](REQUIREMENTS.md) and answer the open decisions
+   (§7 there): cloud purchase, Dell as hub, drive formats, library layout,
+   Immich/Paperless.
+2. Check how each drive is formatted (`diskutil info /Volumes/<name>`, line
+   "File System Personality"). This decides which computer may write to it
+   ([STORAGE.md §3.4](STORAGE.md)).
+3. Measure the home **upload** speed. This decides how many days the upload
+   takes ([STORAGE.md §3.5](STORAGE.md)).
+4. Prepare the hub: the Dell checklist in [STORAGE.md §5](STORAGE.md), or start
+   on the Mac.
+5. Install rclone and connect Google Drive and OneDrive (`rclone config`).
+6. Run the **read-only** inventory (Phase 1) and `keepone report`. That gives
+   the real deduplicated size and settles whether the library fits on a 1 TB
+   drive.
+
+### Next development steps (after the owner's go-ahead)
+1. Smoke test with real rclone on a small throwaway Google Drive folder.
+2. `keepone set-root`: update a drive's folder path when the catalog moves from
+   the Mac to the Dell.
+3. v0.3a tags → v0.3b organiser → v0.4 family-friendly interface (roadmap §9).
+
 ## 1. The core idea: identify files by *content*, never by metadata
 
 Created/modified dates, names and folders change every time a file is copied,
@@ -277,6 +317,108 @@ Which copy is kept is decided by, in order: source priority (Master highest),
 files not in obvious junk locations (`Trash`, `Copy of`, `(1)`, temp folders),
 shallower/shorter path, older modification time.
 
+### Phase 6a — Tags: many ways to find a file, one place to keep it
+
+A file can only sit in **one** folder, but it can carry many tags. A photo
+lives in `Photos/2014/2014-07 Paris trip/` and is *also* tagged
+`person: Mom`, `person: Raj`, `location: Paris, France`, `event: Paris trip 2014`,
+`year: 2014`, `found-on: hdd`. The folder is the main organisation; tags
+cover all the others and make the Master searchable:
+`keepone find person:Mom location:Paris`.
+
+#### Where tags live, so they survive moves, renames, copies and operating systems
+
+| Option | Survives moving / renaming? | Works for every file type? | Changes the file? | Verdict |
+|--------|-------------------|---------------------|---------------|---------|
+| macOS Finder tags / Windows properties | no: lost on upload or copy to another OS | no | no | ✗ not portable |
+| Embedded XMP / IPTC / ID3 inside the file | yes | photos, PDFs and music only; not text, code, zip… | **yes**: the bytes and fingerprint change, and the original is rewritten | ✗ not as the source of truth |
+| Google Drive file properties | inside Drive only | yes | no | ✗ tied to one provider |
+| **Index keyed by the content fingerprint (SHA-256)** | **yes**: identity *is* the content, so even a copy found years later on another disk gets its tags back after hashing | **yes** | **no** | ✅ **source of truth** |
+| XMP sidecar `IMG.jpg.xmp` | yes, if moved together with the file (KeepOne's organiser does) | photos and videos | no | ✅ **export** for photo apps |
+
+So:
+
+1. **Source of truth:** the `tags` table in the catalog, keyed by content
+   (`sha256:…`). It is exported as **`.keepone/tags.jsonl` inside the Master
+   library itself**: plain text, one line per file with its fingerprints,
+   known paths and tags. It travels and is backed up with the library, any
+   program can read it, and `keepone tags import` rebuilds tags on another
+   computer (for example a family member's) by matching fingerprints.
+2. **Export for photo apps** (v0.3b): XMP sidecars with hierarchical keywords
+   (`Person|Mom`, `School|UCLA`). Lightroom, digiKam, darktable and Immich
+   read these, and Immich prefers the sidecar over embedded tags. Originals
+   are never rewritten.
+
+#### Where tags come from: scan, suggest, then confirm with rules
+
+The task is too big to tag by hand, so tags come from many places, each
+recorded with its **origin** so you can see why a file got a tag:
+
+| Facet | Automatic sources (now) | Later sources |
+|-------|-------------------------|---------------|
+| `kind` | file extension (photo, video, music, document, code, archive, software, email) | — |
+| `year`, `month` | date in the file name (`IMG_20120513`) → year in the innermost folder name (skipping "Backup 2012"-style folders) → oldest file date on any copy | EXIF date via **ExifTool** |
+| `found-on` | which drive or cloud each copy was found on | — |
+| `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file | `location` from GPS via **reverse_geocoder** (offline); `person` from **Immich** face recognition (joined by SHA-1, which Immich stores); document topics from **Paperless-ngx** |
+
+The trick that makes this work at 20-year scale: **every copy contributes.**
+The same photo may be `Camera Roll/IMG_1234.jpg` on OneDrive (says nothing) and
+`Backup 2012/Paris Trip 2014/IMG_1234.jpg` on the HDD (says a lot). Because
+KeepOne knows both are the same content, the best folder names from *all*
+copies are used.
+
+**Suggestions do most of the work.** `keepone tags suggest` mines every
+folder name across all drives and clouds. It drops generic names (`DCIM`,
+`Desktop`, `New Folder`, `100CANON`…), ranks the rest by how many files sit
+under them, guesses a facet (school-like words → `school`, company-like
+words → `job`, names with a year → `event`), and can write a **starter rules
+file** with every suggestion commented out. You uncomment and adjust lines
+instead of typing from scratch:
+
+```toml
+[school]
+"UCLA" = ["UCLA", "Bruin", "CS 31"]
+
+[job]
+"Acme Corp" = ["Acme", "acme-corp"]
+
+[person]
+"Mom" = ["Mom", "Mummy"]
+
+[event]
+"Paris trip 2014" = ["Paris Trip 2014", "Paris 2014"]
+```
+
+`keepone tags auto` then (re)computes every automatic and rule-based tag.
+It is idempotent and safe to re-run whenever rules change. Tags you add by
+hand are never touched, and tags you remove are remembered so `auto` does
+not bring them back.
+
+#### Tags drive the organiser
+
+The organiser's folder templates use tags, for example
+`Photos/{year}/{event}`, `Documents/School/{school}`. Organising is then
+just "pick one facet per kind for the folder; everything else stays
+searchable as tags".
+
+```mermaid
+flowchart LR
+    subgraph Copies["All copies of one photo (same SHA-256)"]
+        C1["onedrive: Camera Roll/IMG_1234.jpg"]
+        C2["hdd: Backup 2012/Paris Trip 2014/IMG_1234.jpg"]
+        C3["ssd: Pictures/Mom & Raj/IMG_1234.jpg"]
+    end
+    Copies --> AUTO["tags auto<br/>name dates · folder years ·<br/>rules · found-on · kind"]
+    RULES[/"rules.toml<br/>(started from tags suggest)"/] --> AUTO
+    LATER["later: ExifTool · GPS →<br/>reverse_geocoder · Immich faces ·<br/>Paperless-ngx"] -.-> AUTO
+    AUTO --> T[("tags table<br/>sha256:… →<br/>year 2014 · event Paris trip 2014 ·<br/>person Mom · person Raj ·<br/>found-on hdd, ssd, onedrive")]
+    USER(("You: tags add / remove")) --> T
+    T --> FIND["keepone find person:Mom year:2014"]
+    T --> JSONL[/".keepone/tags.jsonl<br/>inside the Master"/]
+    T --> XMP[/"XMP sidecars<br/>(photo apps)"/]
+    T --> ORG["organiser templates<br/>Photos/{year}/{event}"]
+```
+
 ### Phase 6 — Organise the final library (design for v0.3)
 
 Goal: the Master ends up sorted by the dimension that suits each kind of
@@ -464,163 +606,9 @@ fine complement and needs nothing from us.
 
 ## 8. Software architecture
 
-### 8.1 Deployment: what runs where
-
-```mermaid
-flowchart LR
-    subgraph Home["Home"]
-        subgraph Dell["Old Dell PC · Ubuntu (KeepOne workstation)"]
-            CLI["keepone CLI<br/>(Python stdlib)"]
-            DB[("catalog.db<br/>SQLite")]
-            RC["rclone"]
-            CLI --- DB
-            CLI -->|"subprocess"| RC
-        end
-        SSD[["SSD 1 TB<br/>USB"]]
-        HDD[["HDD 1 TB<br/>USB"]]
-        MAC["Mac<br/>(optional: run KeepOne here too)"]
-    end
-    subgraph Cloud["Cloud (off-site)"]
-        GD[("Google Drive<br/>Google One 2 TB<br/>= cloud Master<br/>MD5 · SHA-1 · SHA-256")]
-        OD[("OneDrive<br/>QuickXorHash")]
-    end
-    NC[("Nextcloud on Dell<br/>(optional, later)")]
-
-    CLI -->|"read / hash / quarantine"| SSD
-    CLI -->|"read / hash / quarantine"| HDD
-    RC -->|"lsjson --hash (no download)<br/>copy --files-from (upload)"| GD
-    RC -->|"lsjson --hash (no download)"| OD
-    RC -.-> NC
-```
-
-### 8.2 Components (modules) and how data flows between them
-
-```mermaid
-flowchart TB
-    subgraph Inputs["Sources"]
-        LOCAL[["Local drives<br/>SSD · HDD · Master"]]
-        REMOTE[("rclone remotes<br/>gdrive: · onedrive:")]
-    end
-
-    subgraph Core["keepone package"]
-        SCAN["scanner.py<br/>walk · skip OS junk ·<br/>size-first selection"]
-        HASH["hashing.py + quickxor.py<br/>one read pass →<br/>SHA-256 · MD5 · SHA-1 · QuickXor"]
-        CLOUD["cloud.py<br/>stream-parse rclone lsjson"]
-        CAT[("catalog.py · SQLite<br/>sources · files · runs · journal")]
-        MATCH["matching.py<br/>union-find on (size, any hash)<br/>hard-link collapse · conflict guard"]
-        REPORT["report.py<br/>waste · NOT COMPLETE warnings ·<br/>cloud-only · un-comparable pairs"]
-        PLAN["planner.py<br/>choose keeper → plan.csv"]
-        EXEC["executor.py<br/>re-verify · quarantine ·<br/>undo · purge"]
-        CONS["consolidate.py<br/>copy uniques → verify ·<br/>bit-rot check"]
-        CM["cloudmaster.py<br/>upload missing content ·<br/>re-list + verify · restore"]
-        CLI["cli.py — keepone"]
-    end
-
-    HUMAN(("You<br/>review plan.csv"))
-
-    LOCAL --> SCAN --> CAT
-    SCAN --> HASH --> CAT
-    REMOTE -->|"rclone lsjson --hash"| CLOUD --> CAT
-    CAT --> MATCH
-    MATCH --> REPORT
-    MATCH --> PLAN --> HUMAN -->|"edited plan.csv"| EXEC
-    EXEC -->|"rename into .keepone-quarantine/"| LOCAL
-    EXEC -->|"journal"| CAT
-    EXEC -->|"--files-from lists"| REMOTE
-    CAT --> CONS -->|"copy + SHA-256 check"| LOCAL
-    CAT --> CM -->|"rclone copy --files-from-raw<br/>then lsjson --hash"| REMOTE
-    REMOTE -->|"restore: rclone copy<br/>then hash + compare"| CM
-    CLI -.-> CM
-    CLI -.-> SCAN & CLOUD & REPORT & PLAN & EXEC & CONS
-```
-
-### 8.3 How two files are proven identical across places
-
-```mermaid
-flowchart LR
-    G["gdrive:Pictures/IMG.jpg<br/>size 50 000 · md5 a1…"]
-    L["SSD/Photos/IMG.jpg<br/>size 50 000 · md5 a1… · quickxor 9f… · sha256 7c…"]
-    O["onedrive:Camera Roll/IMG.jpg<br/>size 50 000 · quickxor 9f…"]
-    G ---|"same size + MD5"| L
-    L ---|"same size + QuickXor"| O
-    G -.-|"no shared hash type,<br/>but linked through L"| O
-```
-
-### 8.4 Life of a duplicate: the safety pipeline
-
-```mermaid
-sequenceDiagram
-    actor You
-    participant CLI as keepone
-    participant DB as catalog.db
-    participant Disk as USB drive
-
-    You->>CLI: plan --out plan.csv
-    CLI->>DB: groups + keeper rules
-    CLI-->>You: plan.csv (nothing changed yet)
-    You->>You: review / veto rows
-    You->>CLI: apply plan.csv
-    loop each "quarantine" row
-        CLI->>DB: row matches catalog? keeper present? not same inode?
-        CLI->>Disk: read file + keeper in lockstep
-        alt bytes equal AND SHA-256 = catalog
-            CLI->>Disk: rename into .keepone-quarantine/RUN_ID/
-            CLI->>DB: journal "done"
-        else anything differs
-            CLI->>DB: journal "skipped" + reason
-        end
-    end
-    CLI-->>You: run id
-    opt something looks wrong
-        You->>CLI: undo RUN_ID  (files renamed back)
-    end
-    You->>CLI: purge RUN_ID  (weeks later, typed confirmation)
-    CLI->>Disk: delete only inside quarantine/RUN_ID/
-```
-
-### 8.5 The whole project: consolidate, then wipe and refill
-
-```mermaid
-stateDiagram-v2
-    [*] --> Inventory: scan / import-rclone / hash
-    Inventory --> Analyse: report
-    Analyse --> UploadToCloud: consolidate --to master
-    UploadToCloud --> VerifyCloud: re-list, every hash present?
-    VerifyCloud --> UploadToCloud: missing files
-    VerifyCloud --> Organise: organize plan → review → apply
-    Organise --> Organise: refine rules, re-run
-    Organise --> WipeSSD: layout final (HDD still has originals)
-    WipeSSD --> RefillSSD: restore --from master
-    RefillSSD --> VerifySSD: restore verifies every file
-    VerifySSD --> WipeHDD: cloud + SSD verified
-    WipeHDD --> RefillHDD
-    RefillHDD --> VerifyHDD
-    VerifyHDD --> [*]: 3 copies · 2 media · 1 off-site
-```
-
-### 8.6 Source layout
-
-```
-src/keepone/
-  quickxor.py    OneDrive QuickXorHash (pure Python, fast block-folding)
-  hashing.py     one read pass → sha256, md5, sha1, quickxor
-  catalog.py     SQLite schema + queries (sources, files, journal)
-  scanner.py     incremental walk of local sources; skips OS junk
-  cloud.py       import `rclone lsjson --hash` output
-  matching.py    union-find over shared hashes → duplicate groups
-  planner.py     pick keeper per group, write reviewable CSV plan
-  executor.py    re-verify, quarantine, journal, undo, purge
-  consolidate.py copy uniques to a Master *drive* with post-copy verification
-  cloudmaster.py upload to / restore from a *cloud* Master, with verification
-  cli.py         `keepone` command
-tests/           pytest suite (uses temp folders, never real data)
-```
-
-Dependencies: the core (catalog, dedupe, cloud Master, restore) stays Python ≥ 3.10
-standard library only, plus the external rclone tool. The v0.3 organiser is an
-optional extra (`pip install "keepone[organize]"` → pyexiftool, mutagen, guessit,
-plus the ExifTool program from Homebrew/apt), so people who only dedupe install
-nothing more.
+Moved to **[ARCHITECTURE.md](ARCHITECTURE.md)** (component, data-model,
+safety-pipeline and project-flow diagrams). How each drive and cloud account
+connects is in **[STORAGE.md](STORAGE.md)**.
 
 ## 9. Roadmap
 
@@ -632,9 +620,14 @@ nothing more.
   `--only` a folder) with full verification; cloud `verify`; nested sources
   (Master folder inside `gdrive:`) not double counted; Masters (priority ≥ 100)
   protected from cleanup; hashing progress with ETA.
-* v0.3: **organiser** (Phase 6): metadata pass (ExifTool, mutagen, guessit;
+* v0.3a: **tags**: content-keyed tag index, `tags suggest` (mines folder names
+  across every copy, writes a starter rules file), `tags auto` (file-name dates,
+  folder years, file dates, kind, found-on, rules), manual add/remove that `auto`
+  respects, `find`, portable `tags.jsonl` export/import.
+* v0.3b: **organiser** (Phase 6): metadata pass (ExifTool, mutagen, guessit;
   header-only reads for cloud files), per-content media table, `organize
-  suggest`, rules file, `organize plan/apply/undo` with server-side moves;
+  suggest`, rules file, `organize plan/apply/undo` with server-side moves,
+  XMP sidecar export, EXIF/GPS (ExifTool + reverse_geocoder), Immich people import;
   a real-rclone smoke test against a throwaway Google Drive folder.
 * v0.4: `report --html`; simple GUI (or local web page) for the family;
   perceptual photo similarity report; optional Claude-assisted suggestions

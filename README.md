@@ -10,9 +10,14 @@ drives, Google Drive and OneDrive, without downloading everything first.
 * Nothing is ever deleted directly. Duplicates are re-verified byte by byte,
   then moved to a quarantine folder on the same drive. Every run can be undone.
 
-Read **[docs/PLAN.md](docs/PLAN.md)** for the full strategy: hardware and cloud
-choices, existing tools considered, architecture diagrams and the safe order
-for wiping and refilling drives.
+## Documentation
+
+| Document | What it covers |
+|----------|----------------|
+| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | The final list of requirements, each marked built / designed / open, plus the open decisions |
+| [docs/PLAN.md](docs/PLAN.md) | Current status and next steps, the strategy, hardware and cloud choices, the phases, existing tools considered, the organising and tagging design |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Diagrams: deployment, modules, data model, cross-cloud matching, safety pipeline, project flow, planned components |
+| [docs/STORAGE.md](docs/STORAGE.md) | How each drive, computer and cloud account connects: USB, network, rclone logins, file-system compatibility, upload speeds, what flows where in each phase, hub setup |
 
 ## Install
 
