@@ -5,7 +5,7 @@ For every ``quarantine`` row, at the moment of action:
 2. they must not be the same physical file (hard link);
 3. both are read in lockstep: byte-for-byte equal AND SHA-256 equal to what the
    catalog recorded — otherwise the row is skipped;
-4. the file is *renamed* into ``<source root>/.datasafe-quarantine/<run-id>/``
+4. the file is *renamed* into ``<source root>/.keepone-quarantine/<run-id>/``
    (same drive: instant, no extra space). It is never deleted here.
 
 Everything is journaled so ``undo`` can put files back, and ``purge`` (a separate,
@@ -181,7 +181,7 @@ class PurgeResult:
 
 def purge_run(catalog: Catalog, run_id: str) -> PurgeResult:
     """Permanently delete the quarantined files of one run. Only ever touches
-    paths inside a ``.datasafe-quarantine/<run_id>/`` folder."""
+    paths inside a ``.keepone-quarantine/<run_id>/`` folder."""
     res = PurgeResult()
     roots: set[Path] = set()
     for e in catalog.journal_entries(run_id, "quarantine"):

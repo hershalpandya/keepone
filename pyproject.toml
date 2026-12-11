@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "datasafe"
+name = "keepone"
 version = "0.2.0"
 description = "Safely find and clean up byte-identical files across drives, Google Drive and OneDrive."
 readme = "README.md"
@@ -14,7 +14,7 @@ dependencies = []  # standard library only; rclone is an external tool for cloud
 dev = ["pytest>=8", "quickxorhash>=1.0.5"]
 
 [project.scripts]
-datasafe = "datasafe.cli:main"
+keepone = "keepone.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

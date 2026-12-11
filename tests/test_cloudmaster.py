@@ -4,24 +4,24 @@ from pathlib import Path
 import pytest
 from conftest import write
 
-from datasafe.cli import main
-from datasafe.cloud import import_rclone
-from datasafe.cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
-from datasafe.matching import find_groups
-from datasafe.planner import build_plan
-from datasafe.scanner import hash_source, scan_source
+from keepone.cli import main
+from keepone.cloud import import_rclone
+from keepone.cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
+from keepone.matching import find_groups
+from keepone.planner import build_plan
+from keepone.scanner import hash_source, scan_source
 
 
 @pytest.fixture
 def setup(catalog, drives, tmp_path, fake_rclone):
-    """ssd + hdd drives, a Google-like cloud whose 'DataSafe' folder is the Master."""
+    """ssd + hdd drives, a Google-like cloud whose 'KeepOne' folder is the Master."""
     cloud = tmp_path / "gcloud"
-    (cloud / "DataSafe").mkdir(parents=True)
+    (cloud / "KeepOne").mkdir(parents=True)
     write(cloud, "My Drive stuff/old.pdf", b"pdf bytes" * 50)
     ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
     hdd = catalog.add_source("hdd", str(drives["hdd"]), priority=10)
     gdrive = catalog.add_source("gdrive", str(cloud), kind="rclone", priority=5)
-    master = catalog.add_source("master", str(cloud / "DataSafe"), kind="rclone", priority=100)
+    master = catalog.add_source("master", str(cloud / "KeepOne"), kind="rclone", priority=100)
     for s in (ssd, hdd):
         scan_source(catalog, s)
     import_rclone(catalog, gdrive)
@@ -32,7 +32,7 @@ def setup(catalog, drives, tmp_path, fake_rclone):
 
 
 def master_files(cloud):
-    root = cloud / "DataSafe"
+    root = cloud / "KeepOne"
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
 
 
@@ -44,7 +44,7 @@ def test_upload_everything_once_and_verify(setup):
     assert r2.complete
     # hdd's photo and song copies are already in the Master (same content, other names)
     assert sorted(dest for _, dest in r2.planned) == ["hdd/empty1.txt", "hdd/empty2.txt", "hdd/old/same_size_different.bin"]
-    assert (cloud / "DataSafe/ssd/Photos/2009/IMG_0001.jpg").read_bytes() == drives["photo"]
+    assert (cloud / "KeepOne/ssd/Photos/2009/IMG_0001.jpg").read_bytes() == drives["photo"]
     # running again uploads nothing
     assert consolidate_to_remote(catalog, ssd, master).planned == []
     assert consolidate_to_remote(catalog, hdd, master).planned == []
@@ -54,7 +54,7 @@ def test_master_folder_is_not_double_counted_inside_gdrive(setup):
     catalog, ssd, hdd, gdrive, master, cloud, drives = setup
     consolidate_to_remote(catalog, ssd, master)
     import_rclone(catalog, gdrive)
-    assert all(not r["rel_path"].startswith("DataSafe/") for r in catalog.files(gdrive.id))
+    assert all(not r["rel_path"].startswith("KeepOne/") for r in catalog.files(gdrive.id))
 
 
 def test_cloud_to_cloud_without_shared_hash_uses_byte_check(setup, tmp_path):
@@ -94,11 +94,11 @@ def test_interrupted_upload_resumes(setup, fake_rclone):
 
 def test_name_clash_never_overwrites(setup):
     catalog, ssd, hdd, gdrive, master, cloud, drives = setup
-    write(cloud, "DataSafe/ssd/Docs/taxes.txt", b"a different file that is already in the Master")
+    write(cloud, "KeepOne/ssd/Docs/taxes.txt", b"a different file that is already in the Master")
     res = consolidate_to_remote(catalog, ssd, master)
     assert res.complete
-    assert (cloud / "DataSafe/ssd/Docs/taxes.txt").read_bytes().startswith(b"a different file")
-    assert (cloud / "DataSafe/ssd/Docs/taxes (2).txt").read_bytes() == drives["doc"]
+    assert (cloud / "KeepOne/ssd/Docs/taxes.txt").read_bytes().startswith(b"a different file")
+    assert (cloud / "KeepOne/ssd/Docs/taxes (2).txt").read_bytes() == drives["doc"]
 
 
 def test_free_space_check(setup, fake_rclone):
@@ -176,8 +176,8 @@ def test_restore_refuses_when_drive_too_small(setup, tmp_path, monkeypatch):
 def test_verify_remote_detects_changes(setup):
     catalog, ssd, hdd, gdrive, master, cloud, drives = setup
     consolidate_to_remote(catalog, ssd, master)
-    (cloud / "DataSafe/ssd/Music/song.mp3").write_bytes(b"\0" * 30_000)  # same size, damaged
-    (cloud / "DataSafe/ssd/Docs/taxes.txt").unlink()
+    (cloud / "KeepOne/ssd/Music/song.mp3").write_bytes(b"\0" * 30_000)  # same size, damaged
+    (cloud / "KeepOne/ssd/Docs/taxes.txt").unlink()
     r = verify_remote(catalog, master)
     assert r.changed == ["ssd/Music/song.mp3"] and r.missing == ["ssd/Docs/taxes.txt"] and r.ok == 2
 

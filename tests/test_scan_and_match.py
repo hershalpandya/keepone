@@ -2,8 +2,8 @@ import os
 
 from conftest import write
 
-from datasafe.matching import find_groups
-from datasafe.scanner import files_needing_hash, hash_source, scan_source
+from keepone.matching import find_groups
+from keepone.scanner import files_needing_hash, hash_source, scan_source
 
 
 def setup_sources(catalog, drives):
@@ -101,7 +101,7 @@ def test_hash_skips_files_changed_since_scan(catalog, tmp_path):
 
 
 def test_report_warns_when_hashing_ran_too_early(catalog, drives):
-    from datasafe.report import build_report
+    from keepone.report import build_report
 
     ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
     scan_source(catalog, ssd)
@@ -110,7 +110,7 @@ def test_report_warns_when_hashing_ran_too_early(catalog, drives):
     scan_source(catalog, hdd)
     hash_source(catalog, hdd)
     report = build_report(catalog)
-    assert "NOT COMPLETE" in report and "datasafe hash ssd" in report
+    assert "NOT COMPLETE" in report and "keepone hash ssd" in report
     hash_source(catalog, ssd)  # re-running picks up the new collisions
     assert "NOT COMPLETE" not in build_report(catalog)
     assert len(find_groups(catalog)) == 2

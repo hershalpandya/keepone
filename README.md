@@ -1,4 +1,4 @@
-# DataSafe
+# KeepOne
 
 Find and **safely** clean up byte-for-byte identical files spread across external
 drives, Google Drive and OneDrive, without downloading everything first.
@@ -27,29 +27,29 @@ python3 -m venv .venv
 ## Quick start
 
 ```bash
-datasafe init
-datasafe add-source ssd /Volumes/SSD --priority 20
-datasafe add-source hdd /Volumes/HDD --priority 10
-datasafe add-source gdrive gdrive: --kind rclone
-datasafe scan ssd && datasafe scan hdd          # read-only
-datasafe import-rclone gdrive                   # read-only, no downloads
-datasafe hash ssd && datasafe hash hdd          # read-only; after ALL sources are scanned
-datasafe report
-datasafe plan --out plan.csv                    # writes a CSV, changes nothing
-datasafe apply plan.csv --dry-run               # verifies, moves nothing
-datasafe apply plan.csv                         # quarantines; prints a run id
-datasafe undo RUN_ID                            # put everything back
-datasafe purge RUN_ID                           # permanent, asks you to type the id
+keepone init
+keepone add-source ssd /Volumes/SSD --priority 20
+keepone add-source hdd /Volumes/HDD --priority 10
+keepone add-source gdrive gdrive: --kind rclone
+keepone scan ssd && keepone scan hdd          # read-only
+keepone import-rclone gdrive                   # read-only, no downloads
+keepone hash ssd && keepone hash hdd          # read-only; after ALL sources are scanned
+keepone report
+keepone plan --out plan.csv                    # writes a CSV, changes nothing
+keepone apply plan.csv --dry-run               # verifies, moves nothing
+keepone apply plan.csv                         # quarantines; prints a run id
+keepone undo RUN_ID                            # put everything back
+keepone purge RUN_ID                           # permanent, asks you to type the id
 
 # v0.2: a cloud folder as the consolidated Master library
-datasafe add-source master "gdrive:DataSafe Library" --kind rclone --priority 100
-datasafe hash ssd --all
-datasafe consolidate --from ssd --to master --max-transfer 700G   # upload + verify; rerun to resume
-datasafe restore --from master --to ssd-new                       # refill a wiped drive + verify
+keepone add-source master "gdrive:KeepOne Library" --kind rclone --priority 100
+keepone hash ssd --all
+keepone consolidate --from ssd --to master --max-transfer 700G   # upload + verify; rerun to resume
+keepone restore --from master --to ssd-new                       # refill a wiped drive + verify
 ```
 
-The catalog lives at `~/.datasafe/catalog.db` (override with `--catalog` or
-`DATASAFE_CATALOG`). It contains your file names: keep it private and never
+The catalog lives at `~/.keepone/catalog.db` (override with `--catalog` or
+`KEEPONE_CATALOG`). It contains your file names: keep it private and never
 commit it.
 
 ## Tests

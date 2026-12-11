@@ -1,4 +1,4 @@
-"""``datasafe`` command line."""
+"""``keepone`` command line."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def cmd_plan(args) -> int:
         print(f"Plan written to {args.out}: {s['groups']:,} groups; "
               f"{s['quarantine_files']:,} local files to quarantine ({human(s['quarantine_bytes'])})"
               + (f"; {s['cloud_delete_files']:,} cloud files ({human(s['cloud_delete_bytes'])})" if args.include_cloud else ""))
-        print("Review it (you may change any 'quarantine' to 'keep'), then run: datasafe apply", args.out)
+        print("Review it (you may change any 'quarantine' to 'keep'), then run: keepone apply", args.out)
     return 0
 
 
@@ -131,7 +131,7 @@ def cmd_apply(args) -> int:
         for label, why in res.skipped[:50]:
             print(f"  skipped {label}: {why}")
         if res.run_id:
-            print(f"Run id: {res.run_id}   (undo with: datasafe undo {res.run_id})")
+            print(f"Run id: {res.run_id}   (undo with: keepone undo {res.run_id})")
         if args.cloud_list_dir:
             for name, f, n, cmd in export_cloud_deletes(c, rows, args.cloud_list_dir):
                 print(f"Cloud list for {name}: {n:,} files in {f}\n  {cmd}")
@@ -170,7 +170,7 @@ def cmd_consolidate(args) -> int:
         verb = "Would copy" if args.dry_run else "Copied and verified"
         print(f"{verb} {len(res.copied):,} files ({human(res.bytes)}); already on master {res.already_present:,}")
         if res.not_hashed:
-            print(f"  {res.not_hashed:,} files are not hashed yet — run: datasafe hash {args.from_} --all")
+            print(f"  {res.not_hashed:,} files are not hashed yet — run: keepone hash {args.from_} --all")
         for p, why in res.errors[:50]:
             print(f"  error {p}: {why}")
     return 0 if not res.errors else 1
@@ -183,7 +183,7 @@ def _consolidate_cloud(c, src, master, args) -> int:
     print(f"{len(res.planned):,} files ({human(res.bytes)}) to upload; already in the Master {res.already_present:,}"
           + (f"; no content (e.g. Google Docs) {res.no_content:,}" if res.no_content else ""))
     if res.not_hashed:
-        print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: datasafe hash {src.name} --all")
+        print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: keepone hash {src.name} --all")
     if args.dry_run:
         for rel, dest in res.planned[:20]:
             print(f"  {rel}  ->  {master.name}:{dest}")
@@ -235,7 +235,7 @@ def cmd_verify(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="datasafe", description="Safely find and clean up byte-identical files across drives and clouds.")
+    p = argparse.ArgumentParser(prog="keepone", description="Safely find and clean up byte-identical files across drives and clouds.")
     p.add_argument("--catalog", type=Path, default=default_catalog_path(), help="catalog file (default: %(default)s)")
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="command", required=True)

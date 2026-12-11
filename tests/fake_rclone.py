@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from datasafe.quickxor import QuickXorHash  # noqa: E402
+from keepone.quickxor import QuickXorHash  # noqa: E402
 
 MARKER = ".fake-rclone-hashes"
 copied = 0

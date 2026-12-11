@@ -1,9 +1,9 @@
-# DataSafe — plan for consolidating 20 years of files
+# KeepOne — plan for consolidating 20 years of files
 
 ## 1. The core idea: identify files by *content*, never by metadata
 
 Created/modified dates, names and folders change every time a file is copied,
-synced, opened or moved. The **bytes** do not. So DataSafe identifies every file
+synced, opened or moved. The **bytes** do not. So KeepOne identifies every file
 by a cryptographic hash of its contents (SHA-256). Two files with the same size
 and the same SHA-256 are byte-for-byte identical — the chance of an accidental
 collision is effectively zero (far smaller than the chance of a disk error).
@@ -23,7 +23,7 @@ The trick that makes this work with ~30 GB free on the laptop:
 | Google Drive        | Google already stores an **MD5** (and SHA-1/SHA-256) for every uploaded file; we read it through the API | **No** |
 | OneDrive            | Microsoft stores a **QuickXorHash** for every file; we read it through the API | **No** |
 
-Because DataSafe computes *all* of these hashes for local files, a local file can
+Because KeepOne computes *all* of these hashes for local files, a local file can
 be matched against Google Drive (via MD5) and OneDrive (via QuickXorHash) without
 pulling the cloud copy down. Cloud listings are fetched with
 [rclone](https://rclone.org) (`rclone lsjson --hash`), a mature, widely used
@@ -31,7 +31,7 @@ open-source tool, so we never have to write our own Google/Microsoft login code.
 
 Only one rare case needs a download: a Google Drive file and a OneDrive file that
 exist *only* in the cloud, have the same size, and share no common hash type.
-DataSafe lists these so they can be fetched one at a time and checked.
+KeepOne lists these so they can be fetched one at a time and checked.
 
 Google-native Docs/Sheets/Slides have no file bytes (and no hash); they are
 reported separately and left alone.
@@ -58,7 +58,7 @@ HDD and copy the clean library back onto them.
 (Google One, 2 TB tier)**:
 
 * rclone gets **MD5, SHA-1 and SHA-256** for every uploaded file without
-  downloading, so DataSafe can prove each upload is byte-identical.
+  downloading, so KeepOne can prove each upload is byte-identical.
 * Part of the data is already there, so it does not need uploading again.
 * The family can browse it (Photos, Drive app, sharing) with no extra tools.
 * Uploads go straight from the USB drive to the cloud, so the laptop's
@@ -79,7 +79,7 @@ Check current prices before buying; plans change.
 
 **The 1 TB drives might be too small.** If the deduplicated library is
 bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
-`datasafe report` first, then decide:
+`keepone report` first, then decide:
 
 * ≤ 900 GB: each old drive gets a full copy (cloud + SSD + HDD = 3 copies).
 * Bigger: split it (SSD = photos/documents, HDD = media), or buy one larger
@@ -91,7 +91,7 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
    check that every local SHA-256/MD5 now exists in the cloud.
 2. Wipe the **SSD** only. The HDD still holds the originals, so two copies
    exist throughout. Copy the library down from the cloud and run
-   `datasafe verify ssd`.
+   `keepone verify ssd`.
 3. Now cloud + SSD both hold verified copies. Wipe the **HDD**, copy, and
    verify.
 4. Keep the cloud copy. That is the 3-2-1 rule: 3 copies, 2 kinds of
@@ -99,14 +99,14 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
 
 ### The old Dell PC (Ubuntu) and Nextcloud
 
-**Recommended use: make the Dell the always-on "DataSafe workstation".**
+**Recommended use: make the Dell the always-on "KeepOne workstation".**
 
 * Hashing about 1.4 TB over USB and uploading for 2–3 days would tie up the
   Mac. The Dell can do it unattended, with the external drives plugged into
   it.
 * **Linux reads and writes NTFS drives**, which macOS cannot. If the old
   drives are NTFS, only the Dell can quarantine files on them.
-* DataSafe uses only the Python standard library plus rclone, so it runs on
+* KeepOne uses only the Python standard library plus rclone, so it runs on
   Ubuntu as-is. The catalog lives on the Dell's internal disk.
 * Check for **USB 3** ports (blue). Old USB 2 tops out around 35 MB/s, which
   means about 11 hours per full read of a 1.4 TB set. A cheap USB 3 PCIe card
@@ -125,7 +125,7 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
 * Verdict: start without it. Use Google One as the off-site Master and the
   Dell as the worker. If the family later wants a private home cloud, add
   Nextcloud (or plain Samba file sharing, which is simpler) on a big internal
-  disk in the Dell as an *extra* copy. DataSafe treats it as just another
+  disk in the Dell as an *extra* copy. KeepOne treats it as just another
   rclone source.
 
 ### Alternative: a new local disk
@@ -136,7 +136,7 @@ copies exist elsewhere.**
 
 Format the new drives as **APFS** (Mac-only) or **exFAT** (Mac + Windows for the
 family). Note: macOS cannot write to NTFS drives, so if the existing drives are
-NTFS, DataSafe can index them but cannot quarantine files on them from a Mac.
+NTFS, KeepOne can index them but cannot quarantine files on them from a Mac.
 
 ## 4. Safety rules (built into the software, not just good intentions)
 
@@ -149,7 +149,7 @@ NTFS, DataSafe can index them but cannot quarantine files on them from a Mac.
    (when both are on reachable disks) compares them byte-by-byte. If anything
    changed since the plan was made, that action is skipped.
 4. **Quarantine, not delete.** Duplicates are *moved* into a
-   `.datasafe-quarantine/<run-id>/` folder on the **same drive** (an instant
+   `.keepone-quarantine/<run-id>/` folder on the **same drive** (an instant
    rename — no copying, no extra space). Their original paths are journaled.
 5. **Undo.** `undo <run-id>` puts every quarantined file back where it was.
 6. **Purge is separate and deliberate.** Emptying the quarantine is its own
@@ -160,13 +160,13 @@ NTFS, DataSafe can index them but cannot quarantine files on them from a Mac.
    inode are recorded but never treated as removable duplicates (deleting one
    frees no space).
 9. **Cloud deletions are not automated in v1.** For Google Drive/OneDrive,
-   DataSafe exports a list you can feed to `rclone delete --files-from` (which
+   KeepOne exports a list you can feed to `rclone delete --files-from` (which
    sends files to the cloud's own trash, recoverable for 30 days).
 
 ## 5. Workflow, step by step
 
 ```
-Phase 0  Setup        install DataSafe + rclone, buy Master drive(s)
+Phase 0  Setup        install KeepOne + rclone, buy Master drive(s)
 Phase 1  Inventory    index every source (read-only)
 Phase 2  Analyse      find duplicate groups, see how much space is wasted
 Phase 3  Consolidate  copy one verified copy of every unique file to Master
@@ -178,22 +178,22 @@ Phase 6  Organise     (later) sort Master into Photos/Year, Music/Artist, …
 ### Phase 1 — Inventory (all read-only)
 
 ```bash
-datasafe init                                  # creates ~/.datasafe/catalog.db
-datasafe add-source ssd   /Volumes/SSD1TB  --priority 20
-datasafe add-source hdd   /Volumes/HDD1TB  --priority 10
-datasafe add-source gdrive gdrive:         --kind rclone --priority 5
-datasafe add-source onedrive onedrive:     --kind rclone --priority 5
-datasafe scan ssd                              # fast: names + sizes only
-datasafe scan hdd
-datasafe import-rclone gdrive                  # runs `rclone lsjson -R --hash`
-datasafe import-rclone onedrive
-datasafe hash ssd                              # hashes files whose size collides
-datasafe hash hdd
+keepone init                                  # creates ~/.keepone/catalog.db
+keepone add-source ssd   /Volumes/SSD1TB  --priority 20
+keepone add-source hdd   /Volumes/HDD1TB  --priority 10
+keepone add-source gdrive gdrive:         --kind rclone --priority 5
+keepone add-source onedrive onedrive:     --kind rclone --priority 5
+keepone scan ssd                              # fast: names + sizes only
+keepone scan hdd
+keepone import-rclone gdrive                  # runs `rclone lsjson -R --hash`
+keepone import-rclone onedrive
+keepone hash ssd                              # hashes files whose size collides
+keepone hash hdd
 ```
 
 **Order matters:** scan/import *every* source before hashing, because "does this
 size collide?" can only be answered once all sizes are known. If you add a
-source later, just run `hash` again; `datasafe report` prints a
+source later, just run `hash` again; `keepone report` prints a
 "NOT COMPLETE" warning naming the sources that still need it.
 
 Scanning is **incremental and resumable**: if a drive is unplugged midway, run
@@ -208,21 +208,21 @@ have a duplicate, so by default only size-colliding files are hashed. Use
 ### Phase 2 — Analyse
 
 ```bash
-datasafe report             # wasted space per source, biggest duplicate groups
+keepone report             # wasted space per source, biggest duplicate groups
 ```
 
 ### Phase 3–4 — Consolidate into the cloud Master & verify (v0.2)
 
 ```bash
 # the Master is a folder inside Google Drive; priority >= 100 = never cleaned up
-datasafe add-source master "gdrive:DataSafe Library" --kind rclone --priority 100
-datasafe hash ssd --all && datasafe hash hdd --all       # every file needs a fingerprint
-datasafe consolidate --from ssd --to master --dry-run    # what would be uploaded
-datasafe consolidate --from ssd --to master --max-transfer 700G
-datasafe consolidate --from hdd --to master --max-transfer 700G
-datasafe consolidate --from onedrive --to master         # cloud -> cloud, streamed
-datasafe consolidate --from gdrive --to master           # loose Google files too
-datasafe verify master                                   # re-list, compare with catalog
+keepone add-source master "gdrive:KeepOne Library" --kind rclone --priority 100
+keepone hash ssd --all && keepone hash hdd --all       # every file needs a fingerprint
+keepone consolidate --from ssd --to master --dry-run    # what would be uploaded
+keepone consolidate --from ssd --to master --max-transfer 700G
+keepone consolidate --from hdd --to master --max-transfer 700G
+keepone consolidate --from onedrive --to master         # cloud -> cloud, streamed
+keepone consolidate --from gdrive --to master           # loose Google files too
+keepone verify master                                   # re-list, compare with catalog
 ```
 
 What `consolidate` does to a cloud Master:
@@ -245,7 +245,7 @@ What `consolidate` does to a cloud Master:
    what is still missing. `--max-transfer 700G` stays under Google's daily
    upload limit; just run it again the next day.
 
-`datasafe hash` shows progress with throughput and an ETA.
+`keepone hash` shows progress with throughput and an ETA.
 
 ### Phase 4b — Wipe and refill the old drives (v0.2)
 
@@ -253,11 +253,11 @@ After the Master is complete and verified, follow the wipe order in section 3:
 
 ```bash
 # format the SSD yourself (Disk Utility / Ubuntu Disks), then:
-datasafe add-source ssd-new /Volumes/SSD --priority 50
-datasafe restore --from master --to ssd-new --dry-run     # size check
-datasafe restore --from master --to ssd-new               # copy + hash + verify every file
+keepone add-source ssd-new /Volumes/SSD --priority 50
+keepone restore --from master --to ssd-new --dry-run     # size check
+keepone restore --from master --to ssd-new               # copy + hash + verify every file
 # library bigger than the drive? restore part of it:
-datasafe restore --from master --to ssd-new --only ssd/Photos
+keepone restore --from master --to ssd-new --only ssd/Photos
 ```
 
 `restore` refuses to start if the drive is too small. Afterwards it hashes
@@ -267,10 +267,10 @@ lists anything that is missing or different.
 ### Phase 5 — Clean up
 
 ```bash
-datasafe plan --out plan.csv        # review this in Numbers/Excel
-datasafe apply plan.csv             # quarantines; prints a run id
-datasafe undo <run-id>              # if anything looks wrong
-datasafe purge <run-id>             # weeks later, when you are sure
+keepone plan --out plan.csv        # review this in Numbers/Excel
+keepone apply plan.csv             # quarantines; prints a run id
+keepone undo <run-id>              # if anything looks wrong
+keepone purge <run-id>             # weeks later, when you are sure
 ```
 
 Which copy is kept is decided by, in order: source priority (Master highest),
@@ -285,7 +285,7 @@ shallower/shorter path, older modification time.
 * The same song encoded at different bitrates, same for video.
 * Different versions of the same document.
 
-These are visual/human decisions; DataSafe will only ever suggest them.
+These are visual/human decisions; KeepOne will only ever suggest them.
 
 ## 7. Existing tools and libraries — what we reuse and why we still write code
 
@@ -322,7 +322,7 @@ and write code only for the glue none of them provide.
 | `imagehash`, `exiftool`/`pyexiftool`, `mutagen`, `osxphotos` | **Later phases** (similar-photo report, organising by date/tags). |
 | Existing PyPI "dupe finder" packages (dup-file-finder, fscatalog, hoardy, dedrive…) | Small/young projects, local-only or single-cloud; none matches across local + Google + OneDrive with a safety journal. |
 
-### So what does DataSafe actually add?
+### So what does KeepOne actually add?
 1. A **persistent catalog** spanning drives that are never plugged in together
    *and* cloud accounts.
 2. **Multi-hash identity**: one disk read yields SHA-256 + MD5 + SHA-1 +
@@ -341,8 +341,8 @@ fine complement and needs nothing from us.
 ```mermaid
 flowchart LR
     subgraph Home["Home"]
-        subgraph Dell["Old Dell PC · Ubuntu (DataSafe workstation)"]
-            CLI["datasafe CLI<br/>(Python stdlib)"]
+        subgraph Dell["Old Dell PC · Ubuntu (KeepOne workstation)"]
+            CLI["keepone CLI<br/>(Python stdlib)"]
             DB[("catalog.db<br/>SQLite")]
             RC["rclone"]
             CLI --- DB
@@ -350,7 +350,7 @@ flowchart LR
         end
         SSD[["SSD 1 TB<br/>USB"]]
         HDD[["HDD 1 TB<br/>USB"]]
-        MAC["Mac<br/>(optional: run DataSafe here too)"]
+        MAC["Mac<br/>(optional: run KeepOne here too)"]
     end
     subgraph Cloud["Cloud (off-site)"]
         GD[("Google Drive<br/>Google One 2 TB<br/>= cloud Master<br/>MD5 · SHA-1 · SHA-256")]
@@ -374,7 +374,7 @@ flowchart TB
         REMOTE[("rclone remotes<br/>gdrive: · onedrive:")]
     end
 
-    subgraph Core["datasafe package"]
+    subgraph Core["keepone package"]
         SCAN["scanner.py<br/>walk · skip OS junk ·<br/>size-first selection"]
         HASH["hashing.py + quickxor.py<br/>one read pass →<br/>SHA-256 · MD5 · SHA-1 · QuickXor"]
         CLOUD["cloud.py<br/>stream-parse rclone lsjson"]
@@ -385,7 +385,7 @@ flowchart TB
         EXEC["executor.py<br/>re-verify · quarantine ·<br/>undo · purge"]
         CONS["consolidate.py<br/>copy uniques → verify ·<br/>bit-rot check"]
         CM["cloudmaster.py<br/>upload missing content ·<br/>re-list + verify · restore"]
-        CLI["cli.py — datasafe"]
+        CLI["cli.py — keepone"]
     end
 
     HUMAN(("You<br/>review plan.csv"))
@@ -396,7 +396,7 @@ flowchart TB
     CAT --> MATCH
     MATCH --> REPORT
     MATCH --> PLAN --> HUMAN -->|"edited plan.csv"| EXEC
-    EXEC -->|"rename into .datasafe-quarantine/"| LOCAL
+    EXEC -->|"rename into .keepone-quarantine/"| LOCAL
     EXEC -->|"journal"| CAT
     EXEC -->|"--files-from lists"| REMOTE
     CAT --> CONS -->|"copy + SHA-256 check"| LOCAL
@@ -423,7 +423,7 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     actor You
-    participant CLI as datasafe
+    participant CLI as keepone
     participant DB as catalog.db
     participant Disk as USB drive
 
@@ -436,7 +436,7 @@ sequenceDiagram
         CLI->>DB: row matches catalog? keeper present? not same inode?
         CLI->>Disk: read file + keeper in lockstep
         alt bytes equal AND SHA-256 = catalog
-            CLI->>Disk: rename into .datasafe-quarantine/RUN_ID/
+            CLI->>Disk: rename into .keepone-quarantine/RUN_ID/
             CLI->>DB: journal "done"
         else anything differs
             CLI->>DB: journal "skipped" + reason
@@ -471,7 +471,7 @@ stateDiagram-v2
 ### 8.6 Source layout
 
 ```
-src/datasafe/
+src/keepone/
   quickxor.py    OneDrive QuickXorHash (pure Python, fast block-folding)
   hashing.py     one read pass → sha256, md5, sha1, quickxor
   catalog.py     SQLite schema + queries (sources, files, journal)
@@ -482,7 +482,7 @@ src/datasafe/
   executor.py    re-verify, quarantine, journal, undo, purge
   consolidate.py copy uniques to a Master *drive* with post-copy verification
   cloudmaster.py upload to / restore from a *cloud* Master, with verification
-  cli.py         `datasafe` command
+  cli.py         `keepone` command
 tests/           pytest suite (uses temp folders, never real data)
 ```
 

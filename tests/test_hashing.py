@@ -1,8 +1,8 @@
 import hashlib
 import os
 
-from datasafe.hashing import files_identical, hash_file, sha256_file
-from datasafe.quickxor import QuickXorHash
+from keepone.hashing import files_identical, hash_file, sha256_file
+from keepone.quickxor import QuickXorHash
 
 
 def test_hash_file_all_algorithms(tmp_path):

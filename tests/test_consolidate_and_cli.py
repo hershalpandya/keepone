@@ -2,9 +2,9 @@ import os
 
 from conftest import lsjson, write
 
-from datasafe.cli import main
-from datasafe.consolidate import consolidate, verify_source
-from datasafe.scanner import hash_source, scan_source
+from keepone.cli import main
+from keepone.consolidate import consolidate, verify_source
+from keepone.scanner import hash_source, scan_source
 
 
 def test_consolidate_copies_unique_content_once(catalog, drives, tmp_path):
@@ -102,7 +102,7 @@ def test_cli_purge_requires_typed_confirmation(drives, tmp_path, monkeypatch, ca
     run_id = capsys.readouterr().out.split("Run id: ")[1].split()[0]
     monkeypatch.setattr("builtins.input", lambda _: "no")
     assert run("purge", run_id) == 1
-    assert (drives["hdd"] / ".datasafe-quarantine" / run_id).exists()
+    assert (drives["hdd"] / ".keepone-quarantine" / run_id).exists()
     monkeypatch.setattr("builtins.input", lambda _: run_id)
     assert run("purge", run_id) == 0
-    assert not (drives["hdd"] / ".datasafe-quarantine" / run_id).exists()
+    assert not (drives["hdd"] / ".keepone-quarantine" / run_id).exists()

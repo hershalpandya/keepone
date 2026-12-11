@@ -16,7 +16,7 @@ from typing import Callable
 from .catalog import Catalog, Source, under_prefix
 from .hashing import hash_file
 
-QUARANTINE_DIR = ".datasafe-quarantine"
+QUARANTINE_DIR = ".keepone-quarantine"
 
 # OS / tool junk that is never worth cataloguing.
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".localized", "Icon\r"}

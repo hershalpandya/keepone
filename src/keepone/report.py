@@ -41,7 +41,7 @@ def build_report(catalog: Catalog, *, top: int = 20, cloud_only: bool = False) -
         lines.append("")
         lines.append("NOT COMPLETE: these files may have duplicates but are not hashed yet:")
         for name, n in pending:
-            lines.append(f"  {name}: {n:,} files  ->  run: datasafe hash {name}")
+            lines.append(f"  {name}: {n:,} files  ->  run: keepone hash {name}")
 
     groups = find_groups(catalog)
     wasted = sum(g.wasted_bytes for g in groups)

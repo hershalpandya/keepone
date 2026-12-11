@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from datasafe.quickxor import QuickXorHash, normalize_quickxor, reference_quickxor
+from keepone.quickxor import QuickXorHash, normalize_quickxor, reference_quickxor
 
 SIZES = [0, 1, 2, 11, 19, 20, 21, 159, 160, 161, 319, 320, 321, 1000, 4097, 65_537]
 

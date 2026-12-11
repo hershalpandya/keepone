@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from datasafe.catalog import Catalog
+from keepone.catalog import Catalog
 
 
 @pytest.fixture

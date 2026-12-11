@@ -1,4 +1,4 @@
-"""SQLite catalog: everything DataSafe knows about every file on every source.
+"""SQLite catalog: everything KeepOne knows about every file on every source.
 
 The catalog is the only thing that needs to live on the laptop. Drives can be
 plugged in one at a time; cloud accounts are listed through rclone.
@@ -77,10 +77,10 @@ HASH_COLUMNS = ("sha256", "md5", "sha1", "quickxor")
 
 
 def default_catalog_path() -> Path:
-    env = os.environ.get("DATASAFE_CATALOG")
+    env = os.environ.get("KEEPONE_CATALOG")
     if env:
         return Path(env).expanduser()
-    return Path.home() / ".datasafe" / "catalog.db"
+    return Path.home() / ".keepone" / "catalog.db"
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,7 @@ class Catalog:
 
     def nested_prefixes(self, source: Source) -> list[str]:
         """Relative paths inside ``source`` that belong to *other* sources (e.g. a
-        cloud Master folder ``gdrive:DataSafe Library`` inside ``gdrive:``). They
+        cloud Master folder ``gdrive:KeepOne Library`` inside ``gdrive:``). They
         are skipped when scanning/importing ``source`` so nothing is counted twice."""
         out = []
         for other in self.sources():

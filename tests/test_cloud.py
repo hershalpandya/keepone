@@ -5,11 +5,11 @@ import os
 
 from conftest import lsjson
 
-from datasafe.cloud import import_entries, import_rclone, iter_lsjson, parse_modtime
-from datasafe.matching import find_groups, unresolved_candidates
-from datasafe.quickxor import QuickXorHash
-from datasafe.report import build_report
-from datasafe.scanner import hash_source, scan_source
+from keepone.cloud import import_entries, import_rclone, iter_lsjson, parse_modtime
+from keepone.matching import find_groups, unresolved_candidates
+from keepone.quickxor import QuickXorHash
+from keepone.report import build_report
+from keepone.scanner import hash_source, scan_source
 
 
 def test_iter_lsjson_line_and_pretty_formats():

@@ -72,7 +72,7 @@ def consolidate(
             res.bytes += row["size"]
             have.add(row["sha256"])
             continue
-        tmp = dest.with_name(dest.name + ".datasafe-partial")
+        tmp = dest.with_name(dest.name + ".keepone-partial")
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(s_path, tmp)

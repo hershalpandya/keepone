@@ -149,7 +149,7 @@ def consolidate_to_remote(
     extra = ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
     dest_base = remote_join(master.root, base) if base else master.root
 
-    with tempfile.TemporaryDirectory(prefix="datasafe-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="keepone-") as tmp:
         listfile = Path(tmp) / "upload.txt"
         if straight:
             write_files_from((row["rel_path"] for row, _ in straight), listfile)

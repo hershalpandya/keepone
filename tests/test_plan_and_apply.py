@@ -4,11 +4,11 @@ import os
 import pytest
 from conftest import write
 
-from datasafe.executor import apply_plan, export_cloud_deletes, purge_run, undo_run, verify_pair
-from datasafe.cloud import import_entries
-from datasafe.matching import find_groups
-from datasafe.planner import build_plan, choose_keeper, junk_score, read_plan, write_plan
-from datasafe.scanner import QUARANTINE_DIR, hash_source, scan_source
+from keepone.executor import apply_plan, export_cloud_deletes, purge_run, undo_run, verify_pair
+from keepone.cloud import import_entries
+from keepone.matching import find_groups
+from keepone.planner import build_plan, choose_keeper, junk_score, read_plan, write_plan
+from keepone.scanner import QUARANTINE_DIR, hash_source, scan_source
 
 
 @pytest.fixture
