@@ -1,0 +1,100 @@
+import base64
+import hashlib
+import io
+import os
+
+from conftest import lsjson
+
+from datasafe.cloud import import_entries, import_rclone, iter_lsjson, parse_modtime
+from datasafe.matching import find_groups, unresolved_candidates
+from datasafe.quickxor import QuickXorHash
+from datasafe.report import build_report
+from datasafe.scanner import hash_source, scan_source
+
+
+def test_iter_lsjson_line_and_pretty_formats():
+    entries = [{"Path": "a", "Size": 1}, {"Path": "b, c", "Size": 2}]
+    assert list(iter_lsjson(io.StringIO(lsjson(entries)))) == entries
+    pretty = '[\n  {\n    "Path": "a",\n    "Size": 1\n  },\n  {\n    "Path": "b",\n    "Size": 2\n  }\n]'
+    assert [e["Path"] for e in iter_lsjson(io.StringIO(pretty))] == ["a", "b"]
+    assert list(iter_lsjson(io.StringIO("[]"))) == []
+    assert list(iter_lsjson(io.StringIO("[\n]\n"))) == []
+
+
+def test_parse_modtime_nanoseconds():
+    assert parse_modtime("2017-05-31T16:15:57.034468261+01:00") == parse_modtime("2017-05-31T15:15:57.034468Z")
+    assert parse_modtime(None) is None and parse_modtime("garbage") is None
+
+
+def _cloud_world(catalog, tmp_path, drives):
+    photo, song = drives["photo"], drives["song"]
+    ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
+    g = catalog.add_source("gdrive", "gdrive:", kind="rclone", priority=5)
+    o = catalog.add_source("onedrive", "onedrive:", kind="rclone", priority=5)
+    cloud_only = os.urandom(777)
+    import_entries(catalog, g, [
+        {"Path": "Pictures/IMG_0001.jpg", "Size": len(photo), "ModTime": "2015-01-01T00:00:00Z",
+         "Hashes": {"md5": hashlib.md5(photo).hexdigest()}},
+        {"Path": "Shared/Budget", "Size": -1, "Hashes": {}},  # Google Sheet
+        {"Path": "only-in-google.bin", "Size": 777, "Hashes": {"md5": hashlib.md5(cloud_only).hexdigest()}},
+        {"Path": "folder", "IsDir": True},
+    ])
+    import_entries(catalog, o, [
+        {"Path": "Music/song.mp3", "Size": len(song),
+         "Hashes": {"quickxor": base64.b64encode(QuickXorHash(song).digest()).decode()}},  # Graph style
+        {"Path": "Camera Roll/IMG_0001.jpg", "Size": len(photo),
+         "Hashes": {"quickxor": QuickXorHash(photo).hexdigest()}},  # rclone style hex
+        {"Path": "only-in-onedrive.bin", "Size": 777, "Hashes": {"quickxor": QuickXorHash(cloud_only).hexdigest()}},
+    ])
+    scan_source(catalog, ssd)
+    hash_source(catalog, ssd)
+    return ssd, g, o
+
+
+def test_local_file_bridges_google_md5_and_onedrive_quickxor(catalog, tmp_path, drives):
+    _cloud_world(catalog, tmp_path, drives)
+    groups = {frozenset(m.display for m in gr.members) for gr in find_groups(catalog)}
+    assert frozenset({
+        str(drives["ssd"] / "Photos/2009/IMG_0001.jpg"),
+        "gdrive:Pictures/IMG_0001.jpg",
+        "onedrive:Camera Roll/IMG_0001.jpg",
+    }) in groups
+    assert frozenset({str(drives["ssd"] / "Music/song.mp3"), "onedrive:Music/song.mp3"}) in groups
+
+
+def test_cloud_only_pairs_reported_as_unresolved(catalog, tmp_path, drives):
+    _cloud_world(catalog, tmp_path, drives)
+    pairs = {frozenset((a.display, b.display)) for a, b in unresolved_candidates(catalog)}
+    assert frozenset(("gdrive:only-in-google.bin", "onedrive:only-in-onedrive.bin")) in pairs
+    report = build_report(catalog, cloud_only=True)
+    assert "Cloud files without any hash (e.g. Google Docs): 1" in report
+    assert "gdrive:only-in-google.bin" in report
+    assert "gdrive:Pictures/IMG_0001.jpg" not in report.split("ONLY in the cloud")[1]
+
+
+def test_import_from_saved_json_and_missing_detection(catalog, tmp_path):
+    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    f = tmp_path / "g.json"
+    f.write_text(lsjson([{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "A" * 32}},
+                         {"Path": "b.txt", "Size": 3, "Hashes": {"md5": "b" * 32}}]))
+    st = import_rclone(catalog, g, json_file=f)
+    assert st.files == 2
+    assert {r["md5"] for r in catalog.files(g.id)} == {"a" * 32, "b" * 32}  # lowercased
+    f.write_text(lsjson([{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "a" * 32}}]))
+    st = import_rclone(catalog, g, json_file=f)
+    assert st.missing == 1 and [r["rel_path"] for r in catalog.files(g.id)] == ["a.txt"]
+
+
+def test_failed_rclone_marks_nothing_missing(catalog, tmp_path, monkeypatch):
+    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    import_entries(catalog, g, [{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "a" * 32}}])
+    fake = tmp_path / "bin" / "rclone"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho '['\necho 'auth expired' >&2\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    import pytest
+
+    with pytest.raises(RuntimeError, match="auth expired"):
+        import_rclone(catalog, g)
+    assert [r["rel_path"] for r in catalog.files(g.id)] == ["a.txt"]

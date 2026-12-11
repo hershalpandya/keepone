@@ -1,0 +1,268 @@
+"""SQLite catalog: everything DataSafe knows about every file on every source.
+
+The catalog is the only thing that needs to live on the laptop. Drives can be
+plugged in one at a time; cloud accounts are listed through rclone.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL UNIQUE,
+    kind      TEXT NOT NULL CHECK (kind IN ('local', 'rclone')),
+    root      TEXT NOT NULL,
+    priority  INTEGER NOT NULL DEFAULT 0,
+    added_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id         INTEGER PRIMARY KEY,
+    source_id  INTEGER NOT NULL REFERENCES sources(id),
+    rel_path   TEXT NOT NULL,
+    size       INTEGER NOT NULL,      -- -1 = unknown (e.g. Google Docs)
+    mtime      REAL,
+    device     INTEGER,
+    inode      INTEGER,
+    sha256     TEXT,
+    md5        TEXT,
+    sha1       TEXT,
+    quickxor   TEXT,
+    hashed_at  REAL,
+    seen_at    REAL NOT NULL,
+    present    INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (source_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS ix_files_size     ON files(size);
+CREATE INDEX IF NOT EXISTS ix_files_sha256   ON files(sha256);
+CREATE INDEX IF NOT EXISTS ix_files_md5      ON files(md5);
+CREATE INDEX IF NOT EXISTS ix_files_sha1     ON files(sha1);
+CREATE INDEX IF NOT EXISTS ix_files_quickxor ON files(quickxor);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id          TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    note        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS journal (
+    id               INTEGER PRIMARY KEY,
+    run_id           TEXT NOT NULL REFERENCES runs(id),
+    file_id          INTEGER REFERENCES files(id),
+    action           TEXT NOT NULL,   -- quarantine | restore | purge | copy | skip
+    original_path    TEXT NOT NULL,
+    quarantine_path  TEXT,
+    keeper_path      TEXT,
+    sha256           TEXT,
+    status           TEXT NOT NULL,   -- done | skipped | failed | restored | purged
+    detail           TEXT,
+    at               REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_journal_run ON journal(run_id);
+"""
+
+HASH_COLUMNS = ("sha256", "md5", "sha1", "quickxor")
+
+
+def default_catalog_path() -> Path:
+    env = os.environ.get("DATASAFE_CATALOG")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".datasafe" / "catalog.db"
+
+
+@dataclass(frozen=True)
+class Source:
+    id: int
+    name: str
+    kind: str
+    root: str
+    priority: int
+
+    @property
+    def is_local(self) -> bool:
+        return self.kind == "local"
+
+    def abspath(self, rel_path: str) -> Path:
+        if not self.is_local:
+            raise ValueError(f"source {self.name!r} is not a local source")
+        return Path(self.root) / rel_path
+
+    def display_path(self, rel_path: str) -> str:
+        if self.is_local:
+            return str(Path(self.root) / rel_path)
+        root = self.root if self.root.endswith((":", "/")) else self.root + "/"
+        return root + rel_path
+
+
+class Catalog:
+    def __init__(self, path: str | os.PathLike) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.executescript(SCHEMA)
+        self.db.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+        )
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "Catalog":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ---- sources -----------------------------------------------------------
+    def add_source(self, name: str, root: str, kind: str = "local", priority: int = 0) -> Source:
+        if kind == "local":
+            root = str(Path(root).expanduser().resolve())
+        self.db.execute(
+            "INSERT INTO sources(name, kind, root, priority, added_at) VALUES (?, ?, ?, ?, ?)",
+            (name, kind, root, priority, time.time()),
+        )
+        self.db.commit()
+        return self.source(name)
+
+    def source(self, name: str) -> Source:
+        row = self.db.execute("SELECT * FROM sources WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown source {name!r}")
+        return _source(row)
+
+    def source_by_id(self, source_id: int) -> Source:
+        return _source(self.db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
+
+    def sources(self) -> list[Source]:
+        return [_source(r) for r in self.db.execute("SELECT * FROM sources ORDER BY priority DESC, name")]
+
+    # ---- files ------------------------------------------------------------
+    def upsert_file(
+        self,
+        source_id: int,
+        rel_path: str,
+        size: int,
+        mtime: float | None,
+        *,
+        device: int | None = None,
+        inode: int | None = None,
+        hashes: dict[str, str | None] | None = None,
+        seen_at: float | None = None,
+    ) -> None:
+        """Insert or update a file. If size/mtime changed, stale hashes are cleared."""
+        seen_at = seen_at or time.time()
+        hashes = {k: v for k, v in (hashes or {}).items() if k in HASH_COLUMNS}
+        row = self.db.execute(
+            "SELECT id, size, mtime FROM files WHERE source_id = ? AND rel_path = ?", (source_id, rel_path)
+        ).fetchone()
+        if row is None:
+            cols = ["source_id", "rel_path", "size", "mtime", "device", "inode", "seen_at", "present"]
+            vals = [source_id, rel_path, size, mtime, device, inode, seen_at, 1]
+            for k, v in hashes.items():
+                cols.append(k)
+                vals.append(v)
+            if hashes:
+                cols.append("hashed_at")
+                vals.append(seen_at)
+            self.db.execute(
+                f"INSERT INTO files({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals
+            )
+            return
+        changed = row["size"] != size or (mtime is not None and row["mtime"] != mtime)
+        sets = {"size": size, "mtime": mtime, "device": device, "inode": inode, "seen_at": seen_at, "present": 1}
+        if changed:
+            sets.update({k: None for k in HASH_COLUMNS})
+            sets["hashed_at"] = None
+        if hashes:
+            sets.update(hashes)
+            sets["hashed_at"] = seen_at
+        assignments = ", ".join(f"{k} = ?" for k in sets)
+        self.db.execute(f"UPDATE files SET {assignments} WHERE id = ?", [*sets.values(), row["id"]])
+
+    def set_hashes(self, file_id: int, **hashes: str) -> None:
+        hashes = {k: v for k, v in hashes.items() if k in HASH_COLUMNS}
+        assignments = ", ".join(f"{k} = ?" for k in hashes)
+        self.db.execute(
+            f"UPDATE files SET {assignments}, hashed_at = ? WHERE id = ?", [*hashes.values(), time.time(), file_id]
+        )
+
+    def mark_missing(self, source_id: int, seen_before: float) -> int:
+        cur = self.db.execute(
+            "UPDATE files SET present = 0 WHERE source_id = ? AND seen_at < ? AND present = 1",
+            (source_id, seen_before),
+        )
+        return cur.rowcount
+
+    def file(self, file_id: int) -> sqlite3.Row:
+        return self.db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+
+    def files(self, source_id: int | None = None, *, present_only: bool = True) -> Iterator[sqlite3.Row]:
+        q = "SELECT * FROM files WHERE 1=1"
+        args: list = []
+        if source_id is not None:
+            q += " AND source_id = ?"
+            args.append(source_id)
+        if present_only:
+            q += " AND present = 1"
+        yield from self.db.execute(q + " ORDER BY id", args)
+
+    def commit(self) -> None:
+        self.db.commit()
+
+    # ---- runs / journal ----------------------------------------------------
+    def new_run(self, kind: str, note: str | None = None) -> str:
+        run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{kind}"
+        base, n = run_id, 1
+        while self.db.execute("SELECT 1 FROM runs WHERE id = ?", (run_id,)).fetchone():
+            n += 1
+            run_id = f"{base}-{n}"
+        self.db.execute("INSERT INTO runs(id, kind, created_at, note) VALUES (?, ?, ?, ?)", (run_id, kind, time.time(), note))
+        self.db.commit()
+        return run_id
+
+    def journal(self, run_id: str, action: str, original_path: str, status: str, **kw) -> None:
+        self.db.execute(
+            "INSERT INTO journal(run_id, file_id, action, original_path, quarantine_path, keeper_path, sha256, status, detail, at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                kw.get("file_id"),
+                action,
+                original_path,
+                kw.get("quarantine_path"),
+                kw.get("keeper_path"),
+                kw.get("sha256"),
+                status,
+                kw.get("detail"),
+                time.time(),
+            ),
+        )
+        self.db.commit()
+
+    def journal_entries(self, run_id: str, action: str | None = None) -> list[sqlite3.Row]:
+        q, args = "SELECT * FROM journal WHERE run_id = ?", [run_id]
+        if action:
+            q += " AND action = ?"
+            args.append(action)
+        return list(self.db.execute(q + " ORDER BY id", args))
+
+
+def _source(row: sqlite3.Row) -> Source:
+    return Source(row["id"], row["name"], row["kind"], row["root"], row["priority"])

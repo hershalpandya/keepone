@@ -1,0 +1,210 @@
+import csv
+import os
+
+import pytest
+from conftest import write
+
+from datasafe.executor import apply_plan, export_cloud_deletes, purge_run, undo_run, verify_pair
+from datasafe.cloud import import_entries
+from datasafe.matching import find_groups
+from datasafe.planner import build_plan, choose_keeper, junk_score, read_plan, write_plan
+from datasafe.scanner import QUARANTINE_DIR, hash_source, scan_source
+
+
+@pytest.fixture
+def world(catalog, drives):
+    ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
+    hdd = catalog.add_source("hdd", str(drives["hdd"]), priority=10)
+    for s in (ssd, hdd):  # scan everything first, then hash (as documented)
+        scan_source(catalog, s)
+    for s in (ssd, hdd):
+        hash_source(catalog, s)
+    return catalog, ssd, hdd, drives
+
+
+def plan_rows(catalog, tmp_path, **kw):
+    out = tmp_path / "plan.csv"
+    write_plan(build_plan(find_groups(catalog), **kw), out)
+    return out, read_plan(out)
+
+
+def test_junk_score():
+    assert junk_score("Backup/Copy of IMG.jpg")
+    assert junk_score("old/song (1).mp3")
+    assert junk_score("x/report - Copy.docx")
+    assert junk_score("$RECYCLE.BIN/a.jpg")
+    assert not junk_score("Photos/2009/IMG_0001.jpg")
+    assert not junk_score("Copyright/notes.txt")
+
+
+def test_keeper_prefers_priority_then_clean_path(world):
+    catalog, ssd, hdd, drives = world
+    for g in find_groups(catalog):
+        k = choose_keeper(g)
+        assert k.source.name == "ssd"
+
+
+def test_plan_never_removes_every_copy(world, tmp_path):
+    catalog, *_ = world
+    _, rows = plan_rows(catalog, tmp_path)
+    by_group = {}
+    for r in rows:
+        by_group.setdefault(r["group"], []).append(r)
+    for rs in by_group.values():
+        keeps = [r for r in rs if r["action"] == "keep" and r["file_id"] == r["keeper_file_id"]]
+        assert len(keeps) == 1
+        assert all(r["file_id"] != r["keeper_file_id"] for r in rs if r["action"] == "quarantine")
+
+
+def test_delete_from_restricts_cleanup(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path, delete_from={"ssd"})
+    assert not [r for r in rows if r["action"] == "quarantine"]  # keepers are on ssd, others on hdd
+
+
+def test_full_cycle_apply_undo(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    plan, rows = plan_rows(catalog, tmp_path)
+    q = [r for r in rows if r["action"] == "quarantine"]
+    assert {r["path"] for r in q} == {
+        "Backup 2012/Photos/IMG_0001.jpg", "Backup 2012/Photos/Copy of IMG_0001.jpg", "old/song (1).mp3"}
+
+    dry = apply_plan(catalog, rows, dry_run=True)
+    assert len(dry.done) == 3 and dry.run_id is None
+    assert (drives["hdd"] / "old/song (1).mp3").exists()
+
+    res = apply_plan(catalog, rows)
+    assert len(res.done) == 3 and not res.skipped
+    assert not (drives["hdd"] / "old/song (1).mp3").exists()
+    qfile = drives["hdd"] / QUARANTINE_DIR / res.run_id / "old/song (1).mp3"
+    assert qfile.read_bytes() == drives["song"]
+    assert (drives["ssd"] / "Music/song.mp3").exists()  # keeper untouched
+
+    # applying the same plan again does nothing harmful
+    again = apply_plan(catalog, rows)
+    assert not again.done and len(again.skipped) == 3
+
+    u = undo_run(catalog, res.run_id)
+    assert len(u.restored) == 3 and not u.problems
+    assert (drives["hdd"] / "old/song (1).mp3").read_bytes() == drives["song"]
+    assert len(find_groups(catalog)) == 2
+
+
+def test_apply_then_purge(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    res = apply_plan(catalog, rows)
+    p = purge_run(catalog, res.run_id)
+    assert len(p.deleted) == 3 and p.bytes == 130_000
+    assert not (drives["hdd"] / QUARANTINE_DIR / res.run_id).exists()
+    assert (drives["ssd"] / "Photos/2009/IMG_0001.jpg").read_bytes() == drives["photo"]
+    assert undo_run(catalog, res.run_id).restored == []
+
+
+def test_skips_when_file_modified_after_planning(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    tampered = bytearray(drives["song"])
+    tampered[100] ^= 0xFF
+    (drives["hdd"] / "old/song (1).mp3").write_bytes(bytes(tampered))  # same size, different bytes
+    res = apply_plan(catalog, rows)
+    reasons = dict(res.skipped)
+    assert "byte-by-byte comparison FAILED" in reasons["hdd:old/song (1).mp3"]
+    assert (drives["hdd"] / "old/song (1).mp3").exists()
+
+
+def test_skips_when_keeper_changed_or_missing(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    (drives["ssd"] / "Music/song.mp3").unlink()
+    write(drives["ssd"], "Photos/2009/IMG_0001.jpg", b"\0" * 50_000)
+    res = apply_plan(catalog, rows)
+    assert res.done == []
+    assert all(("not found" in why) or ("FAILED" in why) for _, why in res.skipped)
+
+
+def test_skips_when_drive_unplugged(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    drives["ssd"].rename(drives["ssd"].with_name("SSD-unplugged"))
+    res = apply_plan(catalog, rows)
+    assert res.done == [] and all("not plugged in" in why for _, why in res.skipped)
+
+
+def test_edited_plan_cannot_remove_keeper(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    plan, rows = plan_rows(catalog, tmp_path)
+    for r in rows:  # user mistakenly marks keepers for quarantine too
+        if r["file_id"] == r["keeper_file_id"]:
+            r["action"] = "quarantine"
+    res = apply_plan(catalog, rows)
+    assert (drives["ssd"] / "Photos/2009/IMG_0001.jpg").exists()
+    assert (drives["ssd"] / "Music/song.mp3").exists()
+    assert any("own keeper" in why for _, why in res.skipped)
+
+
+def test_user_can_veto_rows_by_editing_csv(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    plan, rows = plan_rows(catalog, tmp_path)
+    with open(plan, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    for r in rows:
+        if r["path"] == "old/song (1).mp3":
+            r["action"] = "keep"
+    res = apply_plan(catalog, rows)
+    assert (drives["hdd"] / "old/song (1).mp3").exists() and len(res.done) == 2
+
+
+def test_rows_with_tampered_paths_are_rejected(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    for r in rows:
+        if r["action"] == "quarantine":
+            r["path"] = "Docs/unique_ssd.txt"
+    res = apply_plan(catalog, rows)
+    assert res.done == [] and all("does not match catalog" in why for _, why in res.skipped)
+
+
+def test_undo_refuses_to_overwrite(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    _, rows = plan_rows(catalog, tmp_path)
+    res = apply_plan(catalog, rows)
+    write(drives["hdd"], "old/song (1).mp3", b"new file the user made")
+    u = undo_run(catalog, res.run_id)
+    assert len(u.restored) == 2 and u.problems
+    assert (drives["hdd"] / "old/song (1).mp3").read_bytes() == b"new file the user made"
+
+
+def test_verify_pair(tmp_path):
+    a, b = write(tmp_path, "a", b"x" * 5000), write(tmp_path, "b", b"x" * 5000)
+    same, ha, hb = verify_pair(a, b, chunk_size=100)
+    assert same and ha == hb
+
+
+def test_cloud_copies_kept_unless_asked(world, tmp_path):
+    catalog, ssd, hdd, drives = world
+    import hashlib
+
+    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    import_entries(catalog, g, [{"Path": "p.jpg", "Size": 50_000, "Hashes": {"md5": hashlib.md5(drives["photo"]).hexdigest()}}])
+    _, rows = plan_rows(catalog, tmp_path)
+    assert all(r["action"] == "keep" for r in rows if r["source"] == "gdrive")
+    _, rows = plan_rows(catalog, tmp_path, include_cloud=True)
+    assert [r["action"] for r in rows if r["source"] == "gdrive"] == ["cloud-delete"]
+    lists = export_cloud_deletes(catalog, rows, tmp_path / "lists")
+    assert lists[0][2] == 1 and (tmp_path / "lists/cloud-delete-gdrive.txt").read_text() == "p.jpg\n"
+    assert "--dry-run" in lists[0][3]
+    apply_plan(catalog, rows)  # cloud rows are never executed by apply
+    assert [r["present"] for r in catalog.files(g.id)] == [1]
+
+
+def test_conflicting_group_is_never_planned(catalog, tmp_path):
+    # two cloud files with same md5 but different quickxor: impossible unless corrupt; must be ignored
+    s = catalog.add_source("one", "one:", kind="rclone")
+    import_entries(catalog, s, [
+        {"Path": "a", "Size": 10, "Hashes": {"md5": "1" * 32, "quickxor": "a" * 40}},
+        {"Path": "b", "Size": 10, "Hashes": {"md5": "1" * 32, "quickxor": "b" * 40}},
+    ])
+    groups = find_groups(catalog)
+    assert groups[0].conflict
+    assert build_plan(groups, include_cloud=True) == []
