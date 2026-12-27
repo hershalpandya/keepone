@@ -4,47 +4,8 @@ import pytest
 from conftest import lsjson, write
 
 from keepone.cli import main
-from keepone.consolidate import consolidate, verify_store
 from keepone.scanner import hash_store, scan_store
-from keepone.stores import UnsupportedOperation, VolumeInfo, VolumeInspector
-
-
-def test_consolidate_copies_unique_content_once(catalog, drives, tmp_path):
-    ssd = catalog.add_store("ssd", str(drives["ssd"]), provider="ssd", priority=20)
-    hdd = catalog.add_store("hdd", str(drives["hdd"]), provider="hdd", priority=10)
-    master_root = tmp_path / "Master"
-    master_root.mkdir()
-    master = catalog.add_store("master", str(master_root), provider="hdd", priority=100)
-    for s in (ssd, hdd, master):
-        scan_store(catalog, s)
-    for s in (ssd, hdd, master):
-        hash_store(catalog, s, all_files=True)
-    r1 = consolidate(catalog, ssd, master)
-    assert len(r1.copied) == 4 and not r1.errors
-    r2 = consolidate(catalog, hdd, master)
-    # hdd photo/song copies already on master; only the different file is new
-    copied = sorted(os.path.relpath(p, master_root) for p in r2.copied)
-    assert copied == ["hdd/old/same_size_different.bin"]
-    assert (master_root / "ssd/Photos/2009/IMG_0001.jpg").read_bytes() == drives["photo"]
-    assert consolidate(catalog, ssd, master).copied == []  # idempotent
-    v = verify_store(catalog, master)
-    assert v.ok == 5 and not v.corrupted
-
-
-def test_consolidate_dry_run_and_name_clash(catalog, tmp_path):
-    src_root, master_root = tmp_path / "src", tmp_path / "M"
-    write(src_root, "a.txt", b"new content")
-    write(master_root, "src/a.txt", b"different existing file")
-    src = catalog.add_store("src", str(src_root), provider="ssd")
-    master = catalog.add_store("master", str(master_root), provider="hdd")
-    for s in (src, master):
-        scan_store(catalog, s)
-        hash_store(catalog, s, all_files=True)
-    assert consolidate(catalog, src, master, dry_run=True).copied
-    assert not (master_root / "src/a (2).txt").exists()
-    consolidate(catalog, src, master)
-    assert (master_root / "src/a.txt").read_bytes() == b"different existing file"
-    assert (master_root / "src/a (2).txt").read_bytes() == b"new content"
+from keepone.stores import VolumeInfo, VolumeInspector, create_store
 
 
 def test_verify_detects_bit_rot(catalog, tmp_path):
@@ -56,7 +17,7 @@ def test_verify_detects_bit_rot(catalog, tmp_path):
     data = bytearray((root / "a.bin").read_bytes())
     data[500] = 1
     (root / "a.bin").write_bytes(bytes(data))
-    assert verify_store(catalog, s).corrupted == [str(root / "a.bin")]
+    assert create_store(s).verify(catalog).corrupted == [str(root / "a.bin")]
 
 
 def test_cli_end_to_end(drives, tmp_path, capsys):
@@ -225,25 +186,86 @@ def test_cli_stores_volume_info_and_offline(tmp_path, monkeypatch, capsys):
     assert "[offline]" in lines["away"]
 
 
-def test_consolidate_refuses_readonly_master(catalog, tmp_path, monkeypatch):
-    src_root = tmp_path / "src"
-    master_root = tmp_path / "ntfs-master"
-    write(src_root, "doc.txt", b"hello")
-    master_root.mkdir()
+def test_cli_consolidate_local_to_local_and_restore(drives, tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
 
-    class _ReadOnlyInspector(VolumeInspector):
-        def inspect(self, path):
-            if path.resolve() == master_root.resolve():
-                return VolumeInfo(filesystem="NTFS", writable=False)
-            return VolumeInfo(filesystem="APFS", writable=True)
+    def run(*a):
+        return main(["--catalog", db, *a])
 
-    monkeypatch.setattr("keepone.stores.local.default_volume_inspector", lambda: _ReadOnlyInspector())
+    new = tmp_path / "new"
+    new.mkdir()
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd", "--priority", "10") == 0
+    assert run("add-store", "new", str(new), "--provider", "ssd") == 0
+    for s in ("ssd", "hdd"):
+        assert run("scan", s) == 0
+        assert run("hash", s, "--all") == 0
+    capsys.readouterr()
 
-    src = catalog.add_store("src", str(src_root), provider="ssd")
-    master = catalog.add_store("master", str(master_root), provider="hdd")
-    scan_store(catalog, src)
-    hash_store(catalog, src, all_files=True)
+    assert run("consolidate", "--from", "ssd", "--to", "hdd", "--dry-run") == 0
+    assert not (drives["hdd"] / "ssd").exists()
+    assert run("consolidate", "--from", "ssd", "--to", "hdd") == 0
+    assert "Verified on hdd: 2 of 2" in capsys.readouterr().out
+    assert run("consolidate", "--from", "ssd", "--to", "hdd") == 0
+    assert "0 files (0 B) to transfer" in capsys.readouterr().out
 
-    with pytest.raises(UnsupportedOperation, match="read-only"):
-        consolidate(catalog, src, master)
-    assert list(master_root.iterdir()) == []
+    assert run("restore", "--from", "hdd", "--to", "new", "--only", "ssd/Docs") == 0
+    assert "Verified on new: 2; failed 0" in capsys.readouterr().out
+    assert (new / "ssd/Docs/taxes.txt").read_bytes() == drives["doc"]
+    assert not (new / "Backup 2012").exists()
+
+
+def test_cli_cloud_consolidate_restore_and_verify(drives, tmp_path, fake_rclone, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    cloud = tmp_path / "cloud"
+    cloud.mkdir()
+    od_root = tmp_path / "onedrive"
+    write(od_root, ".fake-rclone-hashes", b"quickxor")
+    write(od_root, "Camera Roll/only-here.jpg", os.urandom(4000))
+
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "master", str(cloud), "--provider", "gdrive", "--priority", "100") == 0
+    assert run("add-store", "onedrive", str(od_root), "--provider", "onedrive") == 0
+    assert run("scan", "ssd") == 0
+    assert run("scan", "master") == 0
+    assert run("scan", "onedrive") == 0
+    assert run("hash", "ssd", "--all") == 0
+    assert run("hash", "master") == 0
+    assert "does not support local hashing" in capsys.readouterr().out
+
+    # Local -> Cloud dry-run, --max-transfer soft cutoff, resume, and idempotency
+    assert run("consolidate", "--from", "ssd", "--to", "master", "--dry-run") == 0
+    assert not any(cloud.iterdir())
+    assert run("consolidate", "--from", "ssd", "--to", "master", "--max-transfer", "10K") == 1
+    out = capsys.readouterr().out
+    assert "Run the same command again" in out
+    assert run("consolidate", "--from", "ssd", "--to", "master") == 0
+    assert "Verified on master:" in capsys.readouterr().out
+
+    # Cloud -> Cloud (OneDrive -> Google Drive)
+    assert run("consolidate", "--from", "onedrive", "--to", "master") == 0
+    assert "Verified on master: 1 of 1" in capsys.readouterr().out
+
+    # Restore Cloud -> Local
+    new = tmp_path / "new"
+    new.mkdir()
+    assert run("add-store", "new", str(new), "--provider", "ssd") == 0
+    assert run("restore", "--from", "master", "--to", "new") == 0
+    assert "Verified on new: 5; failed 0" in capsys.readouterr().out
+
+    # Verify clean cloud store, then idempotent rerun even with tiny free space
+    assert run("verify", "master") == 0
+    fake_rclone.setenv("FAKE_RCLONE_FREE", "10")
+    assert run("consolidate", "--from", "ssd", "--to", "master") == 0
+
+    # Verify detects corruption and missing on cloud store
+    (cloud / "ssd/Music/song.mp3").write_bytes(b"\0" * len(drives["song"]))
+    (cloud / "ssd/Docs/taxes.txt").unlink()
+    assert run("verify", "master") == 2
+    out = capsys.readouterr().out
+    assert "CORRUPTED ssd/Music/song.mp3" in out
+    assert "missing ssd/Docs/taxes.txt" in out
