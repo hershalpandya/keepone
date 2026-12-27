@@ -14,7 +14,7 @@ import json
 import os
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -110,7 +110,7 @@ def main(argv):
             st = root.stat()
             lines.append(json.dumps({
                 "Path": root.name, "Name": root.name, "Size": st.st_size, "IsDir": False,
-                "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
                 "Hashes": file_hashes(root, types),
             }))
         elif opt(args, "--max-depth") == "1":
@@ -122,12 +122,12 @@ def main(argv):
                 if p.is_dir():
                     lines.append(json.dumps({
                         "Path": p.name, "Name": p.name, "Size": -1, "IsDir": True,
-                        "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                        "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
                     }))
                 else:
                     lines.append(json.dumps({
                         "Path": p.name, "Name": p.name, "Size": st.st_size, "IsDir": False,
-                        "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                        "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
                         "Hashes": file_hashes(p, types),
                     }))
         else:
@@ -136,7 +136,7 @@ def main(argv):
                 st = p.stat()
                 lines.append(json.dumps({
                     "Path": rel, "Name": p.name, "Size": st.st_size, "IsDir": False,
-                    "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                    "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
                     "Hashes": file_hashes(p, types),
                 }))
         print(",\n".join(lines))

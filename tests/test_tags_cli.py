@@ -445,3 +445,142 @@ def test_tags_export_and_import_cli_across_catalogs(tmp_path, capsys):
     # Error on missing import file
     assert run_b("tags", "import", str(tmp_path / "missing.jsonl")) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_tags_auto_cli_with_rules_toml_and_errors(drives, tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(drives["ssd"], "AI Notes/paper.txt", b"ai research paper")
+    write(drives["ssd"], "Spain/trip.txt", b"vacation itinerary")
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd", "--priority", "10") == 0
+    for s in ("ssd", "hdd"):
+        assert run("scan", s) == 0
+        assert run("hash", s, "--all") == 0
+    capsys.readouterr()
+
+    # Missing default rules.toml succeeds silently
+    assert run("tags", "auto") == 0
+    assert "Auto-tagged" in capsys.readouterr().out
+
+    # Default rules.toml next to catalog.db is picked up automatically
+    default_rules = tmp_path / "rules.toml"
+    default_rules.write_text(
+        """
+[layout]
+default = "{kind}/{year}/{name}"
+
+[tags.topic]
+AI = ["ai"]
+Taxes = ["taxes"]
+""",
+        encoding="utf-8",
+    )
+    assert run("tags", "auto") == 0
+    capsys.readouterr()
+
+    assert run("tags", "show", "ssd:AI Notes/paper.txt") == 0
+    assert "topic:AI (rule)" in capsys.readouterr().out
+    assert run("tags", "show", "ssd:Spain/trip.txt") == 0
+    assert "topic:AI" not in capsys.readouterr().out
+    assert run("tags", "show", "ssd:Docs/taxes.txt") == 0
+    assert "topic:Taxes (rule)" in capsys.readouterr().out
+
+    # Explicit --rules overrides default rules.toml and prunes stale rule tags
+    custom_rules = tmp_path / "custom_rules.toml"
+    custom_rules.write_text('[tags.project]\nAlpha = ["paper"]\n', encoding="utf-8")
+    assert run("tags", "auto", "--rules", str(custom_rules)) == 0
+    capsys.readouterr()
+
+    assert run("tags", "show", "ssd:AI Notes/paper.txt") == 0
+    out = capsys.readouterr().out
+    assert "project:Alpha (rule)" in out
+    assert "topic:AI" not in out
+
+    # Explicit --rules pointing to missing file fails non-zero
+    assert run("tags", "auto", "--rules", str(tmp_path / "nope.toml")) == 1
+    assert "error:" in capsys.readouterr().err
+
+    # Malformed TOML fails non-zero
+    bad_rules = tmp_path / "bad.toml"
+    bad_rules.write_text("[tags.topic\nAI = ['ai']\n", encoding="utf-8")
+    assert run("tags", "auto", "--rules", str(bad_rules)) == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_tags_suggest_cli_stdout_out_and_force(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    ssd = tmp_path / "ssd"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    for i in range(6):
+        write(ssd, f"UCLA/{i}.pdf", f"ucla {i}".encode())
+    for i in range(5):
+        write(ssd, f"Italy Trip/{i}.jpg", f"italy {i}".encode())
+    for i in range(3):
+        write(ssd, f"ShortList/{i}.txt", f"short {i}".encode())
+    for i in range(6):
+        write(ssd, f"DCIM/100APPLE/{i}.jpg", f"cam {i}".encode())
+
+    assert run("add-store", "ssd", str(ssd), "--provider", "ssd") == 0
+    assert run("scan", "ssd") == 0
+    capsys.readouterr()
+
+    # Default min-files=5 prints commented TOML to stdout
+    assert run("tags", "suggest") == 0
+    out = capsys.readouterr().out
+    assert "# [tags.school]" in out
+    assert '# "UCLA" = ["ucla"]  # 6 files' in out
+    assert "# [tags.event]" in out
+    assert '# "Italy Trip" = ["italy trip"]  # 5 files' in out
+    assert "ShortList" not in out
+    assert "DCIM" not in out
+    assert "100APPLE" not in out
+
+    # Uncommenting suggested TOML produces valid rules usable by `tags auto --rules`
+    uncommented = "\n".join(
+        line[2:] if (line.startswith("# [tags.") or line.startswith('# "')) else line
+        for line in out.splitlines()
+    )
+    uncommented_path = tmp_path / "uncommented.toml"
+    uncommented_path.write_text(uncommented, encoding="utf-8")
+    assert run("hash", "ssd", "--all") == 0
+    capsys.readouterr()
+    assert run("tags", "auto", "--rules", str(uncommented_path)) == 0
+    capsys.readouterr()
+    assert run("find", "school:UCLA") == 0
+    assert "UCLA/0.pdf" in capsys.readouterr().out
+
+    # Custom --min-files includes ShortList
+    assert run("tags", "suggest", "--min-files", "3") == 0
+    out = capsys.readouterr().out
+    assert '# "ShortList" = ["shortlist"]  # 3 files' in out
+
+    # Explicit --rules skips already-covered folder
+    existing = tmp_path / "existing.toml"
+    existing.write_text('[tags.school]\nUCLA = ["ucla"]\n', encoding="utf-8")
+    assert run("tags", "suggest", "--rules", str(existing)) == 0
+    out = capsys.readouterr().out
+    assert "UCLA" not in out
+    assert "Italy Trip" in out
+
+    # Missing explicit --rules fails non-zero
+    assert run("tags", "suggest", "--rules", str(tmp_path / "missing.toml")) == 1
+    assert "error:" in capsys.readouterr().err
+
+    # --out writes file, refuses overwrite without --force, overwrites with --force
+    dest = tmp_path / "out" / "starter.toml"
+    assert run("tags", "suggest", "--out", str(dest)) == 0
+    assert "Wrote 2 suggested rule(s)" in capsys.readouterr().out
+    assert dest.exists()
+
+    assert run("tags", "suggest", "--out", str(dest)) == 1
+    assert "error:" in capsys.readouterr().err
+
+    assert run("tags", "suggest", "--out", str(dest), "--force") == 0
+    assert "Wrote 2 suggested rule(s)" in capsys.readouterr().out

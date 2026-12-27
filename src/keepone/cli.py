@@ -31,8 +31,11 @@ from .tags import (
     find_items,
     import_tags,
     remove_tags,
+    render_suggested_rules,
     show_tags,
+    suggest_rules,
     tags_summary,
+    write_suggested_rules,
 )
 from .transfer import Transfer
 
@@ -317,7 +320,7 @@ def _split_target_and_tags(items: list[str], where: list[str] | None) -> tuple[s
 
 def cmd_tags_auto(args) -> int:
     with _catalog(args) as c:
-        res = auto_tag(c)
+        res = auto_tag(c, rules_path=args.rules)
         print(
             f"Auto-tagged {res.tagged_items:,} item(s): "
             f"wrote {res.tags_written:,}, pruned {res.tags_pruned:,}"
@@ -331,6 +334,18 @@ def cmd_tags_auto(args) -> int:
             )
         if res.skipped_conflicts:
             print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
+    return 0
+
+
+def cmd_tags_suggest(args) -> int:
+    with _catalog(args) as c:
+        res = suggest_rules(c, min_files=args.min_files, rules_path=args.rules)
+        if args.out is not None:
+            path = write_suggested_rules(res, args.out, force=args.force)
+            n = len(res.suggestions)
+            print(f"Wrote {n:,} suggested rule(s) to {path}")
+        else:
+            print(render_suggested_rules(res), end="")
     return 0
 
 
@@ -515,9 +530,46 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("tags", help="compute, edit, inspect, or transfer content-keyed tags")
     tags_sub = t.add_subparsers(dest="tags_cmd", required=True)
 
-    tags_sub.add_parser(
-        "auto", help="compute built-in automatic tags (kind, year, month, found-on)"
-    ).set_defaults(func=cmd_tags_auto)
+    tauto = tags_sub.add_parser(
+        "auto",
+        help="compute built-in automatic tags and apply rules.toml [tags.<facet>] rules",
+    )
+    tauto.add_argument(
+        "--rules",
+        type=Path,
+        default=None,
+        help="path to rules.toml (default: rules.toml next to catalog.db)",
+    )
+    tauto.set_defaults(func=cmd_tags_auto)
+
+    tsug = tags_sub.add_parser(
+        "suggest",
+        help="mine frequent folder names and emit starter commented rules.toml entries",
+    )
+    tsug.add_argument(
+        "--min-files",
+        type=int,
+        default=5,
+        help="minimum number of present copies in a folder (default: %(default)s)",
+    )
+    tsug.add_argument(
+        "--rules",
+        type=Path,
+        default=None,
+        help="existing rules.toml to skip covered folders (default: rules.toml next to catalog.db)",
+    )
+    tsug.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="write suggested rules to this path instead of stdout",
+    )
+    tsug.add_argument(
+        "--force",
+        action="store_true",
+        help="allow overwriting an existing --out file",
+    )
+    tsug.set_defaults(func=cmd_tags_suggest)
 
     ta = tags_sub.add_parser("add", help="attach facet:value tags to files, a content key, or --where matches")
     ta.add_argument("items", nargs="+", metavar="[target] tag", help="target and facet:value tag(s) (omit target with --where)")
@@ -626,7 +678,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(_normalize_argv(raw_argv))
     try:
         return args.func(args)
-    except (KeyError, FileNotFoundError, ValueError, RuntimeError, UnsupportedOperation) as e:
+    except (
+        KeyError,
+        FileNotFoundError,
+        FileExistsError,
+        ValueError,
+        RuntimeError,
+        UnsupportedOperation,
+    ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

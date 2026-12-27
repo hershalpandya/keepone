@@ -1,8 +1,9 @@
-"""Built-in automatic tagging without user rules.
+"""Automatic tagging using built-in heuristics and ``rules.toml``.
 
 Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``, and
-``found-on``) for every non-empty hashed content group in the catalog while
-respecting manual overrides, rule tags, and ``removed`` tombstones.
+``found-on``) and user-defined ``rule`` tags from ``[tags.<facet>]`` in
+``rules.toml`` for every non-empty hashed content group in the catalog while
+respecting ``manual > rule > auto`` precedence and ``removed`` tombstones.
 """
 
 from __future__ import annotations
@@ -11,12 +12,13 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from pathlib import PurePosixPath
+from datetime import UTC, date, datetime
+from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog
 from .matching import Member
 from .tags import SINGLE_VALUED_FACETS, _build_content_index, reconcile_keys
+from .tags_rules import default_rules_path, load_rules
 
 _MIN_YEAR = 1970
 
@@ -196,7 +198,7 @@ def extract_date(
 
     Oldest valid date wins ties within the same tier.
     """
-    ref_year = current_year if current_year is not None else datetime.now(timezone.utc).year
+    ref_year = current_year if current_year is not None else datetime.now(UTC).year
     max_year = ref_year + 1
     paths = _iter_member_paths(members)
 
@@ -221,7 +223,7 @@ def extract_date(
     # Tier 3: oldest UTC mtime across copies
     mtimes = [m.mtime for m in members if m.mtime is not None and m.mtime >= 0]
     if mtimes:
-        dt = datetime.fromtimestamp(min(mtimes), tz=timezone.utc)
+        dt = datetime.fromtimestamp(min(mtimes), tz=UTC)
         if _MIN_YEAR <= dt.year <= max_year:
             return f"{dt.year:04d}", f"{dt.month:02d}"
 
@@ -229,9 +231,18 @@ def extract_date(
 
 
 def auto_tag(
-    catalog: Catalog, *, now: float | None = None, current_year: int | None = None
+    catalog: Catalog,
+    *,
+    rules_path: Path | str | None = None,
+    now: float | None = None,
+    current_year: int | None = None,
 ) -> AutoTagResult:
-    """Compute and persist built-in ``auto`` tags for all active hashed items."""
+    """Compute and persist built-in ``auto`` and ``rules.toml`` ``rule`` tags."""
+    if rules_path is not None:
+        rules = load_rules(rules_path, required=True)
+    else:
+        rules = load_rules(default_rules_path(catalog.path), required=False)
+
     idx = _build_content_index(catalog)
     reconciled = reconcile_keys(catalog, _index=idx)
 
@@ -264,18 +275,23 @@ def auto_tag(
         year, month = extract_date(ms, current_year=current_year)
         found_on = sorted({m.store.name for m in ms})
 
-        desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
+        auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
         if year is not None:
-            desired[("year", year.casefold())] = year
+            auto_desired[("year", year.casefold())] = year
         if month is not None:
-            desired[("month", month.casefold())] = month
+            auto_desired[("month", month.casefold())] = month
         for store_name in found_on:
-            desired[("found-on", store_name.casefold())] = store_name
+            auto_desired[("found-on", store_name.casefold())] = store_name
 
         existing_rows = list(
             catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))
         )
         existing_by_key = {(r["facet"], r["value_norm"]): r for r in existing_rows}
+        tombstones = {
+            (r["facet"], r["value_norm"])
+            for r in existing_rows
+            if r["status"] == "removed"
+        }
         manual_single_facets = {
             r["facet"]
             for r in existing_rows
@@ -284,33 +300,62 @@ def auto_tag(
             and r["facet"] in SINGLE_VALUED_FACETS
         }
 
-        if manual_single_facets:
-            desired = {k: v for k, v in desired.items() if k[0] not in manual_single_facets}
+        rule_desired: dict[tuple[str, str], str] = {}
+        rule_single_facets: set[str] = set()
+        if rules:
+            for facet, value, value_norm in rules.match_paths(_iter_member_paths(ms)):
+                key = (facet, value_norm)
+                if key in tombstones or facet in manual_single_facets:
+                    continue
+                if facet in SINGLE_VALUED_FACETS:
+                    if facet in rule_single_facets:
+                        continue
+                    rule_single_facets.add(facet)
+                rule_desired[key] = value
 
-        for (facet, value_norm), value in desired.items():
+        # Precedence: manual > rule > auto
+        desired: dict[tuple[str, str], tuple[str, str]] = {}
+        for (facet, value_norm), value in auto_desired.items():
+            if facet in manual_single_facets or facet in rule_single_facets:
+                continue
+            desired[(facet, value_norm)] = (value, "auto")
+        for (facet, value_norm), value in rule_desired.items():
+            desired[(facet, value_norm)] = (value, "rule")
+
+        for (facet, value_norm), (value, origin) in desired.items():
             row = existing_by_key.get((facet, value_norm))
             if row is None:
                 catalog.db.execute(
                     "INSERT INTO tags(content_key, facet, value, value_norm, origin, status, updated_at)"
-                    " VALUES (?, ?, ?, ?, 'auto', 'active', ?)",
-                    (ck, facet, value, value_norm, ts),
+                    " VALUES (?, ?, ?, ?, ?, 'active', ?)",
+                    (ck, facet, value, value_norm, origin, ts),
                 )
                 tags_written += 1
             elif row["status"] == "removed" or (
-                row["origin"] in ("manual", "rule") and row["status"] == "active"
+                row["origin"] == "manual" and row["status"] == "active"
             ):
                 continue
-            elif row["origin"] == "auto" and row["status"] == "active" and row["value"] != value:
+            elif row["origin"] == "rule" and origin == "auto" and row["status"] == "active":
+                # Rule was removed but built-in auto still derives this tag: downgrade to auto.
                 catalog.db.execute(
-                    "UPDATE tags SET value = ?, updated_at = ?"
+                    "UPDATE tags SET value = ?, origin = 'auto', updated_at = ?"
                     " WHERE content_key = ? AND facet = ? AND value_norm = ?",
                     (value, ts, ck, facet, value_norm),
+                )
+                tags_pruned += 1
+            elif row["status"] == "active" and (
+                row["origin"] != origin or row["value"] != value
+            ):
+                catalog.db.execute(
+                    "UPDATE tags SET value = ?, origin = ?, updated_at = ?"
+                    " WHERE content_key = ? AND facet = ? AND value_norm = ?",
+                    (value, origin, ts, ck, facet, value_norm),
                 )
                 tags_written += 1
 
         for row in existing_rows:
             if (
-                row["origin"] == "auto"
+                row["origin"] in ("auto", "rule")
                 and row["status"] == "active"
                 and (row["facet"], row["value_norm"]) not in desired
             ):
@@ -320,17 +365,19 @@ def auto_tag(
                 )
                 tags_pruned += 1
 
-    # Prune stale active auto tags for content keys no longer active/non-empty
-    auto_keys = [
+    # Prune stale active auto/rule tags for content keys no longer active/non-empty
+    managed_keys = [
         r["content_key"]
         for r in catalog.db.execute(
-            "SELECT DISTINCT content_key FROM tags WHERE origin = 'auto' AND status = 'active'"
+            "SELECT DISTINCT content_key FROM tags"
+            " WHERE origin IN ('auto', 'rule') AND status = 'active'"
         )
     ]
-    for ck in auto_keys:
+    for ck in managed_keys:
         if ck not in active_non_empty:
             cur = catalog.db.execute(
-                "DELETE FROM tags WHERE content_key = ? AND origin = 'auto' AND status = 'active'",
+                "DELETE FROM tags WHERE content_key = ?"
+                " AND origin IN ('auto', 'rule') AND status = 'active'",
                 (ck,),
             )
             tags_pruned += cur.rowcount

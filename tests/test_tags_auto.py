@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -9,7 +9,7 @@ from keepone.tags_auto import auto_tag, classify_kind, extract_date
 
 
 def _ts(year: int, month: int, day: int) -> float:
-    return datetime(year, month, day, 12, 0, tzinfo=timezone.utc).timestamp()
+    return datetime(year, month, day, 12, 0, tzinfo=UTC).timestamp()
 
 
 def _tags_map(catalog: Catalog, target: str) -> dict[str, list[str]]:
