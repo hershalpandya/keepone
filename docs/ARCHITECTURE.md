@@ -258,12 +258,14 @@ flowchart TB
         ORG["Slice 2: organize.py (stdlib)<br/>Atomic Folders · organize.csv ·<br/>journal · undo · _Review · prune"]
         META["Slice 3: metadata.py (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
         XMP[/"Slice 4: tags export-xmp<br/>XMP sidecars (companion moves)"/]
+        UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
     end
     CAT --> MATCH --> TAGS
     RULES --> TAGS & ORG
     META -.-> TAGS
     TAGS --> ORG --> STORES
     TAGS --> XMP
+    UI <--> CAT & RULES & ORG
 ```
 
 New table planned: `tags(content_key, facet, value, origin, status)`. The

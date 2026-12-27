@@ -38,6 +38,7 @@ home for now (drives emptied; manual backup/download later). Drive formats
 4. **Slice 2 — Organiser (stdlib only):** **Atomic Folders** (code repos / `.keepone-bundle` highest priority), unified `rules.toml` templates (`manual` beats `rule`/`auto`; optional placeholders collapse; missing required or ambiguous → `_Review/`), sub-path trimming, `organize plan/apply/undo` via `Store.move()`, empty-dir pruning.
 5. **Slice 3 — Rich Media Metadata (`keepone[organize]` extra):** `ExifTool` (EXIF/GPS), `mutagen`, `guessit`, cloud header-only reads (`rclone cat --head`).
 6. **Slice 4 — Photo App Export:** explicit `tags export-xmp` sidecars with companion-move support.
+7. **Slice 5 — Companion UI (`keepone ui`, v0.4):** lightweight local web dashboard (`localhost`) sharing `catalog.db`, `rules.toml`, and CSV plans with the CLI/agent — 4 focused views: **Stores & Stats** (with duplicate markers), **Rule Studio** (click-to-build rules from suggestions), **Review Desk** (`plan.csv`, `organize.csv`, `_Review/` inbox), and **Facet Search** (`find` + reveal in Finder/Drive). Not a file-explorer clone.
 
 ## 1. The core idea: identify files by *content*, never by metadata
 
@@ -628,6 +629,4 @@ connects is in **[STORAGE.md](STORAGE.md)**.
   suggest`, rules file, `organize plan/apply/undo` with server-side moves,
   XMP sidecar export, EXIF/GPS (ExifTool + reverse_geocoder), Immich people import;
   a real-rclone smoke test against a throwaway Google Drive folder.
-* v0.4: `report --html`; simple GUI (or local web page) for the family;
-  perceptual photo similarity report; optional Claude-assisted suggestions
-  for `_Review`.
+* v0.4 (**Slice 5**): **Companion UI** (`keepone ui` local web cockpit sharing `catalog.db`, `rules.toml`, and CSV plans with the CLI/agent: Stores & Stats with duplicate markers, Rule Studio, Review Desk for `plan.csv`/`organize.csv`/`_Review/`, Facet Search); `report --html`; perceptual photo similarity report; optional Claude-assisted suggestions for `_Review`.
