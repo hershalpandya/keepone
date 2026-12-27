@@ -1,0 +1,37 @@
+# KeepOne
+
+KeepOne catalogs, deduplicates, consolidates, and organises personal files across local drives and cloud storage without requiring full local downloads.
+
+## Language
+
+**Store**:
+A storage location managed by KeepOne, such as an external SSD, external HDD, Google Drive account, or OneDrive account. A **Store** can be read from, written to, or both, depending on its capabilities.
+_Avoid_: Source, target, backend, remote
+
+**Master**:
+The designated role of the single **Store** that holds the consolidated, deduplicated copy of all unique files (currently Google One 2 TB). A **Master** is protected from duplicate cleanup.
+_Avoid_: Primary, central drive, main source
+
+**Library**:
+The single top-level folder inside the **Master** (`gdrive:KeepOne Library/`) where consolidated and organised files live.
+_Avoid_: Archive, vault, root folder
+
+**Transfer**:
+The verified movement of unique files from one **Store** to another, choosing the fastest safe transport between their providers.
+_Avoid_: Sync, upload, download, mirror
+
+**Quarantine**:
+A same-drive holding folder on a local **Store** where duplicate files are moved during cleanup so every run can be undone before deliberate permanent deletion.
+_Avoid_: Trash, recycle bin, delete staging
+
+**Content Key**:
+The canonical content identifier for a file across **Stores** (`sha256` preferred, falling back to `md5` or `quickxor` for cloud-only files, and automatically promoted when linked).
+_Avoid_: Content hash, file ID, key
+
+**Tag**:
+A `facet:value` label attached to a **Content Key** (such as `person:Mom` or `school:UCLA`) with a recorded origin (`auto`, `rule`, or `manual`) so a file lives in one folder in the **Library** but is searchable in many ways.
+_Avoid_: Label, keyword, metadata
+
+**Atomic Folder**:
+A directory whose files belong together as a single indivisible unit (such as a code repository or a folder marked with `.keepone-bundle`) and must be moved intact in the **Library** rather than split by file type.
+_Avoid_: Project folder, bundle, package

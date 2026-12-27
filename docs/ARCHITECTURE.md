@@ -5,7 +5,7 @@ files are proven identical, and the safety pipeline. **Solid boxes are built
 (v0.2); the planned tagging and organising parts are in the last section.**
 
 See also: [REQUIREMENTS.md](REQUIREMENTS.md) · [PLAN.md](PLAN.md) ·
-[STORAGE.md](STORAGE.md)
+[STORAGE.md](STORAGE.md) · [GLOSSARY.md](../GLOSSARY.md) · [ADRs](adr/)
 
 
 ## 1. Deployment: what runs where
@@ -222,29 +222,53 @@ they have the same `size` and share any fingerprint. Linking is transitive
 
 ## 8. Planned components (designed, not built)
 
+### Slice 0: Unified Store & Transfer Foundation ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md))
+
 ```mermaid
 flowchart TB
-    subgraph Built["Built (v0.2)"]
-        CAT[("catalog.db")]
-        MATCH["matching.py<br/>content groups"]
-        CM["cloudmaster.py"]
+    CLI["CLI (keepone)<br/>add-store · scan · hash · consolidate · verify · plan/apply"]
+    subgraph Stores["stores/ — Single-Location Contract (ABC + Capabilities)"]
+        BASE["Store (ABC)<br/>capabilities · is_available · list_entries · hash_entries ·<br/>free_bytes · move · quarantine · verify"]
+        LOCAL["LocalDiskStore<br/>SSDStore · HDDStore"]
+        VOL["VolumeInspector (OS seam)<br/>MacOSVolumeInspector now<br/>(Linux / Windows later)"]
+        RCLONE["RcloneCloudStore<br/>GoogleDriveStore · OneDriveStore ·<br/>GenericRcloneStore"]
+        BASE --> LOCAL --> VOL
+        BASE --> RCLONE
     end
-    subgraph Planned["Planned (v0.3): see PLAN.md Phase 6 / 6a"]
-        META["metadata.py<br/>ExifTool · mutagen · guessit ·<br/>reverse_geocoder (GPS → place)"]
-        TAGS["tags.py<br/>tag index keyed by sha256 ·<br/>auto · suggest · rules · find"]
-        RULES[/"rules.toml<br/>(owner-edited)"/]
-        ORG["organize.py<br/>plan CSV → server-side moves ·<br/>journal · undo · _Review"]
-        EXP[/".keepone/tags.jsonl in the Master ·<br/>XMP sidecars for photo apps"/]
-        EXT["optional services on the Dell:<br/>Immich (faces → person) ·<br/>Paperless-ngx (document topics)"]
+    XFER["Transfer Coordinator<br/>Local→Local copy+SHA256 ·<br/>rclone fast-path streaming ·<br/>post-transfer verification"]
+    CAT[("Catalog (SQLite)<br/>stores · files · runs · journal")]
+    CLI --> Stores & XFER
+    XFER --> Stores
+    Stores --- CAT
+    XFER --- CAT
+```
+
+### Slices 1–4: v0.3 Tagging & Organising ([ADR-0003](adr/0003-content-keyed-external-tags.md))
+
+```mermaid
+flowchart TB
+    subgraph Built["Foundation (v0.2 + Slice 0)"]
+        CAT[("catalog.db")]
+        MATCH["matching.py<br/>Content Keys & groups"]
+        STORES["Store.move()"]
+    end
+    subgraph Planned["Planned (v0.3 Slices 1–4)"]
+        TAGS["Slice 1: tags.py (stdlib)<br/>Content Key index · auto · suggest ·<br/>add/remove · find · tags.jsonl"]
+        RULES[/"unified rules.toml<br/>tags + layout templates + overrides"/]
+        ORG["Slice 2: organize.py (stdlib)<br/>Atomic Folders · organize.csv ·<br/>journal · undo · _Review · prune"]
+        META["Slice 3: metadata.py (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
+        XMP[/"Slice 4: tags export-xmp<br/>XMP sidecars (companion moves)"/]
+        UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
     end
     CAT --> MATCH --> TAGS
-    META --> TAGS
-    RULES --> TAGS
-    EXT -.-> TAGS
-    TAGS --> ORG --> CM
-    TAGS --> EXP
+    RULES --> TAGS & ORG
+    META -.-> TAGS
+    TAGS --> ORG --> STORES
+    TAGS --> XMP
+    UI <--> CAT & RULES & ORG
 ```
 
 New table planned: `tags(content_key, facet, value, origin, status)`. The
-key is `sha256:…`, so tags follow the content through moves, renames and
-copies.
+**Content Key** prefers `sha256:…` (falling back to `md5:…` or `quickxor:…`
+for cloud-only files and auto-promoting when linked), so tags follow the
+content through moves, renames and copies without mutating originals.

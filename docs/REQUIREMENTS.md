@@ -9,7 +9,8 @@ safety requirements that follow from them. Each has a status:
 
 Related documents: [PLAN.md](PLAN.md) (strategy and phases),
 [ARCHITECTURE.md](ARCHITECTURE.md) (diagrams), [STORAGE.md](STORAGE.md) (how
-each storage device is connected).
+each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
+[ADRs](adr/).
 
 ---
 
@@ -20,8 +21,8 @@ each storage device is connected).
 | S1 | Cover **20 years** of personal data spread over: **1 TB SSD** (USB, ~70 % full), **1 TB HDD** (USB, ~70 % full), **Google Drive**, **OneDrive**. | ✅ all four can be catalogued |
 | S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe is type-agnostic · 📐 type-specific organising |
 | S3 | Work with **very limited space on the laptop** (~30 GB free on the Mac). Never require downloading everything to one place. | ✅ catalog only; cloud fingerprints read without download; uploads stream from the drive |
-| S4 | New storage may be **bought**: extra cloud storage as a "playground" and as the **final consolidated location**. | ❓ provider choice (Google One 2 TB recommended) |
-| S5 | An **old Dell PC** (wiped, Ubuntu) may be used as part of the setup. | 📐 recommended as the always-on worker; see STORAGE.md |
+| S4 | New storage may be **bought**: extra cloud storage as a "playground" and as the **final consolidated location**. | ✅ Google One 2 TB (chosen) |
+| S5 | An **old Dell PC** (wiped, Ubuntu) may be used as part of the setup. | 📐 start on Mac; Dell optional later |
 | S6 | **Nextcloud** may be considered. | 📐 optional later, as an extra copy only (not off-site) |
 
 ## 2. Finding duplicates
@@ -59,7 +60,7 @@ each storage device is connected).
 | M2 | Every copy into the Master is **verified** (size and fingerprint; byte comparison for cloud→cloud copies). | ✅ |
 | M3 | Never **overwrite** anything in the Master; a name clash becomes `name (2).ext`. | ✅ |
 | M4 | Respect cloud limits: check free space first; cap the daily upload (Google ≈ 750 GB/day); resume by re-running. | ✅ `--max-transfer`, free-space check, idempotent |
-| M5 | **End state:** wipe the SSD and HDD and **refill them from the consolidated Master**. | ✅ `restore` (whole library, or `--only` a folder if a drive is too small) |
+| M5 | **End state:** Cloud Master (`gdrive:KeepOne Library/`) is the central home for now; old SSD/HDD can be emptied and manually backed up / refilled later. | ✅ `restore` built if/when refilling |
 | M6 | **Never fewer than two verified copies** while wiping: wipe one drive at a time, verify before the next. | ✅ procedure in PLAN.md · each `restore` verifies every file |
 | M7 | Final protection: **3 copies, 2 kinds of media, 1 off-site** (cloud Master + SSD + HDD). | 📐 follows from M5 |
 | M8 | Detect **silent corruption** later (bit rot) on drives, and changed or missing files in the cloud. | ✅ `keepone verify` |
@@ -77,7 +78,7 @@ each storage device is connected).
 | O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | 📐 |
 | O8 | Files the rules cannot place go to a **review folder**, never to a guessed location. | 📐 `_Review/` |
 | O9 | Photo tags also readable by photo apps (Lightroom, digiKam, darktable, Immich), without rewriting the original files. | 📐 XMP sidecars |
-| O10 | Optionally use automatic recognition: dates and GPS from photos, faces → people (Immich), document topics (Paperless-ngx). | 📐 later; ❓ whether to run these services |
+| O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | 📐 EXIF/GPS later · ❌ Immich/Paperless out of scope |
 
 ## 6. Software and project
 
@@ -91,14 +92,15 @@ each storage device is connected).
 | P6 | Architecture documented with **diagrams** (Mermaid). | ✅ ARCHITECTURE.md |
 | P7 | Name: **KeepOne** (`keepone` command). "datasafe" was taken on PyPI and clashes with Oracle Data Safe. | ✅ |
 | P8 | **Privacy**: the catalog, plans and listings contain personal file names and are never committed or sent anywhere except the owner's own storage. | ✅ `.gitignore`; no telemetry |
+| P9 | **Unified Store & Transfer API**: a common `Store` base class (`LocalDiskStore` with `SSDStore`/`HDDStore` + `VolumeInspector`, `RcloneCloudStore` with `GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`) and a separate `Transfer` coordinator ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)). | 📐 Designed |
 
-## 7. Open decisions for the owner
+## 7. Decisions (resolved December 2026)
 
-| ID | Decision | Recommendation |
-|----|----------|----------------|
-| Q1 | Which cloud to buy as the Master? | **Google One 2 TB** (fingerprints for verification, family-friendly, some data already there). B2/R2 later as a second off-site backup. |
-| Q2 | Use the Dell as the always-on worker? | **Yes**: Ubuntu, USB 3, wired network. See STORAGE.md. |
-| Q3 | Format of the refilled SSD/HDD. | **exFAT** if Windows family members need them, otherwise APFS (Mac) or ext4 (Dell only). |
-| Q4 | Top-level library layout (Photos / Videos / Music / Documents / Code / Software / _Review). | Proposed in PLAN.md Phase 6; needs the owner's confirmation. |
-| Q5 | Run Immich (photos: faces, places) and/or Paperless-ngx (documents) on the Dell? | Optional, after consolidation. They add automatic people and topic tags. |
-| Q6 | If the deduplicated library is over ~900 GB, it won't fit on one 1 TB drive. | Decide after `keepone report`: split by folder, or buy one bigger drive. |
+| ID | Decision | Resolution |
+|----|----------|------------|
+| Q1 | Which cloud to buy as the Master? | ✅ **Google One 2 TB** (`gdrive:KeepOne Library/`). |
+| Q2 | Hub computer? | ✅ **Start on Mac** (Dell optional later). |
+| Q3 | Format of SSD/HDD & storage API. | ❓ Drive formats (likely FAT/FAT32) TBD later. **Common storage/source base class** planned for local drives and cloud providers. |
+| Q4 | Top-level library layout (`Photos / Videos / Music / Documents / Code / Software / _Review` inside `gdrive:KeepOne Library/`). | ✅ Confirmed. |
+| Q5 | Run Immich and/or Paperless-ngx? | ✅ **Out of scope.** |
+| Q6 | Refilling the 1 TB drives. | ✅ **Cloud Master is the central home for now.** Drives can be emptied; manual download/backup later. |
