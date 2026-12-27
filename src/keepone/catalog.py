@@ -19,7 +19,7 @@ from .stores.registry import KNOWN_PROVIDERS, LOCAL_PROVIDERS, create_store
 if TYPE_CHECKING:
     from .stores.base import Store
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -77,6 +77,18 @@ CREATE TABLE IF NOT EXISTS journal (
     at               REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_journal_run ON journal(run_id);
+
+CREATE TABLE IF NOT EXISTS tags (
+    content_key TEXT NOT NULL,
+    facet       TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    value_norm  TEXT NOT NULL,
+    origin      TEXT NOT NULL CHECK (origin IN ('auto', 'rule', 'manual')),
+    status      TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (content_key, facet, value_norm)
+);
+CREATE INDEX IF NOT EXISTS ix_tags_facet_value ON tags(facet, value_norm);
 """
 
 HASH_COLUMNS = ("sha256", "md5", "sha1", "quickxor")
@@ -121,9 +133,15 @@ class Catalog:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
-        self.db.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
-        )
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        if row is None:
+            self.db.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+            )
+        elif int(row["value"]) < SCHEMA_VERSION:
+            self.db.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
+            )
         self.db.commit()
 
     def close(self) -> None:

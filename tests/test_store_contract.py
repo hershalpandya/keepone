@@ -355,13 +355,14 @@ def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="unknown provider"):
         catalog.add_store("bad", str(tmp_path / "bad"), provider="dropbox")
 
-    # schema v2 uses stores table and store_id column
+    # schema v3 uses stores table, store_id column, and tags table
     ver = catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-    assert ver == "2"
+    assert ver == "3"
     tables = {
         r[0] for r in catalog.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     assert "stores" in tables
+    assert "tags" in tables
     assert "sources" not in tables
     file_cols = {r[1] for r in catalog.db.execute("PRAGMA table_info(files)")}
     assert "store_id" in file_cols

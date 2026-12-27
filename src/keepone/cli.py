@@ -22,6 +22,7 @@ from .stores import (
     create_store,
     registered_providers,
 )
+from .tags import TagMutationResult, add_tags, remove_tags, show_tags
 from .transfer import Transfer
 
 
@@ -277,6 +278,55 @@ def cmd_verify(args) -> int:
     return 0 if not res.corrupted else 2
 
 
+def _print_tag_result(res: TagMutationResult, target: str, *, verb_dry: str, verb_apply: str) -> None:
+    verb = verb_dry if res.dry_run else verb_apply
+    print(f"{verb} {res.affected_rows:,} tag(s) across {len(res.content_keys):,} item(s)")
+    if res.dry_run:
+        tag_strs = ", ".join(f"{f}:{v}" for f, v, _vn in res.tags)
+        for ck in res.content_keys[:20]:
+            print(f"  {ck}: {tag_strs}")
+    if res.skipped_unhashed:
+        store_name = target.split(":", 1)[0]
+        print(f"  skipped {res.skipped_unhashed:,} unhashed file(s) — run 'keepone hash {store_name} --all'")
+    if res.skipped_conflicts:
+        print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
+
+
+def cmd_tags_add(args) -> int:
+    with _catalog(args) as c:
+        res = add_tags(c, args.target, args.tags, dry_run=args.dry_run)
+        _print_tag_result(res, args.target, verb_dry="Would add/update", verb_apply="Added/updated")
+    return 0
+
+
+def cmd_tags_remove(args) -> int:
+    with _catalog(args) as c:
+        res = remove_tags(c, args.target, args.tags, dry_run=args.dry_run)
+        _print_tag_result(res, args.target, verb_dry="Would remove", verb_apply="Removed")
+    return 0
+
+
+def cmd_tags_show(args) -> int:
+    with _catalog(args) as c:
+        items = show_tags(c, args.target)
+        if not items:
+            print(f"No hashed items found for {args.target}")
+            return 0
+        for entry in items:
+            print(entry.content_key)
+            if entry.members:
+                for m in entry.members:
+                    print(f"  copy: {m.store.name}:{m.rel_path}")
+            else:
+                print("  (no present copies)")
+            if entry.tags:
+                for t in entry.tags:
+                    print(f"  {t.facet}:{t.value} ({t.origin})")
+            else:
+                print("  (no tags)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="keepone", description="Safely find and clean up byte-identical files across drives and clouds.")
     p.add_argument("--catalog", type=Path, default=default_catalog_path(), help="catalog file (default: %(default)s)")
@@ -352,6 +402,25 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("verify", help="re-check a drive (re-hash) or cloud store (re-list) against the catalog")
     a.add_argument("store")
     a.set_defaults(func=cmd_verify)
+
+    t = sub.add_parser("tags", help="add, remove, or inspect content-keyed tags")
+    tags_sub = t.add_subparsers(dest="tags_cmd", required=True)
+
+    ta = tags_sub.add_parser("add", help="attach facet:value tags to files or a content key")
+    ta.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
+    ta.add_argument("tags", nargs="+", metavar="tag", help="facet:value tag(s)")
+    ta.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
+    ta.set_defaults(func=cmd_tags_add)
+
+    tr = tags_sub.add_parser("remove", help="remove facet:value tags from files or a content key")
+    tr.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
+    tr.add_argument("tags", nargs="+", metavar="tag", help="facet:value tag(s)")
+    tr.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
+    tr.set_defaults(func=cmd_tags_remove)
+
+    ts = tags_sub.add_parser("show", help="show copies and active tags for files or a content key")
+    ts.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
+    ts.set_defaults(func=cmd_tags_show)
     return p
 
 
