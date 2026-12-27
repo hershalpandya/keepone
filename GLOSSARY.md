@@ -25,7 +25,7 @@ A same-drive holding folder on a local **Store** where duplicate files are moved
 _Avoid_: Trash, recycle bin, delete staging
 
 **Content Key**:
-The canonical content identifier for a file across **Stores** (`sha256` preferred, falling back to `md5` or `quickxor` for cloud-only files, and automatically promoted when linked).
+The canonical content identifier for a file across **Stores** (`sha256` preferred, falling back to `md5`, `sha1`, or `quickxor` for cloud-only files, and automatically promoted when linked).
 _Avoid_: Content hash, file ID, key
 
 **Tag**:
