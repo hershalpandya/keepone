@@ -98,3 +98,48 @@ def test_failed_rclone_marks_nothing_missing(catalog, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="auth expired"):
         import_rclone(catalog, g)
     assert [r["rel_path"] for r in catalog.files(g.id)] == ["a.txt"]
+
+
+def test_scan_store_cloud_json_and_failed_rclone(catalog, tmp_path, monkeypatch):
+    import pytest
+
+    g = catalog.add_store("gdrive", "gdrive:", provider="gdrive")
+    f = tmp_path / "g.json"
+    f.write_text(
+        lsjson(
+            [
+                {"Path": "a.txt", "Size": 3, "Hashes": {"md5": "A" * 32}},
+                {"Path": "doc.gdoc", "Size": -1, "Hashes": {}},
+                {"Path": "folder", "IsDir": True},
+            ]
+        )
+    )
+    st = scan_store(catalog, g, json_file=f)
+    assert st.files == 2
+    assert st.unhashable == 1
+    assert st.skipped == 1
+    assert st.bytes == 3
+    by_path = {r["rel_path"]: r for r in catalog.files(g.id)}
+    assert by_path["a.txt"]["md5"] == "a" * 32
+    assert by_path["doc.gdoc"]["size"] == -1
+
+    # Local store rejects --json
+    local_root = tmp_path / "local"
+    local_root.mkdir()
+    local = catalog.add_store("ssd", str(local_root), provider="ssd")
+    with pytest.raises(ValueError, match="does not accept --json"):
+        scan_store(catalog, local, json_file=f)
+
+    # Failed remote rclone raises and marks nothing missing
+    monkeypatch.setattr(
+        "keepone.stores.cloud.RcloneCloudStore.is_available", lambda self: True
+    )
+    fake = tmp_path / "bin" / "rclone"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho '['\necho 'auth expired' >&2\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+    with pytest.raises(RuntimeError, match="auth expired"):
+        scan_store(catalog, g)
+    assert sorted(r["rel_path"] for r in catalog.files(g.id)) == ["a.txt", "doc.gdoc"]

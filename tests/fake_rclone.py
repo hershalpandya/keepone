@@ -63,7 +63,7 @@ def positional(args):
             skip = False
             continue
         if a.startswith("--"):
-            if a in ("--files-from-raw", "--combined", "--stats", "--max-transfer", "--cutoff-mode"):
+            if a in ("--files-from-raw", "--combined", "--stats", "--max-transfer", "--cutoff-mode", "--max-depth"):
                 skip = True
             continue
         if a.startswith("-"):
@@ -95,18 +95,54 @@ def main(argv):
     pos = positional(args)
     if cmd == "lsjson":
         root = Path(pos[0])
-        types = hash_types(root)
+        if not root.exists():
+            print(f"directory not found: {root}", file=sys.stderr)
+            return 3
         print("[")
         lines = []
-        for rel, p in sorted(walk(root)):
-            st = p.stat()
+        if root.is_file():
+            types = hash_types(root.parent)
+            st = root.stat()
             lines.append(json.dumps({
-                "Path": rel, "Name": p.name, "Size": st.st_size, "IsDir": False,
+                "Path": root.name, "Name": root.name, "Size": st.st_size, "IsDir": False,
                 "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
-                "Hashes": file_hashes(p, types),
+                "Hashes": file_hashes(root, types),
             }))
+        elif opt(args, "--max-depth") == "1":
+            types = hash_types(root)
+            for p in sorted(root.iterdir()):
+                if p.name == MARKER:
+                    continue
+                st = p.stat()
+                if p.is_dir():
+                    lines.append(json.dumps({
+                        "Path": p.name, "Name": p.name, "Size": -1, "IsDir": True,
+                        "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                    }))
+                else:
+                    lines.append(json.dumps({
+                        "Path": p.name, "Name": p.name, "Size": st.st_size, "IsDir": False,
+                        "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                        "Hashes": file_hashes(p, types),
+                    }))
+        else:
+            types = hash_types(root)
+            for rel, p in sorted(walk(root)):
+                st = p.stat()
+                lines.append(json.dumps({
+                    "Path": rel, "Name": p.name, "Size": st.st_size, "IsDir": False,
+                    "ModTime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                    "Hashes": file_hashes(p, types),
+                }))
         print(",\n".join(lines))
         print("]")
+    elif cmd == "moveto":
+        src, dst = Path(pos[0]), Path(pos[1])
+        if not src.exists():
+            print(f"file not found: {src}", file=sys.stderr)
+            return 3
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
     elif cmd == "copy":
         src, dst = Path(pos[0]), Path(pos[1])
         listing = opt(args, "--files-from-raw")

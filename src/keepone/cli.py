@@ -9,8 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .catalog import Catalog, default_catalog_path
-from .cloud import import_rclone
-from .cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
+from .cloudmaster import consolidate_to_remote, restore_from_remote
 from .consolidate import consolidate
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
@@ -19,6 +18,7 @@ from .report import build_report, human
 from .scanner import hash_store, scan_store
 from .stores import (
     KNOWN_PROVIDERS,
+    LocalDiskStore,
     StoreCapabilities,
     UnsupportedOperation,
     create_store,
@@ -53,7 +53,25 @@ def cmd_stores(args) -> int:
     registered = set(registered_providers())
     with _catalog(args) as c:
         for s in c.stores():
-            caps = _format_caps(create_store(s).capabilities) if s.provider in registered else "unregistered"
+            if s.provider in registered:
+                store = create_store(s)
+                if isinstance(store, LocalDiskStore):
+                    if store.is_available():
+                        info = store.volume_info()
+                        caps = _format_caps(store.capabilities)
+                        if info is not None:
+                            if info.filesystem and info.writable is False:
+                                caps = f"{caps} fs={info.filesystem} (read-only)"
+                            elif info.filesystem:
+                                caps = f"{caps} fs={info.filesystem}"
+                            elif info.writable is False:
+                                caps = f"{caps} (read-only)"
+                    else:
+                        caps = "offline"
+                else:
+                    caps = _format_caps(store.capabilities)
+            else:
+                caps = "unregistered"
             print(f"{s.name:<14}{s.provider:<10}{s.priority:>5}  {s.root}  [{caps}]")
     return 0
 
@@ -61,9 +79,17 @@ def cmd_stores(args) -> int:
 def cmd_scan(args) -> int:
     with _catalog(args) as c:
         s = c.store(args.store)
-        st = scan_store(c, s, progress=lambda n: print(f"  … {n:,} files", file=sys.stderr))
-        print(f"Scanned {s.name}: {st.files:,} files, {human(st.bytes)}; skipped {st.skipped:,}; "
-              f"no longer present {st.missing:,}")
+        st = scan_store(
+            c,
+            s,
+            progress=lambda n: print(f"  … {n:,} files", file=sys.stderr),
+            json_file=args.json,
+        )
+        unhashable = f"without hash {st.unhashable:,}; " if (not s.is_local or st.unhashable) else ""
+        print(
+            f"Scanned {s.name}: {st.files:,} files, {human(st.bytes)}; skipped {st.skipped:,}; "
+            f"{unhashable}no longer present {st.missing:,}"
+        )
         for e in st.errors[:20]:
             print(f"  error: {e}")
     return 0
@@ -93,8 +119,15 @@ def _eta_printer():
 def cmd_hash(args) -> int:
     with _catalog(args) as c:
         s = c.store(args.store)
+        store = c.open_store(args.store)
+        if not store.capabilities.supports_local_hash:
+            print(
+                f"Store {s.name!r} ({s.provider}) does not support local hashing; "
+                "provider hashes are collected during 'keepone scan' without downloading files."
+            )
+            return 0
         eta = _eta_printer()
-        st = hash_store(c, s, all_files=args.all, progress=eta)
+        st = hash_store(c, store, all_files=args.all, progress=eta)
         if eta.used:
             print(file=sys.stderr)
         print(f"Hashed {st.hashed:,} files ({human(st.bytes)}) on {s.name}")
@@ -102,15 +135,6 @@ def cmd_hash(args) -> int:
             print("  (only files whose size matches another file; use --all before consolidating)")
         for e in st.errors[:20]:
             print(f"  error: {e}")
-    return 0
-
-
-def cmd_import_rclone(args) -> int:
-    with _catalog(args) as c:
-        s = c.store(args.store)
-        st = import_rclone(c, s, json_file=args.json)
-        print(f"Imported {st.files:,} files ({human(st.bytes)}) from {s.name}; "
-              f"without hash {st.unhashable:,}; no longer present {st.missing:,}")
     return 0
 
 
@@ -231,16 +255,21 @@ def cmd_restore(args) -> int:
 def cmd_verify(args) -> int:
     with _catalog(args) as c:
         s = c.store(args.store)
-        if not s.is_local:
-            r = verify_remote(c, s)
-            print(f"OK {r.ok:,}; changed {len(r.changed):,}; missing {len(r.missing):,}; new {r.new:,}")
-            for p in r.changed[:50]:
-                print(f"  CHANGED {p}")
-            for p in r.missing[:50]:
-                print(f"  missing {p}")
-            return 0 if not (r.changed or r.missing) else 2
         res = c.open_store(args.store).verify(c)
-        print(f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; not hashed {res.not_hashed:,}")
+        if not s.is_local:
+            print(
+                f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
+                f"not hashed {res.not_hashed:,}; new {res.new:,}"
+            )
+            for p in res.corrupted[:50]:
+                print(f"  CORRUPTED {p}")
+            for p in res.missing[:50]:
+                print(f"  missing {p}")
+            return 0 if not (res.corrupted or res.missing) else 2
+        print(
+            f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
+            f"not hashed {res.not_hashed:,}"
+        )
         for p in res.corrupted:
             print(f"  CORRUPTED {p}")
         for p in res.missing[:50]:
@@ -265,19 +294,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stores", help="list stores").set_defaults(func=cmd_stores)
 
-    a = sub.add_parser("scan", help="record names/sizes of a local store (read-only)")
+    a = sub.add_parser("scan", help="record entries and provider hashes of a store")
     a.add_argument("store")
+    a.add_argument("--json", help="use a saved rclone lsjson -R --hash output for a cloud store")
     a.set_defaults(func=cmd_scan)
 
-    a = sub.add_parser("hash", help="hash files on a local store (read-only)")
+    a = sub.add_parser("hash", help="hash files on a local store (read-only; cloud stores provide hashes via scan)")
     a.add_argument("store")
     a.add_argument("--all", action="store_true", help="hash every file, not only size collisions")
     a.set_defaults(func=cmd_hash)
-
-    a = sub.add_parser("import-rclone", help="list a cloud store with provider hashes (no download)")
-    a.add_argument("store")
-    a.add_argument("--json", help="use a saved `rclone lsjson -R --hash` output instead of running rclone")
-    a.set_defaults(func=cmd_import_rclone)
 
     a = sub.add_parser("report", help="summary of stores and duplicates")
     a.add_argument("--top", type=int, default=20)

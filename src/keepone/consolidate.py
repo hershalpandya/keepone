@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .catalog import Catalog, StoreRecord
 from .hashing import hash_file
-from .stores import VerifyResult, create_store
+from .stores import LocalDiskStore, VerifyResult, create_store
 
 
 @dataclass
@@ -51,9 +51,10 @@ def consolidate(
         raise ValueError("consolidate works between local stores; fetch cloud files with rclone first")
     if src.id == master.id:
         raise ValueError("store and master are the same")
+    master_store = create_store(master)
+    if isinstance(master_store, LocalDiskStore):
+        master_store.require_writable("consolidate")
     master_root = Path(master.root)
-    if not master_root.is_dir():
-        raise FileNotFoundError(f"{master_root} is not available — is the drive plugged in?")
     have = _content_on(catalog, master)
     res = ConsolidateResult()
     dest_base = master_root / (subdir or src.name)

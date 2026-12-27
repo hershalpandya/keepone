@@ -11,10 +11,12 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .catalog import Catalog, StoreRecord
 from .hashing import hash_file
-from .stores.base import Store
+from .stores.base import Store, UnsupportedOperation
+from .stores.cloud import RcloneCloudStore
 from .stores.local import (
     QUARANTINE_DIR as QUARANTINE_DIR,
 )
@@ -40,19 +42,17 @@ class ScanStats:
     skipped: int = 0
     errors: list[str] = field(default_factory=list)
     missing: int = 0
-
-
-def _as_local_store(store: Store | StoreRecord) -> LocalDiskStore:
-    s: Store = create_store(store) if isinstance(store, StoreRecord) else store
-    if not isinstance(s, LocalDiskStore):
-        raise ValueError("use import-rclone for cloud stores")
-    return s
+    unhashable: int = 0
 
 
 def scan_store(
-    catalog: Catalog, store: Store | StoreRecord, progress: Callable[[int], None] | None = None
+    catalog: Catalog,
+    store: Store | StoreRecord,
+    progress: Callable[[int], None] | None = None,
+    *,
+    json_file: str | Path | None = None,
 ) -> ScanStats:
-    s = _as_local_store(store)
+    s: Store = create_store(store) if isinstance(store, StoreRecord) else store
     started = time.time()
     stats = ScanStats()
     record = store if isinstance(store, StoreRecord) else catalog.store_by_id(store.id)
@@ -64,7 +64,21 @@ def scan_store(
     def on_error(err: str) -> None:
         stats.errors.append(err)
 
-    for entry in s.list_entries(exclude_prefixes=nested, on_skip=on_skip, on_error=on_error):
+    if isinstance(s, LocalDiskStore):
+        if json_file is not None:
+            raise ValueError(f"store {s.name!r} is a local store and does not accept --json")
+        entries = s.list_entries(exclude_prefixes=nested, on_skip=on_skip, on_error=on_error)
+    elif isinstance(s, RcloneCloudStore):
+        entries = s.list_entries(
+            exclude_prefixes=nested,
+            on_skip=on_skip,
+            on_error=on_error,
+            json_file=json_file,
+        )
+    else:
+        raise UnsupportedOperation(f"store {s.name!r} ({s.provider}) does not support scanning")
+
+    for entry in entries:
         catalog.upsert_file(
             s.id,
             entry.rel_path,
@@ -72,15 +86,18 @@ def scan_store(
             entry.mtime,
             device=entry.device,
             inode=entry.inode,
+            hashes=entry.hashes or None,
             seen_at=started,
         )
+        if not s.is_local and (entry.size < 0 or not entry.hashes):
+            stats.unhashable += 1
         stats.files += 1
-        stats.bytes += entry.size
+        stats.bytes += max(entry.size, 0)
         if stats.files % 1000 == 0:
             catalog.commit()
             if progress:
                 progress(stats.files)
-    # only mark files missing if the walk succeeded on the root itself
+    # only mark files missing if listing succeeded without error
     stats.missing = catalog.mark_missing(s.id, started)
     catalog.commit()
     return stats
@@ -119,7 +136,11 @@ def hash_store(
 ) -> HashStats:
     """``progress(files_done, files_total, bytes_done, bytes_total)`` is called
     about every 2 seconds."""
-    s = _as_local_store(store)
+    s: Store = create_store(store) if isinstance(store, StoreRecord) else store
+    if not s.capabilities.supports_local_hash or not isinstance(s, LocalDiskStore):
+        raise UnsupportedOperation(
+            f"store {s.name!r} ({s.provider}) does not support local hashing"
+        )
     if not s.is_available():
         raise FileNotFoundError(f"{s.root} is not available — is the drive plugged in?")
     stats = HashStats()

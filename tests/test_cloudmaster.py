@@ -190,8 +190,10 @@ def test_cli_cloud_consolidate_and_restore(drives, tmp_path, fake_rclone, capsys
     run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20")
     run("add-store", "master", str(cloud), "--provider", "rclone", "--priority", "100")
     run("scan", "ssd")
-    run("import-rclone", "master")
+    assert run("scan", "master") == 0
     run("hash", "ssd", "--all")
+    assert run("hash", "master") == 0
+    assert "does not support local hashing" in capsys.readouterr().out
     assert run("consolidate", "--from", "ssd", "--to", "master", "--dry-run") == 0
     assert not any(cloud.iterdir())
     assert run("consolidate", "--from", "ssd", "--to", "master") == 0
