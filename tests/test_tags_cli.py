@@ -1,4 +1,5 @@
 import hashlib
+import json
 
 from conftest import lsjson, write
 
@@ -232,4 +233,215 @@ def test_tags_cli_error_paths(drives, tmp_path, capsys):
 
     # Malformed target (missing colon)
     assert run("tags", "remove", "ssd_no_colon", "kind:note") == 1
+    assert "error:" in capsys.readouterr().err
+
+
+def test_tags_auto_cli_end_to_end(drives, tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    # Add an empty 0-byte file, an unrecognized extension, and an unhashed file
+    write(drives["ssd"], "empty.txt", b"")
+    write(drives["ssd"], "misc/blob.xyz", b"opaque bytes")
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd", "--priority", "10") == 0
+    for s in ("ssd", "hdd"):
+        assert run("scan", s) == 0
+        assert run("hash", s, "--all") == 0
+    # Add an unhashed file after hashing
+    write(drives["ssd"], "later.txt", b"needs hashing")
+    assert run("scan", "ssd") == 0
+    capsys.readouterr()
+
+    # Manual override on single-valued facet + tombstone before auto
+    assert run("tags", "add", "ssd:Photos/2009/IMG_0001.jpg", "year:2008") == 0
+    assert run("tags", "remove", "ssd:Photos/2009/IMG_0001.jpg", "found-on:hdd") == 0
+    capsys.readouterr()
+
+    assert run("tags", "auto") == 0
+    out = capsys.readouterr().out
+    assert "Auto-tagged" in out
+    assert "skipped 3 empty (0-byte) file(s)" in out
+    assert "skipped 1 unhashed file(s)" in out
+    assert "keepone hash" in out
+
+    # Re-running is idempotent
+    assert run("tags", "auto") == 0
+    out = capsys.readouterr().out
+    assert "wrote 0, pruned 0" in out
+
+    # Manual year:2008 supersedes auto year:2009; tombstoned found-on:hdd stays hidden
+    assert run("tags", "show", "ssd:Photos/2009/IMG_0001.jpg") == 0
+    out = capsys.readouterr().out
+    assert "kind:photo (auto)" in out
+    assert "year:2008 (manual)" in out
+    assert "year:2009" not in out
+    assert "found-on:ssd (auto)" in out
+    assert "found-on:hdd" not in out
+
+    # Unrecognized extension gets kind:other
+    assert run("tags", "show", "ssd:misc/blob.xyz") == 0
+    assert "kind:other (auto)" in capsys.readouterr().out
+
+    # Removing a copy from hdd prunes stale found-on:hdd on another shared file
+    (drives["hdd"] / "old" / "song (1).mp3").unlink()
+    assert run("scan", "hdd") == 0
+    capsys.readouterr()
+    assert run("tags", "auto") == 0
+    out = capsys.readouterr().out
+    assert "pruned 1" in out
+    assert run("tags", "show", "ssd:Music/song.mp3") == 0
+    out = capsys.readouterr().out
+    assert "found-on:ssd (auto)" in out
+    assert "found-on:hdd" not in out
+
+
+def test_find_where_and_summary_cli_end_to_end(drives, tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd", "--priority", "10") == 0
+    for s in ("ssd", "hdd"):
+        assert run("scan", s) == 0
+        assert run("hash", s, "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "ssd:Photos/2009/IMG_0001.jpg", "person:Alice") == 0
+    capsys.readouterr()
+
+    # find with facet:value + negated term + wildcard
+    assert run("find", "kind:photo", "person:*", "-person:Bob") == 0
+    out = capsys.readouterr().out
+    assert "ssd:Photos/2009/IMG_0001.jpg" in out
+    assert "3 copies" in out
+    assert "person:Alice" in out
+
+    # find with negated wildcard + bare word + --store + --json
+    assert run("find", "-person:*", "taxes", "--store", "ssd", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data) == 1
+    assert data[0]["primary_copy"] == "ssd:Docs/taxes.txt"
+    assert data[0]["copy_count"] == 1
+
+    # Bulk --where with --dry-run and apply on tags add / show / remove
+    assert run("tags", "add", "--where", "kind:document", "--dry-run", "topic:Paperwork") == 0
+    out = capsys.readouterr().out
+    assert "Would add/update 2 tag(s) across 2 item(s)" in out
+
+    assert run("tags", "add", "--where", "kind:document", "topic:Paperwork") == 0
+    assert "Added/updated 2 tag(s) across 2 item(s)" in capsys.readouterr().out
+
+    assert run("tags", "show", "--where", "topic:paperwork") == 0
+    out = capsys.readouterr().out
+    assert "topic:Paperwork (manual)" in out
+
+    assert run("tags", "remove", "--where", "topic:paperwork", "--dry-run", "topic:Paperwork") == 0
+    assert "Would remove 2 tag(s) across 2 item(s)" in capsys.readouterr().out
+
+    assert run("tags", "remove", "--where", "topic:paperwork", "topic:Paperwork") == 0
+    assert "Removed 2 tag(s) across 2 item(s)" in capsys.readouterr().out
+
+    # tags summary overall and --facet
+    assert run("tags", "summary") == 0
+    out = capsys.readouterr().out
+    assert "Coverage:" in out
+    assert "kind:" in out
+    assert "photo (1)" in out
+
+    assert run("tags", "summary", "--facet", "person") == 0
+    out = capsys.readouterr().out
+    assert "person:" in out
+    assert "Alice (1)" in out
+    assert "kind:" not in out
+
+
+def test_tags_export_and_import_cli_across_catalogs(tmp_path, capsys):
+    db_a = str(tmp_path / "cat_a.db")
+    db_b = str(tmp_path / "cat_b.db")
+    export_path = tmp_path / "snapshots" / "tags.jsonl"
+
+    def run_a(*a):
+        return main(["--catalog", db_a, *a])
+
+    def run_b(*a):
+        return main(["--catalog", db_b, *a])
+
+    photo_bytes = b"shared family photo" * 40
+    later_bytes = b"imported before scan" * 30
+    photo_md5 = hashlib.md5(photo_bytes).hexdigest()
+    photo_sha = hashlib.sha256(photo_bytes).hexdigest()
+    later_sha = hashlib.sha256(later_bytes).hexdigest()
+
+    # Catalog A: local ssd with both files, tagged + one tombstone
+    ssd_a = tmp_path / "ssd_a"
+    write(ssd_a, "trip/IMG_20220501.jpg", photo_bytes)
+    write(ssd_a, "notes/plan.txt", later_bytes)
+    assert run_a("add-store", "ssd", str(ssd_a), "--provider", "ssd") == 0
+    assert run_a("scan", "ssd") == 0
+    assert run_a("hash", "ssd", "--all") == 0
+    assert run_a("tags", "auto") == 0
+    assert run_a("tags", "add", "ssd:trip/IMG_20220501.jpg", "person:Mom") == 0
+    assert run_a("tags", "remove", "ssd:trip/IMG_20220501.jpg", "kind:photo") == 0
+    assert run_a("tags", "add", "ssd:notes/plan.txt", "topic:Future") == 0
+    capsys.readouterr()
+
+    assert run_a("tags", "export", str(export_path)) == 0
+    assert "Exported" in capsys.readouterr().out
+    assert export_path.exists()
+
+    # Catalog B: cloud-only copy of photo_bytes (md5 only!) and NO copy of later_bytes yet
+    listing_b = tmp_path / "gdrive_b.lsjson"
+    listing_b.write_text(
+        lsjson([{"Path": "Archive/beach.jpg", "Size": len(photo_bytes), "Hashes": {"md5": photo_md5}}])
+    )
+    assert run_b("add-store", "gdrive", "gdrive:", "--provider", "rclone") == 0
+    assert run_b("scan", "gdrive", "--json", str(listing_b)) == 0
+    capsys.readouterr()
+
+    # Dry-run import previews without mutating
+    assert run_b("tags", "import", str(export_path), "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "Would import 2 record(s)" in out
+    assert "matched 1, preserved 1" in out
+    assert run_b("tags", "show", "gdrive:Archive/beach.jpg") == 0
+    assert "(no tags)" in capsys.readouterr().out
+
+    # Real import matches cloud copy via cross-hash (sha256 <-> md5) and preserves later_bytes
+    assert run_b("tags", "import", str(export_path)) == 0
+    out = capsys.readouterr().out
+    assert "Imported 2 record(s)" in out
+    assert "matched 1, preserved 1" in out
+
+    assert run_b("tags", "show", "gdrive:Archive/beach.jpg") == 0
+    out = capsys.readouterr().out
+    assert "person:Mom (manual)" in out
+    assert "kind:photo" not in out  # tombstone preserved!
+
+    # Now scan + hash later_bytes locally on Catalog B -> preserved tags attach automatically
+    ssd_b = tmp_path / "ssd_b"
+    write(ssd_b, "restored/plan.txt", later_bytes)
+    assert run_b("add-store", "local", str(ssd_b), "--provider", "ssd") == 0
+    assert run_b("scan", "local") == 0
+    assert run_b("hash", "local", "--all") == 0
+    capsys.readouterr()
+
+    assert run_b("tags", "show", "local:restored/plan.txt") == 0
+    out = capsys.readouterr().out
+    assert f"sha256:{later_sha}" in out
+    assert "topic:Future (manual)" in out
+
+    # Also verify photo_sha is valid when local copy arrives on B
+    write(ssd_b, "restored/beach.jpg", photo_bytes)
+    assert run_b("scan", "local") == 0
+    assert run_b("hash", "local", "--all") == 0
+    capsys.readouterr()
+    assert run_b("tags", "show", f"sha256:{photo_sha}") == 0
+    assert "person:Mom (manual)" in capsys.readouterr().out
+
+    # Error on missing import file
+    assert run_b("tags", "import", str(tmp_path / "missing.jsonl")) == 1
     assert "error:" in capsys.readouterr().err

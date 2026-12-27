@@ -282,20 +282,39 @@ def resolve_target(
     raise KeyError(f"unknown store {prefix!r}")
 
 
+def _resolve_target_or_where(
+    catalog: Catalog,
+    target: str | None,
+    where: Sequence[str] | None,
+    *,
+    _index: _ContentIndex,
+    reconcile: bool,
+) -> ResolvedTarget:
+    if target is not None and where:
+        raise ValueError("specify either a target or --where, not both")
+    if target is None and not where:
+        raise ValueError("specify a target or --where")
+    if where:
+        return resolve_where(catalog, where, _index=_index, reconcile=reconcile)
+    assert target is not None
+    return resolve_target(catalog, target, _index=_index)
+
+
 def add_tags(
     catalog: Catalog,
-    target: str,
+    target: str | None,
     raw_tags: Sequence[str],
     *,
+    where: Sequence[str] | None = None,
     dry_run: bool = False,
     now: float | None = None,
 ) -> TagMutationResult:
-    """Attach manual Tags to every Content Key resolved from ``target``."""
+    """Attach manual Tags to every Content Key resolved from ``target`` or ``where``."""
     parsed = _parse_and_dedupe_tags(raw_tags)
     idx = _build_content_index(catalog)
     if not dry_run:
         reconcile_keys(catalog, _index=idx)
-    resolved = resolve_target(catalog, target, _index=idx)
+    resolved = _resolve_target_or_where(catalog, target, where, _index=idx, reconcile=False)
     ts = time.time() if now is None else now
     affected = 0
 
@@ -358,18 +377,19 @@ def add_tags(
 
 def remove_tags(
     catalog: Catalog,
-    target: str,
+    target: str | None,
     raw_tags: Sequence[str],
     *,
+    where: Sequence[str] | None = None,
     dry_run: bool = False,
     now: float | None = None,
 ) -> TagMutationResult:
-    """Record manual ``removed`` tombstones for Tags on ``target``."""
+    """Record manual ``removed`` tombstones for Tags on ``target`` or ``where``."""
     parsed = _parse_and_dedupe_tags(raw_tags)
     idx = _build_content_index(catalog)
     if not dry_run:
         reconcile_keys(catalog, _index=idx)
-    resolved = resolve_target(catalog, target, _index=idx)
+    resolved = _resolve_target_or_where(catalog, target, where, _index=idx, reconcile=False)
     ts = time.time() if now is None else now
     affected = 0
 
@@ -409,11 +429,16 @@ def remove_tags(
     )
 
 
-def show_tags(catalog: Catalog, target: str) -> list[ContentTags]:
-    """Return present copies and active Tags for each Content Key in ``target``."""
+def show_tags(
+    catalog: Catalog,
+    target: str | None = None,
+    *,
+    where: Sequence[str] | None = None,
+) -> list[ContentTags]:
+    """Return present copies and active Tags for each Content Key in ``target`` or ``where``."""
     idx = _build_content_index(catalog)
     reconcile_keys(catalog, _index=idx)
-    resolved = resolve_target(catalog, target, _index=idx)
+    resolved = _resolve_target_or_where(catalog, target, where, _index=idx, reconcile=False)
     out: list[ContentTags] = []
     for content_key in resolved.content_keys:
         rows = catalog.db.execute(
@@ -428,3 +453,46 @@ def show_tags(catalog: Catalog, target: str) -> list[ContentTags]:
             )
         )
     return out
+
+
+from .tags_auto import AutoTagResult, auto_tag, classify_kind, extract_date  # noqa: E402
+from .tags_io import ExportResult, ImportResult, export_tags, import_tags  # noqa: E402
+from .tags_query import (  # noqa: E402
+    FindResult,
+    QueryTerm,
+    TagSummary,
+    find_items,
+    parse_query,
+    resolve_where,
+    tags_summary,
+)
+
+__all__ = [
+    "ORIGIN_RANK",
+    "SINGLE_VALUED_FACETS",
+    "AutoTagResult",
+    "ContentTags",
+    "ExportResult",
+    "FindResult",
+    "ImportResult",
+    "QueryTerm",
+    "ResolvedTarget",
+    "TagMutationResult",
+    "TagRecord",
+    "TagSummary",
+    "add_tags",
+    "auto_tag",
+    "classify_kind",
+    "export_tags",
+    "extract_date",
+    "find_items",
+    "import_tags",
+    "parse_query",
+    "parse_tag",
+    "reconcile_keys",
+    "remove_tags",
+    "resolve_target",
+    "resolve_where",
+    "show_tags",
+    "tags_summary",
+]

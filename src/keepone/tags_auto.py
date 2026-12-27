@@ -1,0 +1,347 @@
+"""Built-in automatic tagging without user rules.
+
+Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``, and
+``found-on``) for every non-empty hashed content group in the catalog while
+respecting manual overrides, rule tags, and ``removed`` tombstones.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import PurePosixPath
+
+from .catalog import Catalog
+from .matching import Member
+from .tags import SINGLE_VALUED_FACETS, _build_content_index, reconcile_keys
+
+_MIN_YEAR = 1970
+
+_EXT_TO_KIND: dict[str, str] = {}
+for _kind, _exts in (
+    (
+        "photo",
+        (
+            ".jpg", ".jpeg", ".png", ".gif", ".heic", ".heif", ".webp",
+            ".tif", ".tiff", ".bmp", ".raw", ".cr2", ".cr3", ".nef",
+            ".arw", ".dng", ".orf", ".rw2", ".svg", ".avif",
+        ),
+    ),
+    (
+        "video",
+        (
+            ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm",
+            ".m4v", ".3gp", ".mts", ".m2ts", ".mpg", ".mpeg",
+        ),
+    ),
+    (
+        "music",
+        (
+            ".mp3", ".flac", ".aac", ".m4a", ".wav", ".ogg", ".opus",
+            ".wma", ".aiff", ".aif", ".alac", ".mid", ".midi",
+        ),
+    ),
+    (
+        "document",
+        (
+            ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md",
+            ".xls", ".xlsx", ".ods", ".csv", ".ppt", ".pptx", ".odp",
+            ".pages", ".numbers", ".key", ".epub", ".tex",
+        ),
+    ),
+    (
+        "code",
+        (
+            ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".c", ".h",
+            ".cpp", ".hpp", ".cc", ".cs", ".go", ".rs", ".rb", ".php",
+            ".swift", ".kt", ".kts", ".scala", ".sh", ".bash", ".zsh",
+            ".ps1", ".sql", ".html", ".htm", ".css", ".scss", ".json",
+            ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg",
+            ".dockerfile", ".makefile",
+        ),
+    ),
+    (
+        "archive",
+        (
+            ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+            ".zst", ".lz4", ".cab", ".iso",
+        ),
+    ),
+    (
+        "software",
+        (
+            ".dmg", ".pkg", ".app", ".exe", ".msi", ".deb", ".rpm",
+            ".apk", ".ipa", ".appimage", ".whl",
+        ),
+    ),
+    ("email", (".eml", ".msg", ".mbox", ".emlx")),
+):
+    for _ext in _exts:
+        _EXT_TO_KIND[_ext] = _kind
+
+_FULL_DATE_RE = re.compile(
+    r"(?<!\d)(\d{4})([-_.])(\d{2})\2(\d{2})(?!\d)|(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)"
+)
+_YEAR_MONTH_RE = re.compile(r"(?<!\d)(\d{4})([-_.])(\d{2})(?!\2\d{2}|\d)")
+_YEAR_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_BACKUP_TOKENS = frozenset(
+    {
+        "backup",
+        "backups",
+        "bak",
+        "quarantine",
+        "timemachine",
+        "restore",
+        "snapshot",
+        "snapshots",
+        "old",
+        "tmp",
+        "temp",
+    }
+)
+_BACKUP_PHRASES = ("time machine", "keepone_quarantine")
+
+
+@dataclass(frozen=True)
+class AutoTagResult:
+    tagged_items: int
+    tags_written: int
+    tags_pruned: int
+    skipped_empty: int
+    skipped_unhashed: int
+    skipped_conflicts: int
+    reconciled_keys: int
+
+
+def classify_kind(filename: str) -> str:
+    """Classify a filename into a coarse ``kind`` facet value by extension."""
+    ext = PurePosixPath(filename).suffix.lower()
+    return _EXT_TO_KIND.get(ext, "other")
+
+
+def _is_backup_folder(segment: str) -> bool:
+    lowered = segment.lower()
+    if any(phrase in lowered for phrase in _BACKUP_PHRASES):
+        return True
+    return any(tok in _BACKUP_TOKENS for tok in _TOKEN_RE.findall(lowered))
+
+
+def _iter_member_paths(members: Sequence[Member]) -> list[str]:
+    paths: list[str] = []
+    for m in members:
+        paths.append(m.rel_path)
+        paths.extend(m.aliases)
+    return paths
+
+
+def _extract_filename_date(name: str, max_year: int) -> tuple[int, int, int] | None:
+    best: tuple[int, int, int] | None = None
+    full_spans: list[tuple[int, int]] = []
+
+    for match in _FULL_DATE_RE.finditer(name):
+        full_spans.append(match.span())
+        if match.group(1) is not None:
+            y, mo, d = int(match.group(1)), int(match.group(3)), int(match.group(4))
+        else:
+            y, mo, d = int(match.group(5)), int(match.group(6)), int(match.group(7))
+        if not (_MIN_YEAR <= y <= max_year):
+            continue
+        try:
+            date(y, mo, d)
+        except ValueError:
+            continue
+        cand = (y, mo, d)
+        if best is None or cand < best:
+            best = cand
+
+    for match in _YEAR_MONTH_RE.finditer(name):
+        start, end = match.span()
+        if any(not (end <= s or start >= e) for s, e in full_spans):
+            continue
+        y, mo = int(match.group(1)), int(match.group(3))
+        if not (_MIN_YEAR <= y <= max_year) or not (1 <= mo <= 12):
+            continue
+        cand = (y, mo, 99)
+        if best is None or cand < best:
+            best = cand
+
+    return best
+
+
+def _extract_folder_year(rel_path: str, max_year: int) -> int | None:
+    for part in reversed(PurePosixPath(rel_path).parent.parts):
+        if part in ("", ".", "/"):
+            continue
+        if _is_backup_folder(part):
+            continue
+        years = [int(y) for y in _YEAR_RE.findall(part) if _MIN_YEAR <= int(y) <= max_year]
+        if years:
+            return min(years)
+    return None
+
+
+def extract_date(
+    members: Sequence[Member], *, current_year: int | None = None
+) -> tuple[str | None, str | None]:
+    """Derive ``(year, month)`` across copies using strict 3-tier precedence.
+
+    1. Filename date (``YYYY[-_.]MM[-_.]DD``, ``YYYYMMDD``, or ``YYYY[-_.]MM``)
+    2. Innermost non-backup folder 4-digit year (no month guessed)
+    3. Oldest UTC ``mtime`` across copies
+
+    Oldest valid date wins ties within the same tier.
+    """
+    ref_year = current_year if current_year is not None else datetime.now(timezone.utc).year
+    max_year = ref_year + 1
+    paths = _iter_member_paths(members)
+
+    # Tier 1: filename date
+    best_t1: tuple[int, int, int] | None = None
+    for path in paths:
+        cand = _extract_filename_date(PurePosixPath(path).name, max_year)
+        if cand is not None and (best_t1 is None or cand < best_t1):
+            best_t1 = cand
+    if best_t1 is not None:
+        return f"{best_t1[0]:04d}", f"{best_t1[1]:02d}"
+
+    # Tier 2: innermost non-backup folder year (no month guessed)
+    best_t2: int | None = None
+    for path in paths:
+        year = _extract_folder_year(path, max_year)
+        if year is not None and (best_t2 is None or year < best_t2):
+            best_t2 = year
+    if best_t2 is not None:
+        return f"{best_t2:04d}", None
+
+    # Tier 3: oldest UTC mtime across copies
+    mtimes = [m.mtime for m in members if m.mtime is not None and m.mtime >= 0]
+    if mtimes:
+        dt = datetime.fromtimestamp(min(mtimes), tz=timezone.utc)
+        if _MIN_YEAR <= dt.year <= max_year:
+            return f"{dt.year:04d}", f"{dt.month:02d}"
+
+    return None, None
+
+
+def auto_tag(
+    catalog: Catalog, *, now: float | None = None, current_year: int | None = None
+) -> AutoTagResult:
+    """Compute and persist built-in ``auto`` tags for all active hashed items."""
+    idx = _build_content_index(catalog)
+    reconciled = reconcile_keys(catalog, _index=idx)
+
+    present_files = list(catalog.files(present_only=True))
+    skipped_empty = sum(1 for r in present_files if r["size"] == 0)
+    skipped_conflicts = len(set(idx.conflict_group_by_path.values()))
+    skipped_unhashed = sum(
+        1
+        for r in present_files
+        if r["size"] != 0
+        and (r["store_id"], r["rel_path"]) not in idx.path_to_canonical
+        and (r["store_id"], r["rel_path"]) not in idx.conflict_group_by_path
+    )
+
+    active_non_empty = {
+        ck: ms for ck, ms in idx.group_members.items() if ms and ms[0].size > 0
+    }
+    ts = time.time() if now is None else now
+    tags_written = 0
+    tags_pruned = 0
+
+    for ck, ms in active_non_empty.items():
+        kind = "other"
+        for m in ms:
+            classified = classify_kind(PurePosixPath(m.rel_path).name)
+            if classified != "other":
+                kind = classified
+                break
+
+        year, month = extract_date(ms, current_year=current_year)
+        found_on = sorted({m.store.name for m in ms})
+
+        desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
+        if year is not None:
+            desired[("year", year.casefold())] = year
+        if month is not None:
+            desired[("month", month.casefold())] = month
+        for store_name in found_on:
+            desired[("found-on", store_name.casefold())] = store_name
+
+        existing_rows = list(
+            catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))
+        )
+        existing_by_key = {(r["facet"], r["value_norm"]): r for r in existing_rows}
+        manual_single_facets = {
+            r["facet"]
+            for r in existing_rows
+            if r["origin"] == "manual"
+            and r["status"] == "active"
+            and r["facet"] in SINGLE_VALUED_FACETS
+        }
+
+        if manual_single_facets:
+            desired = {k: v for k, v in desired.items() if k[0] not in manual_single_facets}
+
+        for (facet, value_norm), value in desired.items():
+            row = existing_by_key.get((facet, value_norm))
+            if row is None:
+                catalog.db.execute(
+                    "INSERT INTO tags(content_key, facet, value, value_norm, origin, status, updated_at)"
+                    " VALUES (?, ?, ?, ?, 'auto', 'active', ?)",
+                    (ck, facet, value, value_norm, ts),
+                )
+                tags_written += 1
+            elif row["status"] == "removed" or (
+                row["origin"] in ("manual", "rule") and row["status"] == "active"
+            ):
+                continue
+            elif row["origin"] == "auto" and row["status"] == "active" and row["value"] != value:
+                catalog.db.execute(
+                    "UPDATE tags SET value = ?, updated_at = ?"
+                    " WHERE content_key = ? AND facet = ? AND value_norm = ?",
+                    (value, ts, ck, facet, value_norm),
+                )
+                tags_written += 1
+
+        for row in existing_rows:
+            if (
+                row["origin"] == "auto"
+                and row["status"] == "active"
+                and (row["facet"], row["value_norm"]) not in desired
+            ):
+                catalog.db.execute(
+                    "DELETE FROM tags WHERE content_key = ? AND facet = ? AND value_norm = ?",
+                    (ck, row["facet"], row["value_norm"]),
+                )
+                tags_pruned += 1
+
+    # Prune stale active auto tags for content keys no longer active/non-empty
+    auto_keys = [
+        r["content_key"]
+        for r in catalog.db.execute(
+            "SELECT DISTINCT content_key FROM tags WHERE origin = 'auto' AND status = 'active'"
+        )
+    ]
+    for ck in auto_keys:
+        if ck not in active_non_empty:
+            cur = catalog.db.execute(
+                "DELETE FROM tags WHERE content_key = ? AND origin = 'auto' AND status = 'active'",
+                (ck,),
+            )
+            tags_pruned += cur.rowcount
+
+    catalog.commit()
+    return AutoTagResult(
+        tagged_items=len(active_non_empty),
+        tags_written=tags_written,
+        tags_pruned=tags_pruned,
+        skipped_empty=skipped_empty,
+        skipped_unhashed=skipped_unhashed,
+        skipped_conflicts=skipped_conflicts,
+        reconciled_keys=reconciled,
+    )

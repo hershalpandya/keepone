@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -22,7 +23,17 @@ from .stores import (
     create_store,
     registered_providers,
 )
-from .tags import TagMutationResult, add_tags, remove_tags, show_tags
+from .tags import (
+    TagMutationResult,
+    add_tags,
+    auto_tag,
+    export_tags,
+    find_items,
+    import_tags,
+    remove_tags,
+    show_tags,
+    tags_summary,
+)
 from .transfer import Transfer
 
 
@@ -278,7 +289,9 @@ def cmd_verify(args) -> int:
     return 0 if not res.corrupted else 2
 
 
-def _print_tag_result(res: TagMutationResult, target: str, *, verb_dry: str, verb_apply: str) -> None:
+def _print_tag_result(
+    res: TagMutationResult, target: str | None, *, verb_dry: str, verb_apply: str
+) -> None:
     verb = verb_dry if res.dry_run else verb_apply
     print(f"{verb} {res.affected_rows:,} tag(s) across {len(res.content_keys):,} item(s)")
     if res.dry_run:
@@ -286,31 +299,63 @@ def _print_tag_result(res: TagMutationResult, target: str, *, verb_dry: str, ver
         for ck in res.content_keys[:20]:
             print(f"  {ck}: {tag_strs}")
     if res.skipped_unhashed:
-        store_name = target.split(":", 1)[0]
+        store_name = target.split(":", 1)[0] if target else "<store>"
         print(f"  skipped {res.skipped_unhashed:,} unhashed file(s) — run 'keepone hash {store_name} --all'")
     if res.skipped_conflicts:
         print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
 
 
-def cmd_tags_add(args) -> int:
+def _split_target_and_tags(items: list[str], where: list[str] | None) -> tuple[str | None, list[str]]:
+    if where:
+        if not items:
+            raise ValueError("at least one tag is required")
+        return None, items
+    if len(items) < 2:
+        raise ValueError("expected a target and at least one tag (or use --where)")
+    return items[0], items[1:]
+
+
+def cmd_tags_auto(args) -> int:
     with _catalog(args) as c:
-        res = add_tags(c, args.target, args.tags, dry_run=args.dry_run)
-        _print_tag_result(res, args.target, verb_dry="Would add/update", verb_apply="Added/updated")
+        res = auto_tag(c)
+        print(
+            f"Auto-tagged {res.tagged_items:,} item(s): "
+            f"wrote {res.tags_written:,}, pruned {res.tags_pruned:,}"
+        )
+        if res.skipped_empty:
+            print(f"  skipped {res.skipped_empty:,} empty (0-byte) file(s)")
+        if res.skipped_unhashed:
+            print(
+                f"  skipped {res.skipped_unhashed:,} unhashed file(s)"
+                " — run 'keepone hash <store> --all'"
+            )
+        if res.skipped_conflicts:
+            print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
+    return 0
+
+
+def cmd_tags_add(args) -> int:
+    target, tags = _split_target_and_tags(args.items, args.where)
+    with _catalog(args) as c:
+        res = add_tags(c, target, tags, where=args.where, dry_run=args.dry_run)
+        _print_tag_result(res, target, verb_dry="Would add/update", verb_apply="Added/updated")
     return 0
 
 
 def cmd_tags_remove(args) -> int:
+    target, tags = _split_target_and_tags(args.items, args.where)
     with _catalog(args) as c:
-        res = remove_tags(c, args.target, args.tags, dry_run=args.dry_run)
-        _print_tag_result(res, args.target, verb_dry="Would remove", verb_apply="Removed")
+        res = remove_tags(c, target, tags, where=args.where, dry_run=args.dry_run)
+        _print_tag_result(res, target, verb_dry="Would remove", verb_apply="Removed")
     return 0
 
 
 def cmd_tags_show(args) -> int:
     with _catalog(args) as c:
-        items = show_tags(c, args.target)
+        items = show_tags(c, args.target, where=args.where)
         if not items:
-            print(f"No hashed items found for {args.target}")
+            label = args.target if args.target is not None else " ".join(args.where or [])
+            print(f"No hashed items found for {label}")
             return 0
         for entry in items:
             print(entry.content_key)
@@ -324,6 +369,70 @@ def cmd_tags_show(args) -> int:
                     print(f"  {t.facet}:{t.value} ({t.origin})")
             else:
                 print("  (no tags)")
+    return 0
+
+
+def cmd_tags_summary(args) -> int:
+    with _catalog(args) as c:
+        summary = tags_summary(c, facet=args.facet)
+        pct = (100.0 * summary.tagged_items / summary.total_items) if summary.total_items else 0.0
+        print(
+            f"Coverage: {summary.tagged_items:,}/{summary.total_items:,} item(s) tagged "
+            f"({pct:.1f}%), {summary.untagged_items:,} untagged"
+        )
+        if not summary.facets:
+            print("(no active tags)")
+            return 0
+        for facet_name, values in summary.facets.items():
+            print(f"{facet_name}:")
+            for val, count in values:
+                print(f"  {val} ({count:,})")
+    return 0
+
+
+def cmd_tags_export(args) -> int:
+    with _catalog(args) as c:
+        res = export_tags(c, args.out)
+        print(
+            f"Exported {res.exported_tags:,} tag(s) across {res.exported_keys:,} item(s) "
+            f"to {res.path}"
+        )
+    return 0
+
+
+def cmd_tags_import(args) -> int:
+    with _catalog(args) as c:
+        res = import_tags(c, args.src, dry_run=args.dry_run)
+        verb = "Would import" if res.dry_run else "Imported"
+        print(
+            f"{verb} {res.records_read:,} record(s) from {res.path}: "
+            f"matched {res.matched_local:,}, preserved {res.unmatched_preserved:,}; "
+            f"tags added {res.tags_added:,}, updated {res.tags_updated:,}, "
+            f"unchanged {res.tags_unchanged:,}"
+        )
+    return 0
+
+
+def cmd_find(args) -> int:
+    with _catalog(args) as c:
+        results = find_items(c, args.terms, store=args.store)
+        if args.as_json:
+            print(json.dumps([r.to_dict() for r in results], indent=2, ensure_ascii=False))
+            return 0
+        if not results:
+            print("No matching items.")
+            return 0
+        for r in results:
+            primary = r.members[0]
+            copy_label = "1 copy" if len(r.members) == 1 else f"{len(r.members):,} copies"
+            print(
+                f"{primary.store.name}:{primary.rel_path}  "
+                f"({copy_label}, {human(r.size)})  [{r.content_key}]"
+            )
+            if r.tags:
+                print("  tags: " + " ".join(f"{t.facet}:{t.value}" for t in r.tags))
+            else:
+                print("  tags: (none)")
     return 0
 
 
@@ -403,29 +512,118 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("store")
     a.set_defaults(func=cmd_verify)
 
-    t = sub.add_parser("tags", help="add, remove, or inspect content-keyed tags")
+    t = sub.add_parser("tags", help="compute, edit, inspect, or transfer content-keyed tags")
     tags_sub = t.add_subparsers(dest="tags_cmd", required=True)
 
-    ta = tags_sub.add_parser("add", help="attach facet:value tags to files or a content key")
-    ta.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
-    ta.add_argument("tags", nargs="+", metavar="tag", help="facet:value tag(s)")
+    tags_sub.add_parser(
+        "auto", help="compute built-in automatic tags (kind, year, month, found-on)"
+    ).set_defaults(func=cmd_tags_auto)
+
+    ta = tags_sub.add_parser("add", help="attach facet:value tags to files, a content key, or --where matches")
+    ta.add_argument("items", nargs="+", metavar="[target] tag", help="target and facet:value tag(s) (omit target with --where)")
+    ta.add_argument("--where", action="append", default=None, metavar="QUERY", help="select items matching a query (repeatable)")
     ta.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
     ta.set_defaults(func=cmd_tags_add)
 
-    tr = tags_sub.add_parser("remove", help="remove facet:value tags from files or a content key")
-    tr.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
-    tr.add_argument("tags", nargs="+", metavar="tag", help="facet:value tag(s)")
+    tr = tags_sub.add_parser("remove", help="remove facet:value tags from files, a content key, or --where matches")
+    tr.add_argument("items", nargs="+", metavar="[target] tag", help="target and facet:value tag(s) (omit target with --where)")
+    tr.add_argument("--where", action="append", default=None, metavar="QUERY", help="select items matching a query (repeatable)")
     tr.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
     tr.set_defaults(func=cmd_tags_remove)
 
-    ts = tags_sub.add_parser("show", help="show copies and active tags for files or a content key")
-    ts.add_argument("target", help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
+    ts = tags_sub.add_parser("show", help="show copies and active tags for files, a content key, or --where matches")
+    ts.add_argument("target", nargs="?", default=None, help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
+    ts.add_argument("--where", action="append", default=None, metavar="QUERY", help="select items matching a query (repeatable)")
     ts.set_defaults(func=cmd_tags_show)
+
+    tsum = tags_sub.add_parser("summary", help="show facet value counts and tagging coverage")
+    tsum.add_argument("--facet", help="filter counts to a single facet")
+    tsum.set_defaults(func=cmd_tags_summary)
+
+    texp = tags_sub.add_parser("export", help="export tags and tombstones to a portable JSONL file")
+    texp.add_argument("out", help="output JSONL file path")
+    texp.set_defaults(func=cmd_tags_export)
+
+    timp = tags_sub.add_parser("import", help="import tags and tombstones from a portable JSONL file")
+    timp.add_argument("src", help="input JSONL file path")
+    timp.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
+    timp.set_defaults(func=cmd_tags_import)
+
+    f = sub.add_parser("find", help="search catalog items by tags, facets, or path text")
+    f.add_argument("terms", nargs="*", metavar="term", help="facet:value, -facet:value, facet:*, -facet:*, or bare word")
+    f.add_argument("--store", help="only include items with a copy on this store")
+    f.add_argument("--json", dest="as_json", action="store_true", help="output results as JSON")
+    f.set_defaults(func=cmd_find)
     return p
 
 
+def _is_negated_query_term(token: str) -> bool:
+    return token.startswith("-") and not token.startswith("--") and ":" in token
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    """Allow negated query terms like ``-kind:photo`` without requiring ``--``."""
+    out: list[str] = []
+    i = 0
+    # 1. Combine ``--where -facet:value`` into ``--where=-facet:value``.
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            out.extend(argv[i:])
+            return out
+        if tok == "--where" and i + 1 < len(argv) and _is_negated_query_term(argv[i + 1]):
+            out.append(f"--where={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+
+    # 2. For ``find``, move known options before ``--`` when negated query terms are present.
+    cmd_idx: int | None = None
+    j = 0
+    while j < len(out):
+        tok = out[j]
+        if tok == "--catalog":
+            j += 2
+            continue
+        if tok.startswith("--catalog=") or tok in ("-h", "--help", "--version"):
+            j += 1
+            continue
+        cmd_idx = j
+        break
+
+    if cmd_idx is None or out[cmd_idx] != "find":
+        return out
+
+    tail = out[cmd_idx + 1 :]
+    if "--" in tail or not any(_is_negated_query_term(t) for t in tail):
+        return out
+
+    opts: list[str] = []
+    terms: list[str] = []
+    k = 0
+    while k < len(tail):
+        tok = tail[k]
+        if tok == "--store" and k + 1 < len(tail):
+            opts.extend([tok, tail[k + 1]])
+            k += 2
+        elif tok.startswith("--store=") or tok in ("--json", "-h", "--help"):
+            opts.append(tok)
+            k += 1
+        elif tok.startswith("-") and not _is_negated_query_term(tok):
+            # Preserve unknown flags so argparse reports them normally.
+            opts.append(tok)
+            k += 1
+        else:
+            terms.append(tok)
+            k += 1
+
+    return [*out[: cmd_idx + 1], *opts, "--", *terms]
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(_normalize_argv(raw_argv))
     try:
         return args.func(args)
     except (KeyError, FileNotFoundError, ValueError, RuntimeError, UnsupportedOperation) as e:
