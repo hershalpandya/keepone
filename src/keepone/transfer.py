@@ -1,0 +1,644 @@
+"""Unified transfer coordinator for KeepOne (ADR-0002).
+
+A single ``Transfer`` coordinator powers both ``consolidate`` and ``restore``
+across any pair of ``Store`` instances:
+
+* ``local -> local`` uses a buffered local copy with temp-file-and-rename and
+  inline SHA-256 verification.
+* Any transfer involving a cloud store uses ``rclone`` streaming, never staging
+  cloud files on disk, then re-scans and verifies hashes (falling back to
+  ``rclone check --download`` when source and destination share no hash type).
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
+from .cloud import run_rclone, write_files_from
+from .hashing import hash_file
+from .matching import link_all
+from .scanner import hash_store, scan_store
+from .stores.base import Store, UnsupportedOperation
+from .stores.cloud import RcloneCloudStore
+from .stores.local import LocalDiskStore
+from .stores.registry import create_store
+
+STATS = ["--stats", "1m", "--stats-one-line"]
+_PARTIAL_SUFFIX = ".keepone-partial"
+
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([kmgtp])(?:i?b)?|b)?\s*$", re.IGNORECASE)
+_SIZE_MULT = {
+    "": 1,
+    "k": 1024,
+    "m": 1024**2,
+    "g": 1024**3,
+    "t": 1024**4,
+    "p": 1024**5,
+}
+
+
+def parse_byte_size(spec: str) -> int:
+    """Parse a human byte size string (binary 1024-based, matching rclone).
+
+    Accepts forms like ``"100"``, ``"10K"``, ``"50M"``, ``"700G"``, ``"1T"``,
+    with optional ``B`` or ``iB`` suffix (case-insensitive). Raises ``ValueError``
+    on invalid or negative input.
+    """
+    m = _SIZE_RE.match(spec)
+    if not m:
+        raise ValueError(f"invalid byte size: {spec!r}")
+    value = Decimal(m.group(1))
+    unit = (m.group(2) or "").lower()
+    return int(value * _SIZE_MULT[unit])
+
+
+def _get_hash(obj: Mapping[str, object] | sqlite3.Row, col: str) -> object:
+    if isinstance(obj, sqlite3.Row):
+        return obj[col]
+    return obj.get(col)
+
+
+def compare_hashes(
+    a: Mapping[str, object] | sqlite3.Row,
+    b: Mapping[str, object] | sqlite3.Row,
+) -> bool | None:
+    """Return True/False if ``a`` and ``b`` share at least one hash column, else None."""
+    common = [c for c in HASH_COLUMNS if _get_hash(a, c) and _get_hash(b, c)]
+    if not common:
+        return None
+    return all(_get_hash(a, c) == _get_hash(b, c) for c in common)
+
+
+def _default_dest(base: str, rel: str) -> str:
+    return posixpath.join(base, rel) if base else rel
+
+
+def _is_taken(
+    cand: str,
+    taken: set[str],
+    *,
+    dst_local: LocalDiskStore | None = None,
+) -> bool:
+    if cand in taken:
+        return True
+    if dst_local is not None:
+        p = dst_local.abspath(cand)
+        if p.exists() or p.is_symlink():
+            return True
+    return False
+
+
+def _free_rel(
+    rel: str,
+    taken: set[str],
+    *,
+    dst_local: LocalDiskStore | None = None,
+) -> str:
+    if not _is_taken(rel, taken, dst_local=dst_local):
+        return rel
+    head, name = posixpath.split(rel)
+    stem, ext = posixpath.splitext(name)
+    n = 2
+    while True:
+        cand = posixpath.join(head, f"{stem} ({n}){ext}")
+        if not _is_taken(cand, taken, dst_local=dst_local):
+            return cand
+        n += 1
+
+
+def _resolve_store(store: Store | StoreRecord) -> Store:
+    return create_store(store) if isinstance(store, StoreRecord) else store
+
+
+def _require_available(store: Store) -> None:
+    if isinstance(store, LocalDiskStore | RcloneCloudStore):
+        store._require_available()
+    elif not store.is_available():
+        raise FileNotFoundError(f"{store.root} is not available")
+
+
+def _store_spec(store: Store, rel: str = "") -> str:
+    if isinstance(store, LocalDiskStore):
+        return str(store.abspath(rel)) if rel else store.root
+    base = store.capabilities.rclone_spec or store.root
+    return remote_join(base, rel) if rel else base
+
+
+@dataclass
+class ConsolidateResult:
+    planned: list[tuple[str, str]] = field(default_factory=list)  # (src_rel, dst_rel)
+    bytes: int = 0
+    already_present: int = 0
+    not_hashed: int = 0
+    no_content: int = 0
+    verified: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.failed and len(self.verified) == len(self.planned)
+
+
+@dataclass
+class RestoreResult:
+    files: int = 0
+    bytes: int = 0
+    verified: int = 0
+    unverifiable: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.failed and self.verified + len(self.unverifiable) == self.files
+
+
+class Transfer:
+    """Coordinate deduplicating consolidations and verified restores across stores."""
+
+    def __init__(self, catalog: Catalog) -> None:
+        self.catalog = catalog
+
+    def plan_consolidate(
+        self,
+        src: Store | StoreRecord,
+        dst: Store | StoreRecord,
+        base: str,
+    ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]]]:
+        """Decide which files of ``src`` must be transferred to ``dst``, and where."""
+        src_store = _resolve_store(src)
+        dst_store = _resolve_store(dst)
+        dst_local = (
+            dst_store
+            if isinstance(dst_store, LocalDiskStore) and dst_store.is_available()
+            else None
+        )
+        res = ConsolidateResult()
+        members, uf = link_all(self.catalog)
+        dst_content = {uf.find(fid) for fid, m in members.items() if m.store.id == dst_store.id}
+        taken = {r["rel_path"] for r in self.catalog.files(dst_store.id)}
+        todo: list[tuple[sqlite3.Row, str]] = []
+        for row in self.catalog.files(src_store.id):
+            rel, size = row["rel_path"], row["size"]
+            if size < 0:
+                res.no_content += 1
+                continue
+            if size == 0:
+                default_dest = _default_dest(base, rel)
+                if _is_taken(default_dest, taken, dst_local=dst_local):
+                    res.already_present += 1
+                    continue
+                dest = default_dest
+            elif row["id"] not in members:
+                if not any(row[c] for c in HASH_COLUMNS):
+                    res.not_hashed += 1
+                else:
+                    res.already_present += 1  # hard link handled under another name
+                continue
+            else:
+                content = uf.find(row["id"])
+                if content in dst_content:
+                    res.already_present += 1
+                    continue
+                dst_content.add(content)
+                dest = _free_rel(_default_dest(base, rel), taken, dst_local=dst_local)
+            taken.add(dest)
+            todo.append((row, dest))
+            res.planned.append((rel, dest))
+            res.bytes += size
+        return res, todo
+
+    def consolidate(
+        self,
+        src: Store | StoreRecord,
+        dst: Store | StoreRecord,
+        *,
+        subdir: str | None = None,
+        dry_run: bool = False,
+        refresh: bool = True,
+        force: bool = False,
+        max_transfer: str | None = None,
+    ) -> ConsolidateResult:
+        """Transfer every piece of content from ``src`` not yet on ``dst`` and verify."""
+        src_store = _resolve_store(src)
+        dst_store = _resolve_store(dst)
+        if src_store.id == dst_store.id:
+            raise ValueError("source and destination stores are the same")
+        _require_available(src_store)
+        _require_available(dst_store)
+        if isinstance(dst_store, LocalDiskStore):
+            dst_store.require_writable("consolidate")
+        elif not dst_store.capabilities.can_write:
+            raise UnsupportedOperation(f"cannot consolidate to read-only store {dst_store.name!r}")
+        max_bytes = parse_byte_size(max_transfer) if max_transfer is not None else None
+
+        if refresh and not dst_store.is_local:
+            scan_store(self.catalog, dst_store)
+        base = src_store.name if subdir is None else subdir.strip("/")
+        res, todo = self.plan_consolidate(src_store, dst_store, base)
+        if dry_run or not todo:
+            return res
+
+        if not force:
+            free = dst_store.free_bytes()
+            if free is not None and res.bytes > free:
+                raise RuntimeError(
+                    f"{dst_store.name!r} has {free:,} bytes free but {res.bytes:,} are needed "
+                    "(use --force to try anyway)"
+                )
+
+        if isinstance(src_store, LocalDiskStore) and isinstance(dst_store, LocalDiskStore):
+            self._consolidate_local(src_store, dst_store, todo, res, max_bytes=max_bytes)
+            return res
+
+        if not src_store.capabilities.rclone_spec or not dst_store.capabilities.rclone_spec:
+            raise UnsupportedOperation(
+                f"cannot transfer between {src_store.name!r} and {dst_store.name!r} without rclone"
+            )
+        self._consolidate_rclone(
+            src_store, dst_store, base, todo, res, max_transfer=max_transfer
+        )
+        return res
+
+    def _consolidate_local(
+        self,
+        src_store: LocalDiskStore,
+        dst_store: LocalDiskStore,
+        todo: list[tuple[sqlite3.Row, str]],
+        res: ConsolidateResult,
+        *,
+        max_bytes: int | None,
+    ) -> None:
+        transferred_bytes = 0
+        limit_hit = False
+        for row, dest_rel in todo:
+            if max_bytes is not None and transferred_bytes >= max_bytes:
+                if not limit_hit:
+                    res.warnings.append(
+                        f"reached --max-transfer limit ({max_bytes:,} bytes); "
+                        "rerun to transfer remaining files"
+                    )
+                    limit_hit = True
+                res.failed.append((dest_rel, "skipped: reached --max-transfer limit"))
+                continue
+            s_path = src_store.abspath(row["rel_path"])
+            dest = dst_store.abspath(dest_rel)
+            if dest.exists() or dest.is_symlink():
+                res.failed.append((dest_rel, "destination already exists"))
+                continue
+            tmp = dest.with_name(dest.name + _PARTIAL_SUFFIX)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(s_path, tmp)
+                h = hash_file(tmp)
+                if row["size"] == 0:
+                    if h.size != 0:
+                        tmp.unlink(missing_ok=True)
+                        res.failed.append(
+                            (dest_rel, "copy verification failed (expected empty file)")
+                        )
+                        continue
+                elif h.size != row["size"]:
+                    tmp.unlink(missing_ok=True)
+                    res.failed.append((dest_rel, f"size {h.size} != {row['size']}"))
+                    continue
+                elif row["sha256"]:
+                    if h.sha256 != row["sha256"]:
+                        tmp.unlink(missing_ok=True)
+                        res.failed.append(
+                            (
+                                dest_rel,
+                                "copy verification failed "
+                                "(file changed during copy or bad disk?)",
+                            )
+                        )
+                        continue
+                else:
+                    actual_hashes = {
+                        "sha256": h.sha256,
+                        "md5": h.md5,
+                        "sha1": h.sha1,
+                        "quickxor": h.quickxor,
+                    }
+                    if compare_hashes(row, actual_hashes) is False:
+                        tmp.unlink(missing_ok=True)
+                        res.failed.append((dest_rel, "hash mismatch after copy"))
+                        continue
+                if dest.exists() or dest.is_symlink():
+                    tmp.unlink(missing_ok=True)
+                    res.failed.append((dest_rel, "destination already exists"))
+                    continue
+                os.rename(tmp, dest)
+            except OSError as e:
+                tmp.unlink(missing_ok=True)
+                res.failed.append((dest_rel, e.strerror or str(e)))
+                continue
+            st = os.stat(dest)
+            with self.catalog.db:
+                self.catalog.upsert_file(
+                    dst_store.id,
+                    dest_rel,
+                    st.st_size,
+                    st.st_mtime,
+                    device=st.st_dev,
+                    inode=st.st_ino,
+                    hashes={
+                        "sha256": h.sha256,
+                        "md5": h.md5,
+                        "sha1": h.sha1,
+                        "quickxor": h.quickxor,
+                    },
+                )
+            res.verified.append(dest_rel)
+            transferred_bytes += h.size
+
+    def _consolidate_rclone(
+        self,
+        src_store: Store,
+        dst_store: Store,
+        base: str,
+        todo: list[tuple[sqlite3.Row, str]],
+        res: ConsolidateResult,
+        *,
+        max_transfer: str | None,
+    ) -> None:
+        straight = [
+            (row, dest) for row, dest in todo if dest == _default_dest(base, row["rel_path"])
+        ]
+        renamed = [
+            (row, dest) for row, dest in todo if dest != _default_dest(base, row["rel_path"])
+        ]
+        extra = ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
+        dest_base = _store_spec(dst_store, base) if base else _store_spec(dst_store)
+
+        with tempfile.TemporaryDirectory(prefix="keepone-") as tmp:
+            listfile = Path(tmp) / "transfer.txt"
+            if straight:
+                write_files_from((row["rel_path"] for row, _ in straight), listfile)
+                p = run_rclone(
+                    [
+                        "copy",
+                        _store_spec(src_store),
+                        dest_base,
+                        "--files-from-raw",
+                        str(listfile),
+                        "--no-traverse",
+                        "--ignore-existing",
+                        *STATS,
+                        *extra,
+                    ],
+                    check=False,
+                )
+                if p.returncode != 0:
+                    res.warnings.append(
+                        f"rclone copy exited with {p.returncode}; "
+                        "verification shows what is missing"
+                    )
+            for row, dest in renamed:
+                p = run_rclone(
+                    [
+                        "copyto",
+                        _store_spec(src_store, row["rel_path"]),
+                        _store_spec(dst_store, dest),
+                        "--ignore-existing",
+                        *STATS,
+                        *extra,
+                    ],
+                    check=False,
+                )
+                if p.returncode != 0:
+                    res.warnings.append(
+                        f"rclone copyto {row['rel_path']} exited with {p.returncode}"
+                    )
+
+            scan_store(self.catalog, dst_store)
+            if isinstance(dst_store, LocalDiskStore):
+                hash_store(self.catalog, dst_store, all_files=True)
+
+            need_download_check: list[tuple[sqlite3.Row, str, sqlite3.Row]] = []
+            for row, dest in todo:
+                m = self.catalog.db.execute(
+                    "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1",
+                    (dst_store.id, dest),
+                ).fetchone()
+                if m is None:
+                    res.failed.append((dest, "not found in destination after transfer"))
+                elif m["size"] != row["size"]:
+                    res.failed.append((dest, f"size {m['size']} != {row['size']}"))
+                else:
+                    same = compare_hashes(row, m)
+                    if same is True:
+                        res.verified.append(dest)
+                    elif same is False:
+                        res.failed.append((dest, "hash mismatch after transfer"))
+                    else:
+                        need_download_check.append((row, dest, m))
+            if need_download_check:
+                self._download_check(
+                    src_store, dst_store, base, need_download_check, Path(tmp), res
+                )
+        self.catalog.commit()
+
+    def _download_check(
+        self,
+        src_store: Store,
+        dst_store: Store,
+        base: str,
+        items: list[tuple[sqlite3.Row, str, sqlite3.Row]],
+        tmp: Path,
+        res: ConsolidateResult,
+    ) -> None:
+        """Stream both copies through ``rclone check --download`` when they share no hash."""
+        straight = [
+            (r, d, m) for r, d, m in items if d == _default_dest(base, r["rel_path"])
+        ]
+        for r, d, _m in items:
+            if d != _default_dest(base, r["rel_path"]):
+                res.failed.append(
+                    (d, "renamed transfer with no shared hash type: check it by hand")
+                )
+        if not straight:
+            return
+        listfile, combined = tmp / "check.txt", tmp / "combined.txt"
+        write_files_from((r["rel_path"] for r, _, _ in straight), listfile)
+        dest_base = _store_spec(dst_store, base) if base else _store_spec(dst_store)
+        run_rclone(
+            [
+                "check",
+                _store_spec(src_store),
+                dest_base,
+                "--download",
+                "--one-way",
+                "--files-from-raw",
+                str(listfile),
+                "--combined",
+                str(combined),
+            ],
+            check=False,
+        )
+        status: dict[str, str] = {}
+        if combined.exists():
+            for line in combined.read_text(encoding="utf-8").splitlines():
+                if len(line) > 2:
+                    status[line[2:]] = line[0]
+        for r, d, m in straight:
+            if status.get(r["rel_path"]) == "=":
+                res.verified.append(d)
+                extra_hashes = {c: r[c] for c in HASH_COLUMNS if r[c] and not m[c]}
+                if extra_hashes:
+                    with self.catalog.db:
+                        self.catalog.set_hashes(m["id"], **extra_hashes)
+            else:
+                res.failed.append((d, "byte comparison by rclone check failed"))
+
+    def restore(
+        self,
+        src: Store | StoreRecord,
+        dst: Store | StoreRecord,
+        *,
+        subdir: str | None = None,
+        only: str | None = None,
+        dry_run: bool = False,
+        refresh: bool = True,
+        force: bool = False,
+        max_transfer: str | None = None,
+    ) -> RestoreResult:
+        """Copy ``src`` (or its ``only`` subtree) into local store ``dst`` and verify."""
+        src_store = _resolve_store(src)
+        dst_store = _resolve_store(dst)
+        if src_store.id == dst_store.id:
+            raise ValueError("source and destination stores are the same")
+        if not isinstance(dst_store, LocalDiskStore):
+            raise ValueError("restore destination must be a local store")
+        _require_available(src_store)
+        _require_available(dst_store)
+        dst_store.require_writable("restore")
+        max_bytes = parse_byte_size(max_transfer) if max_transfer is not None else None
+
+        if refresh and not src_store.is_local:
+            scan_store(self.catalog, src_store)
+        only_norm = (only or "").strip("/")
+        rows = [
+            r
+            for r in self.catalog.files(src_store.id)
+            if r["size"] >= 0
+            and (
+                not only_norm
+                or r["rel_path"] == only_norm
+                or r["rel_path"].startswith(only_norm + "/")
+            )
+        ]
+        res = RestoreResult(files=len(rows), bytes=sum(r["size"] for r in rows))
+        if dry_run or not rows:
+            return res
+
+        if not force:
+            free = dst_store.free_bytes()
+            if free is not None and res.bytes > free:
+                raise RuntimeError(
+                    f"{dst_store.root} has {free:,} bytes free but {res.bytes:,} are needed; "
+                    "restore part of the library with --only, use --force, or use a bigger drive"
+                )
+
+        subdir_norm = (subdir or "").strip("/")
+        dest_root = dst_store.abspath(subdir_norm) if subdir_norm else dst_store.root_path
+
+        if isinstance(src_store, LocalDiskStore):
+            self._restore_local(src_store, dest_root, rows, res, max_bytes=max_bytes)
+        else:
+            if not src_store.capabilities.rclone_spec:
+                raise UnsupportedOperation(
+                    f"cannot restore from {src_store.name!r} without rclone"
+                )
+            src_spec = _store_spec(src_store, only_norm) if only_norm else _store_spec(src_store)
+            dst_path = dest_root / only_norm if only_norm else dest_root
+            dst_path.mkdir(parents=True, exist_ok=True)
+            extra = (
+                ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
+            )
+            p = run_rclone(
+                [
+                    "copy",
+                    src_spec,
+                    str(dst_path),
+                    "--ignore-existing",
+                    "--drive-skip-gdocs",
+                    *STATS,
+                    *extra,
+                ],
+                check=False,
+            )
+            if p.returncode != 0:
+                res.warnings.append(
+                    f"rclone copy exited with {p.returncode}; verification shows what is missing"
+                )
+
+        scan_store(self.catalog, dst_store)
+        hash_store(self.catalog, dst_store, all_files=True)
+        prefix = (subdir_norm + "/") if subdir_norm else ""
+        for r in rows:
+            local = self.catalog.db.execute(
+                "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1",
+                (dst_store.id, prefix + r["rel_path"]),
+            ).fetchone()
+            if local is None:
+                res.failed.append((r["rel_path"], "missing on the drive after restore"))
+                continue
+            if local["size"] != r["size"]:
+                res.failed.append((r["rel_path"], "size differs"))
+                continue
+            same = compare_hashes(r, local)
+            if same is True:
+                res.verified += 1
+            elif same is False:
+                res.failed.append((r["rel_path"], "content differs from the Master"))
+            else:
+                res.unverifiable.append(r["rel_path"])
+        return res
+
+    def _restore_local(
+        self,
+        src_store: LocalDiskStore,
+        dest_root: Path,
+        rows: list[sqlite3.Row],
+        res: RestoreResult,
+        *,
+        max_bytes: int | None,
+    ) -> None:
+        transferred_bytes = 0
+        limit_hit = False
+        for r in rows:
+            if max_bytes is not None and transferred_bytes >= max_bytes:
+                if not limit_hit:
+                    res.warnings.append(
+                        f"reached --max-transfer limit ({max_bytes:,} bytes); "
+                        "rerun to restore remaining files"
+                    )
+                    limit_hit = True
+                break
+            dest = dest_root / r["rel_path"]
+            if dest.exists() or dest.is_symlink():
+                continue
+            tmp = dest.with_name(dest.name + _PARTIAL_SUFFIX)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_store.abspath(r["rel_path"]), tmp)
+                if dest.exists() or dest.is_symlink():
+                    tmp.unlink(missing_ok=True)
+                    continue
+                os.rename(tmp, dest)
+                transferred_bytes += r["size"]
+            except OSError as e:
+                tmp.unlink(missing_ok=True)
+                res.warnings.append(f"failed to copy {r['rel_path']}: {e.strerror or e}")

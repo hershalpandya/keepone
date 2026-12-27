@@ -9,8 +9,6 @@ from pathlib import Path
 
 from . import __version__
 from .catalog import Catalog, default_catalog_path
-from .cloudmaster import consolidate_to_remote, restore_from_remote
-from .consolidate import consolidate
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
 from .planner import build_plan, read_plan, summarize, write_plan
@@ -24,6 +22,7 @@ from .stores import (
     create_store,
     registered_providers,
 )
+from .transfer import Transfer
 
 
 def _catalog(args) -> Catalog:
@@ -201,49 +200,50 @@ def cmd_purge(args) -> int:
 
 def cmd_consolidate(args) -> int:
     with _catalog(args) as c:
-        src, master = c.store(args.from_), c.store(args.to)
-        if not master.is_local:
-            return _consolidate_cloud(c, src, master, args)
-        res = consolidate(c, src, master, subdir=args.subdir, dry_run=args.dry_run)
-        verb = "Would copy" if args.dry_run else "Copied and verified"
-        print(f"{verb} {len(res.copied):,} files ({human(res.bytes)}); already on master {res.already_present:,}")
+        src, dst = c.store(args.from_), c.store(args.to)
+        res = Transfer(c).consolidate(
+            src,
+            dst,
+            subdir=args.subdir,
+            dry_run=args.dry_run,
+            force=args.force,
+            max_transfer=args.max_transfer,
+        )
+        print(
+            f"{len(res.planned):,} files ({human(res.bytes)}) to transfer; already on {dst.name} {res.already_present:,}"
+            + (f"; no content (e.g. Google Docs) {res.no_content:,}" if res.no_content else "")
+        )
         if res.not_hashed:
-            print(f"  {res.not_hashed:,} files are not hashed yet — run: keepone hash {args.from_} --all")
-        for p, why in res.errors[:50]:
-            print(f"  error {p}: {why}")
-    return 0 if not res.errors else 1
-
-
-def _consolidate_cloud(c, src, master, args) -> int:
-    res = consolidate_to_remote(
-        c, src, master, subdir=args.subdir, dry_run=args.dry_run, force=args.force, max_transfer=args.max_transfer
-    )
-    print(f"{len(res.planned):,} files ({human(res.bytes)}) to upload; already in the Master {res.already_present:,}"
-          + (f"; no content (e.g. Google Docs) {res.no_content:,}" if res.no_content else ""))
-    if res.not_hashed:
-        print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: keepone hash {src.name} --all")
-    if args.dry_run:
-        for rel, dest in res.planned[:20]:
-            print(f"  {rel}  ->  {master.name}:{dest}")
-        return 0
-    for w in res.rclone_warnings:
-        print(f"  warning: {w}")
-    print(f"Verified in the Master: {len(res.verified):,} of {len(res.planned):,}")
-    for p, why in res.failed[:50]:
-        print(f"  NOT VERIFIED {p}: {why}")
-    if res.planned and not res.complete:
-        print("Run the same command again to upload what is still missing.")
+            print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: keepone hash {src.name} --all")
+        if args.dry_run:
+            for rel, dest in res.planned[:20]:
+                print(f"  {rel}  ->  {dst.name}:{dest}")
+            return 0
+        for w in res.warnings:
+            print(f"  warning: {w}")
+        print(f"Verified on {dst.name}: {len(res.verified):,} of {len(res.planned):,}")
+        for p, why in res.failed[:50]:
+            print(f"  NOT VERIFIED {p}: {why}")
+        if res.planned and not res.complete:
+            print("Run the same command again to transfer what is still missing.")
     return 0 if res.complete else 1
 
 
 def cmd_restore(args) -> int:
     with _catalog(args) as c:
-        res = restore_from_remote(c, c.store(args.from_), c.store(args.to), subdir=args.subdir,
-                                  only=args.only, dry_run=args.dry_run, force=args.force)
+        res = Transfer(c).restore(
+            c.store(args.from_),
+            c.store(args.to),
+            subdir=args.subdir,
+            only=args.only,
+            dry_run=args.dry_run,
+            force=args.force,
+            max_transfer=args.max_transfer,
+        )
         print(f"{res.files:,} files ({human(res.bytes)}) in the selection")
         if args.dry_run:
             return 0
-        for w in res.rclone_warnings:
+        for w in res.warnings:
             print(f"  warning: {w}")
         print(f"Verified on {args.to}: {res.verified:,}; failed {len(res.failed):,}; "
               f"no hash to compare {len(res.unverifiable):,}")
@@ -335,17 +335,18 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--to", required=True)
     a.add_argument("--subdir", help="folder in the Master (default: the store name)")
     a.add_argument("--dry-run", action="store_true")
-    a.add_argument("--force", action="store_true", help="cloud: ignore the free-space check")
-    a.add_argument("--max-transfer", help="cloud: stop after this much, e.g. 700G (Google's daily limit is ~750G)")
+    a.add_argument("--force", action="store_true", help="ignore the free-space check")
+    a.add_argument("--max-transfer", help="stop after this much, e.g. 700G (Google's daily limit is ~750G)")
     a.set_defaults(func=cmd_consolidate)
 
-    a = sub.add_parser("restore", help="copy the cloud Master onto a (wiped) drive and verify every file")
+    a = sub.add_parser("restore", help="copy a store (cloud or local) onto a local drive and verify every file")
     a.add_argument("--from", dest="from_", required=True)
     a.add_argument("--to", required=True)
     a.add_argument("--subdir", help="folder on the drive to restore into (default: drive root)")
     a.add_argument("--only", help="restore only this folder of the Master, e.g. Photos")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--force", action="store_true", help="ignore the free-space check")
+    a.add_argument("--max-transfer", help="stop after this much, e.g. 700G")
     a.set_defaults(func=cmd_restore)
 
     a = sub.add_parser("verify", help="re-check a drive (re-hash) or cloud store (re-list) against the catalog")

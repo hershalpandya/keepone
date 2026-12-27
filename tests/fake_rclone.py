@@ -19,9 +19,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from keepone.quickxor import QuickXorHash  # noqa: E402
+from keepone.transfer import parse_byte_size  # noqa: E402
 
 MARKER = ".fake-rclone-hashes"
 copied = 0
+transferred_bytes = 0
 
 
 def hash_types(root: Path) -> list[str]:
@@ -72,9 +74,11 @@ def positional(args):
     return out
 
 
-def copy_one(src: Path, dst: Path, ignore_existing: bool) -> None:
-    global copied
+def copy_one(src: Path, dst: Path, ignore_existing: bool, max_bytes: int | None = None) -> None:
+    global copied, transferred_bytes
     if dst.exists() and (ignore_existing or dst.read_bytes() == src.read_bytes()):
+        return
+    if max_bytes is not None and transferred_bytes >= max_bytes:
         return
     limit = os.environ.get("FAKE_RCLONE_FAIL_AFTER")
     if limit is not None and copied >= int(limit):
@@ -82,6 +86,7 @@ def copy_one(src: Path, dst: Path, ignore_existing: bool) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
     copied += 1
+    transferred_bytes += dst.stat().st_size
     bad = os.environ.get("FAKE_RCLONE_CORRUPT")
     if bad and bad in str(dst):
         data = bytearray(dst.read_bytes())
@@ -146,12 +151,16 @@ def main(argv):
     elif cmd == "copy":
         src, dst = Path(pos[0]), Path(pos[1])
         listing = opt(args, "--files-from-raw")
+        max_spec = opt(args, "--max-transfer")
+        max_bytes = parse_byte_size(max_spec) if max_spec else None
         rels = Path(listing).read_text().splitlines() if listing else [r for r, _ in walk(src)]
         for rel in rels:
             if rel:
-                copy_one(src / rel, dst / rel, "--ignore-existing" in args)
+                copy_one(src / rel, dst / rel, "--ignore-existing" in args, max_bytes=max_bytes)
     elif cmd == "copyto":
-        copy_one(Path(pos[0]), Path(pos[1]), "--ignore-existing" in args)
+        max_spec = opt(args, "--max-transfer")
+        max_bytes = parse_byte_size(max_spec) if max_spec else None
+        copy_one(Path(pos[0]), Path(pos[1]), "--ignore-existing" in args, max_bytes=max_bytes)
     elif cmd == "check":
         src, dst = Path(pos[0]), Path(pos[1])
         rels = Path(opt(args, "--files-from-raw")).read_text().splitlines()
