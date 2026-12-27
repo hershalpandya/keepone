@@ -9,7 +9,7 @@ from keepone.cloud import import_entries, import_rclone, iter_lsjson, parse_modt
 from keepone.matching import find_groups, unresolved_candidates
 from keepone.quickxor import QuickXorHash
 from keepone.report import build_report
-from keepone.scanner import hash_source, scan_source
+from keepone.scanner import hash_store, scan_store
 
 
 def test_iter_lsjson_line_and_pretty_formats():
@@ -28,9 +28,9 @@ def test_parse_modtime_nanoseconds():
 
 def _cloud_world(catalog, tmp_path, drives):
     photo, song = drives["photo"], drives["song"]
-    ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
-    g = catalog.add_source("gdrive", "gdrive:", kind="rclone", priority=5)
-    o = catalog.add_source("onedrive", "onedrive:", kind="rclone", priority=5)
+    ssd = catalog.add_store("ssd", str(drives["ssd"]), provider="ssd", priority=20)
+    g = catalog.add_store("gdrive", "gdrive:", provider="gdrive", priority=5)
+    o = catalog.add_store("onedrive", "onedrive:", provider="onedrive", priority=5)
     cloud_only = os.urandom(777)
     import_entries(catalog, g, [
         {"Path": "Pictures/IMG_0001.jpg", "Size": len(photo), "ModTime": "2015-01-01T00:00:00Z",
@@ -46,8 +46,8 @@ def _cloud_world(catalog, tmp_path, drives):
          "Hashes": {"quickxor": QuickXorHash(photo).hexdigest()}},  # rclone style hex
         {"Path": "only-in-onedrive.bin", "Size": 777, "Hashes": {"quickxor": QuickXorHash(cloud_only).hexdigest()}},
     ])
-    scan_source(catalog, ssd)
-    hash_source(catalog, ssd)
+    scan_store(catalog, ssd)
+    hash_store(catalog, ssd)
     return ssd, g, o
 
 
@@ -73,7 +73,7 @@ def test_cloud_only_pairs_reported_as_unresolved(catalog, tmp_path, drives):
 
 
 def test_import_from_saved_json_and_missing_detection(catalog, tmp_path):
-    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    g = catalog.add_store("gdrive", "gdrive:", provider="rclone")
     f = tmp_path / "g.json"
     f.write_text(lsjson([{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "A" * 32}},
                          {"Path": "b.txt", "Size": 3, "Hashes": {"md5": "b" * 32}}]))
@@ -86,7 +86,7 @@ def test_import_from_saved_json_and_missing_detection(catalog, tmp_path):
 
 
 def test_failed_rclone_marks_nothing_missing(catalog, tmp_path, monkeypatch):
-    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    g = catalog.add_store("gdrive", "gdrive:", provider="rclone")
     import_entries(catalog, g, [{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "a" * 32}}])
     fake = tmp_path / "bin" / "rclone"
     fake.parent.mkdir()

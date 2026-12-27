@@ -3,20 +3,20 @@ import os
 from conftest import lsjson, write
 
 from keepone.cli import main
-from keepone.consolidate import consolidate, verify_source
-from keepone.scanner import hash_source, scan_source
+from keepone.consolidate import consolidate, verify_store
+from keepone.scanner import hash_store, scan_store
 
 
 def test_consolidate_copies_unique_content_once(catalog, drives, tmp_path):
-    ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
-    hdd = catalog.add_source("hdd", str(drives["hdd"]), priority=10)
+    ssd = catalog.add_store("ssd", str(drives["ssd"]), provider="ssd", priority=20)
+    hdd = catalog.add_store("hdd", str(drives["hdd"]), provider="hdd", priority=10)
     master_root = tmp_path / "Master"
     master_root.mkdir()
-    master = catalog.add_source("master", str(master_root), priority=100)
+    master = catalog.add_store("master", str(master_root), provider="hdd", priority=100)
     for s in (ssd, hdd, master):
-        scan_source(catalog, s)
+        scan_store(catalog, s)
     for s in (ssd, hdd, master):
-        hash_source(catalog, s, all_files=True)
+        hash_store(catalog, s, all_files=True)
     r1 = consolidate(catalog, ssd, master)
     assert len(r1.copied) == 4 and not r1.errors
     r2 = consolidate(catalog, hdd, master)
@@ -25,7 +25,7 @@ def test_consolidate_copies_unique_content_once(catalog, drives, tmp_path):
     assert copied == ["hdd/old/same_size_different.bin"]
     assert (master_root / "ssd/Photos/2009/IMG_0001.jpg").read_bytes() == drives["photo"]
     assert consolidate(catalog, ssd, master).copied == []  # idempotent
-    v = verify_source(catalog, master)
+    v = verify_store(catalog, master)
     assert v.ok == 5 and not v.corrupted
 
 
@@ -33,11 +33,11 @@ def test_consolidate_dry_run_and_name_clash(catalog, tmp_path):
     src_root, master_root = tmp_path / "src", tmp_path / "M"
     write(src_root, "a.txt", b"new content")
     write(master_root, "src/a.txt", b"different existing file")
-    src = catalog.add_source("src", str(src_root))
-    master = catalog.add_source("master", str(master_root))
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    master = catalog.add_store("master", str(master_root), provider="hdd")
     for s in (src, master):
-        scan_source(catalog, s)
-        hash_source(catalog, s, all_files=True)
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
     assert consolidate(catalog, src, master, dry_run=True).copied
     assert not (master_root / "src/a (2).txt").exists()
     consolidate(catalog, src, master)
@@ -48,13 +48,13 @@ def test_consolidate_dry_run_and_name_clash(catalog, tmp_path):
 def test_verify_detects_bit_rot(catalog, tmp_path):
     root = tmp_path / "M"
     write(root, "a.bin", b"\x00" * 1000)
-    s = catalog.add_source("m", str(root))
-    scan_source(catalog, s)
-    hash_source(catalog, s, all_files=True)
+    s = catalog.add_store("m", str(root), provider="hdd")
+    scan_store(catalog, s)
+    hash_store(catalog, s, all_files=True)
     data = bytearray((root / "a.bin").read_bytes())
     data[500] = 1
     (root / "a.bin").write_bytes(bytes(data))
-    assert verify_source(catalog, s).corrupted == [str(root / "a.bin")]
+    assert verify_store(catalog, s).corrupted == [str(root / "a.bin")]
 
 
 def test_cli_end_to_end(drives, tmp_path, capsys):
@@ -62,9 +62,12 @@ def test_cli_end_to_end(drives, tmp_path, capsys):
     def run(*a):
         return main(["--catalog", db, *a])
     assert run("init") == 0
-    assert run("add-source", "ssd", str(drives["ssd"]), "--priority", "20") == 0
-    assert run("add-source", "hdd", str(drives["hdd"]), "--priority", "10") == 0
-    assert run("add-source", "gdrive", "gdrive:", "--kind", "rclone") == 0
+    assert run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd", "--priority", "10") == 0
+    assert run("add-store", "gdrive", "gdrive:", "--provider", "rclone") == 0
+    assert run("stores") == 0
+    stores_out = capsys.readouterr().out
+    assert "ssd" in stores_out and "hdd" in stores_out and "gdrive" in stores_out
     listing = tmp_path / "g.lsjson"
     listing.write_text(lsjson([{"Path": "x.bin", "Size": 5, "Hashes": {"md5": "0" * 32}}]))
     assert run("import-rclone", "gdrive", "--json", str(listing)) == 0
@@ -72,6 +75,7 @@ def test_cli_end_to_end(drives, tmp_path, capsys):
         assert run("scan", s) == 0
     for s in ("ssd", "hdd"):
         assert run("hash", s) == 0
+    assert run("verify", "ssd") == 0
     assert run("report") == 0
     out = capsys.readouterr().out
     assert "Duplicate groups: 2" in out
@@ -85,15 +89,15 @@ def test_cli_end_to_end(drives, tmp_path, capsys):
     assert not (drives["hdd"] / "old/song (1).mp3").exists()
     assert run("undo", run_id) == 0
     assert (drives["hdd"] / "old/song (1).mp3").exists()
-    assert run("scan", "nope") == 1  # unknown source -> friendly error
+    assert run("scan", "nope") == 1  # unknown store -> friendly error
 
 
 def test_cli_purge_requires_typed_confirmation(drives, tmp_path, monkeypatch, capsys):
     db = str(tmp_path / "cat.db")
     def run(*a):
         return main(["--catalog", db, *a])
-    run("add-source", "ssd", str(drives["ssd"]), "--priority", "20")
-    run("add-source", "hdd", str(drives["hdd"]))
+    run("add-store", "ssd", str(drives["ssd"]), "--provider", "ssd", "--priority", "20")
+    run("add-store", "hdd", str(drives["hdd"]), "--provider", "hdd")
     for s in ("ssd", "hdd"):
         run("scan", s)
     for s in ("ssd", "hdd"):

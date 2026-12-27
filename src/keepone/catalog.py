@@ -1,4 +1,4 @@
-"""SQLite catalog: everything KeepOne knows about every file on every source.
+"""SQLite catalog: everything KeepOne knows about every file on every store.
 
 The catalog is the only thing that needs to live on the laptop. Drives can be
 plugged in one at a time; cloud accounts are listed through rclone.
@@ -12,16 +12,22 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-SCHEMA_VERSION = 1
+from .stores.registry import KNOWN_PROVIDERS, LOCAL_PROVIDERS, create_store
+
+if TYPE_CHECKING:
+    from .stores.base import Store
+
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
-CREATE TABLE IF NOT EXISTS sources (
+CREATE TABLE IF NOT EXISTS stores (
     id        INTEGER PRIMARY KEY,
     name      TEXT NOT NULL UNIQUE,
-    kind      TEXT NOT NULL CHECK (kind IN ('local', 'rclone')),
+    provider  TEXT NOT NULL CHECK (provider IN ('ssd', 'hdd', 'gdrive', 'onedrive', 'rclone')),
     root      TEXT NOT NULL,
     priority  INTEGER NOT NULL DEFAULT 0,
     added_at  REAL NOT NULL
@@ -29,7 +35,7 @@ CREATE TABLE IF NOT EXISTS sources (
 
 CREATE TABLE IF NOT EXISTS files (
     id         INTEGER PRIMARY KEY,
-    source_id  INTEGER NOT NULL REFERENCES sources(id),
+    store_id   INTEGER NOT NULL REFERENCES stores(id),
     rel_path   TEXT NOT NULL,
     size       INTEGER NOT NULL,      -- -1 = unknown (e.g. Google Docs)
     mtime      REAL,
@@ -42,7 +48,7 @@ CREATE TABLE IF NOT EXISTS files (
     hashed_at  REAL,
     seen_at    REAL NOT NULL,
     present    INTEGER NOT NULL DEFAULT 1,
-    UNIQUE (source_id, rel_path)
+    UNIQUE (store_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS ix_files_size     ON files(size);
 CREATE INDEX IF NOT EXISTS ix_files_sha256   ON files(sha256);
@@ -84,20 +90,20 @@ def default_catalog_path() -> Path:
 
 
 @dataclass(frozen=True)
-class Source:
+class StoreRecord:
     id: int
     name: str
-    kind: str
+    provider: str
     root: str
     priority: int
 
     @property
     def is_local(self) -> bool:
-        return self.kind == "local"
+        return self.provider in LOCAL_PROVIDERS
 
     def abspath(self, rel_path: str) -> Path:
         if not self.is_local:
-            raise ValueError(f"source {self.name!r} is not a local source")
+            raise ValueError(f"store {self.name!r} is not a local store")
         return Path(self.root) / rel_path
 
     def display_path(self, rel_path: str) -> str:
@@ -129,47 +135,55 @@ class Catalog:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    # ---- sources -----------------------------------------------------------
-    def add_source(self, name: str, root: str, kind: str = "local", priority: int = 0) -> Source:
-        if kind == "local":
+    # ---- stores ------------------------------------------------------------
+    def add_store(self, name: str, root: str, provider: str = "ssd", priority: int = 0) -> StoreRecord:
+        if provider not in KNOWN_PROVIDERS:
+            raise ValueError(f"unknown provider {provider!r} (expected one of {sorted(KNOWN_PROVIDERS)})")
+        if provider in LOCAL_PROVIDERS:
             root = str(Path(root).expanduser().resolve())
         self.db.execute(
-            "INSERT INTO sources(name, kind, root, priority, added_at) VALUES (?, ?, ?, ?, ?)",
-            (name, kind, root, priority, time.time()),
+            "INSERT INTO stores(name, provider, root, priority, added_at) VALUES (?, ?, ?, ?, ?)",
+            (name, provider, root, priority, time.time()),
         )
         self.db.commit()
-        return self.source(name)
+        return self.store(name)
 
-    def source(self, name: str) -> Source:
-        row = self.db.execute("SELECT * FROM sources WHERE name = ?", (name,)).fetchone()
+    def store(self, name: str) -> StoreRecord:
+        row = self.db.execute("SELECT * FROM stores WHERE name = ?", (name,)).fetchone()
         if row is None:
-            raise KeyError(f"unknown source {name!r}")
-        return _source(row)
+            raise KeyError(f"unknown store {name!r}")
+        return _store(row)
 
-    def source_by_id(self, source_id: int) -> Source:
-        return _source(self.db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
+    def store_by_id(self, store_id: int) -> StoreRecord:
+        return _store(self.db.execute("SELECT * FROM stores WHERE id = ?", (store_id,)).fetchone())
 
-    def sources(self) -> list[Source]:
-        return [_source(r) for r in self.db.execute("SELECT * FROM sources ORDER BY priority DESC, name")]
+    def stores(self) -> list[StoreRecord]:
+        return [_store(r) for r in self.db.execute("SELECT * FROM stores ORDER BY priority DESC, name")]
 
-    def nested_prefixes(self, source: Source) -> list[str]:
-        """Relative paths inside ``source`` that belong to *other* sources (e.g. a
+    def open_store(self, name: str) -> Store:
+        return create_store(self.store(name))
+
+    def open_store_by_id(self, store_id: int) -> Store:
+        return create_store(self.store_by_id(store_id))
+
+    def nested_prefixes(self, store: StoreRecord) -> list[str]:
+        """Relative paths inside ``store`` that belong to *other* stores (e.g. a
         cloud Master folder ``gdrive:KeepOne Library`` inside ``gdrive:``). They
-        are skipped when scanning/importing ``source`` so nothing is counted twice."""
+        are skipped when scanning/importing ``store`` so nothing is counted twice."""
         out = []
-        for other in self.sources():
-            if other.id == source.id or other.kind != source.kind:
+        for other in self.stores():
+            if other.id == store.id or other.is_local != store.is_local:
                 continue
-            if source.is_local:
+            if store.is_local:
                 try:
-                    rel = Path(other.root).relative_to(Path(source.root))
+                    rel = Path(other.root).relative_to(Path(store.root))
                 except ValueError:
                     continue
                 if str(rel) != ".":
                     out.append(rel.as_posix())
             else:
-                prefix = remote_join(source.root, "")
-                if other.root.startswith(prefix) and other.root != source.root:
+                prefix = remote_join(store.root, "")
+                if other.root.startswith(prefix) and other.root != store.root:
                     rel_str = other.root[len(prefix):].strip("/")
                     if rel_str:
                         out.append(rel_str)
@@ -178,7 +192,7 @@ class Catalog:
     # ---- files ------------------------------------------------------------
     def upsert_file(
         self,
-        source_id: int,
+        store_id: int,
         rel_path: str,
         size: int,
         mtime: float | None,
@@ -192,11 +206,11 @@ class Catalog:
         seen_at = seen_at or time.time()
         hashes = {k: v for k, v in (hashes or {}).items() if k in HASH_COLUMNS}
         row = self.db.execute(
-            "SELECT id, size, mtime FROM files WHERE source_id = ? AND rel_path = ?", (source_id, rel_path)
+            "SELECT id, size, mtime FROM files WHERE store_id = ? AND rel_path = ?", (store_id, rel_path)
         ).fetchone()
         if row is None:
-            cols = ["source_id", "rel_path", "size", "mtime", "device", "inode", "seen_at", "present"]
-            vals = [source_id, rel_path, size, mtime, device, inode, seen_at, 1]
+            cols = ["store_id", "rel_path", "size", "mtime", "device", "inode", "seen_at", "present"]
+            vals = [store_id, rel_path, size, mtime, device, inode, seen_at, 1]
             for k, v in hashes.items():
                 cols.append(k)
                 vals.append(v)
@@ -227,22 +241,22 @@ class Catalog:
             f"UPDATE files SET {assignments}, hashed_at = ? WHERE id = ?", [*hashes.values(), time.time(), file_id]
         )
 
-    def mark_missing(self, source_id: int, seen_before: float) -> int:
+    def mark_missing(self, store_id: int, seen_before: float) -> int:
         cur = self.db.execute(
-            "UPDATE files SET present = 0 WHERE source_id = ? AND seen_at < ? AND present = 1",
-            (source_id, seen_before),
+            "UPDATE files SET present = 0 WHERE store_id = ? AND seen_at < ? AND present = 1",
+            (store_id, seen_before),
         )
         return cur.rowcount
 
     def file(self, file_id: int) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
-    def files(self, source_id: int | None = None, *, present_only: bool = True) -> Iterator[sqlite3.Row]:
+    def files(self, store_id: int | None = None, *, present_only: bool = True) -> Iterator[sqlite3.Row]:
         q = "SELECT * FROM files WHERE 1=1"
         args: list = []
-        if source_id is not None:
-            q += " AND source_id = ?"
-            args.append(source_id)
+        if store_id is not None:
+            q += " AND store_id = ?"
+            args.append(store_id)
         if present_only:
             q += " AND present = 1"
         yield from self.db.execute(q + " ORDER BY id", args)
@@ -301,5 +315,5 @@ def under_prefix(rel_path: str, prefixes: list[str]) -> bool:
     return any(rel_path == p or rel_path.startswith(p + "/") for p in prefixes)
 
 
-def _source(row: sqlite3.Row) -> Source:
-    return Source(row["id"], row["name"], row["kind"], row["root"], row["priority"])
+def _store(row: sqlite3.Row) -> StoreRecord:
+    return StoreRecord(row["id"], row["name"], row["provider"], row["root"], row["priority"])
