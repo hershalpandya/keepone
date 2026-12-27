@@ -35,3 +35,11 @@ _Avoid_: Label, keyword, metadata
 **Atomic Folder**:
 A directory whose files belong together as a single indivisible unit (such as a code repository or a folder marked with `.keepone-bundle`) and must be moved intact in the **Library** rather than split by file type.
 _Avoid_: Project folder, bundle, package
+
+**Review Folder**:
+The `_Review/` directory in the **Library** where files land when no rule matches, a required placeholder is missing, or placement is ambiguous, preserving their original relative paths for later triage.
+_Avoid_: Unsorted, inbox, fallback folder, misc
+
+**Sidecar**:
+A companion metadata file (such as `IMG_1234.jpg.xmp` or `IMG_1234.xmp`) bound to a sibling primary file so it moves and undoes in lockstep rather than being organised independently.
+_Avoid_: Companion file, auxiliary file, attachment
