@@ -58,7 +58,7 @@ def opt(args, name):
 
 def positional(args):
     out, skip = [], False
-    for i, a in enumerate(args):
+    for a in args:
         if skip:
             skip = False
             continue

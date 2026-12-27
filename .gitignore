@@ -5,6 +5,9 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
+.coverage
+.mypy_cache/
+.ruff_cache/
 # never commit catalogs, plans or listings: they contain your file names
 *.db
 *.db-wal

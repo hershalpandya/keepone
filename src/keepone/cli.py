@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
-import time
-
 from .catalog import Catalog, default_catalog_path
-from .cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
 from .cloud import import_rclone
+from .cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
 from .consolidate import consolidate, verify_source
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups

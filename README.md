@@ -63,6 +63,13 @@ commit it.
 .venv/bin/python -m pytest
 ```
 
+To enable the local pre-commit hook (runs scoped Ruff, mypy, pytest, and a
+privacy check against committing catalogs/plans):
+
+```bash
+git config core.hooksPath .githooks
+```
+
 The tests build fake drives in temporary folders and never touch real data.
 Cloud features are tested against `tests/fake_rclone.py`, a stand-in that treats
 folders as "Google Drive" / "OneDrive" remotes and can simulate corrupted or

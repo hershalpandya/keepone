@@ -9,9 +9,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 SCHEMA_VERSION = 1
 
@@ -123,7 +123,7 @@ class Catalog:
     def close(self) -> None:
         self.db.close()
 
-    def __enter__(self) -> "Catalog":
+    def __enter__(self) -> Catalog:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -170,9 +170,9 @@ class Catalog:
             else:
                 prefix = remote_join(source.root, "")
                 if other.root.startswith(prefix) and other.root != source.root:
-                    rel = other.root[len(prefix):].strip("/")
-                    if rel:
-                        out.append(rel)
+                    rel_str = other.root[len(prefix):].strip("/")
+                    if rel_str:
+                        out.append(rel_str)
         return out
 
     # ---- files ------------------------------------------------------------
@@ -185,7 +185,7 @@ class Catalog:
         *,
         device: int | None = None,
         inode: int | None = None,
-        hashes: dict[str, str | None] | None = None,
+        hashes: Mapping[str, str | None] | None = None,
         seen_at: float | None = None,
     ) -> None:
         """Insert or update a file. If size/mtime changed, stale hashes are cleared."""
@@ -208,7 +208,9 @@ class Catalog:
             )
             return
         changed = row["size"] != size or (mtime is not None and row["mtime"] != mtime)
-        sets = {"size": size, "mtime": mtime, "device": device, "inode": inode, "seen_at": seen_at, "present": 1}
+        sets: dict[str, object] = {
+            "size": size, "mtime": mtime, "device": device, "inode": inode, "seen_at": seen_at, "present": 1
+        }
         if changed:
             sets.update({k: None for k in HASH_COLUMNS})
             sets["hashed_at"] = None
