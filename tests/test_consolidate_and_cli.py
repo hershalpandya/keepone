@@ -59,7 +59,8 @@ def test_verify_detects_bit_rot(catalog, tmp_path):
 
 def test_cli_end_to_end(drives, tmp_path, capsys):
     db = str(tmp_path / "cat.db")
-    run = lambda *a: main(["--catalog", db, *a])
+    def run(*a):
+        return main(["--catalog", db, *a])
     assert run("init") == 0
     assert run("add-source", "ssd", str(drives["ssd"]), "--priority", "20") == 0
     assert run("add-source", "hdd", str(drives["hdd"]), "--priority", "10") == 0
@@ -89,7 +90,8 @@ def test_cli_end_to_end(drives, tmp_path, capsys):
 
 def test_cli_purge_requires_typed_confirmation(drives, tmp_path, monkeypatch, capsys):
     db = str(tmp_path / "cat.db")
-    run = lambda *a: main(["--catalog", db, *a])
+    def run(*a):
+        return main(["--catalog", db, *a])
     run("add-source", "ssd", str(drives["ssd"]), "--priority", "20")
     run("add-source", "hdd", str(drives["hdd"]))
     for s in ("ssd", "hdd"):

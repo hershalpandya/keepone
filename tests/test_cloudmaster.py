@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 
 import pytest
 from conftest import write
@@ -184,7 +183,8 @@ def test_verify_remote_detects_changes(setup):
 
 def test_cli_cloud_consolidate_and_restore(drives, tmp_path, fake_rclone, capsys):
     db = str(tmp_path / "cat.db")
-    run = lambda *a: main(["--catalog", db, *a])
+    def run(*a):
+        return main(["--catalog", db, *a])
     cloud = tmp_path / "cloud"
     cloud.mkdir()
     run("add-source", "ssd", str(drives["ssd"]), "--priority", "20")

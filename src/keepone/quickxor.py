@@ -92,7 +92,7 @@ class QuickXorHash:
         """The form returned by Microsoft Graph (``quickXorHash``)."""
         return base64.b64encode(self.digest()).decode("ascii")
 
-    def copy(self) -> "QuickXorHash":
+    def copy(self) -> QuickXorHash:
         c = QuickXorHash()
         c._slots, c._length = self._slots, self._length
         return c

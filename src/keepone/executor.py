@@ -14,6 +14,7 @@ deliberate step) is the only code path that deletes anything.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import os
@@ -67,6 +68,7 @@ def apply_plan(catalog: Catalog, rows: list[dict], *, dry_run: bool = False) -> 
                 result.done.append(str(cand_path))
                 result.bytes += size
                 continue
+            assert result.run_id is not None
             src = catalog.source(row["source"])
             dest = Path(src.root) / QUARANTINE_DIR / result.run_id / row["path"]
             if dest.exists():
@@ -204,10 +206,8 @@ def purge_run(catalog: Catalog, run_id: str) -> PurgeResult:
         roots.add(Path(*parts[: parts.index(QUARANTINE_DIR) + 2]))
     for root in roots:  # remove now-empty folders of this run
         for dirpath, _dirs, _files in sorted(os.walk(root, topdown=False), key=lambda t: -len(t[0])):
-            try:
+            with contextlib.suppress(OSError):
                 os.rmdir(dirpath)
-            except OSError:
-                pass
     catalog.commit()
     return res
 

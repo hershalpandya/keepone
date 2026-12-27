@@ -13,10 +13,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Iterable, Iterator
+from typing import IO
 
 from .catalog import Catalog, Source, under_prefix
 from .quickxor import normalize_quickxor

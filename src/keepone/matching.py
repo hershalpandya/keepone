@@ -118,7 +118,7 @@ def _link(members: dict[int, Member]) -> _UnionFind:
     return uf
 
 
-def link_all(catalog: Catalog, *, min_size: int = 0) -> tuple[dict[int, Member], "_UnionFind"]:
+def link_all(catalog: Catalog, *, min_size: int = 0) -> tuple[dict[int, Member], _UnionFind]:
     """All hashed members and the union-find linking identical content.
     ``uf.find(file_id)`` gives a content id shared by every identical file."""
     members = _load_members(catalog, min_size)
@@ -146,10 +146,7 @@ def find_groups(catalog: Catalog, *, min_size: int = 1) -> list[Group]:
 def _consistent(ms: list[Member]) -> bool:
     """Guard against a (practically impossible) MD5/SHA-1 collision bridging two
     different files: no two members of a group may disagree on any hash."""
-    for col in HASH_COLUMNS:
-        if len({getattr(m, col) for m in ms if getattr(m, col)}) > 1:
-            return False
-    return True
+    return all(len({getattr(m, col) for m in ms if getattr(m, col)}) <= 1 for col in HASH_COLUMNS)
 
 
 def unresolved_candidates(catalog: Catalog, *, min_size: int = 1) -> list[tuple[Member, Member]]:
