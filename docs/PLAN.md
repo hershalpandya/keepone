@@ -3,7 +3,8 @@
 Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 **PLAN.md** (this file: strategy and phases) ·
 **[ARCHITECTURE.md](ARCHITECTURE.md)** (diagrams) ·
-**[STORAGE.md](STORAGE.md)** (how each drive and cloud account is connected)
+**[STORAGE.md](STORAGE.md)** (how each drive and cloud account is connected) ·
+**[GLOSSARY.md](../GLOSSARY.md)** · **[ADRs](adr/)**
 
 ## 0. Current status and next steps (December 2026)
 
@@ -16,29 +17,27 @@ rclone.
 
 **Designed, not built:** tags (Phase 6a) and organising (Phase 6), below.
 
-**Implementation is paused** until the owner has reviewed these documents.
+**Decisions locked (Dec 2026):** Google One 2 TB as Cloud Master
+(`gdrive:KeepOne Library/`), starting on the **Mac**, top-level Library layout
+confirmed, Immich/Paperless-ngx **out of scope**, Cloud Master is the central
+home for now (drives emptied; manual backup/download later). Drive formats
+(likely FAT/FAT32) TBD later.
 
 ### Next steps for the owner (no code needed)
-1. Read [REQUIREMENTS.md](REQUIREMENTS.md) and answer the open decisions
-   (§7 there): cloud purchase, Dell as hub, drive formats, library layout,
-   Immich/Paperless.
-2. Check how each drive is formatted (`diskutil info /Volumes/<name>`, line
-   "File System Personality"). This decides which computer may write to it
-   ([STORAGE.md §3.4](STORAGE.md)).
-3. Measure the home **upload** speed. This decides how many days the upload
-   takes ([STORAGE.md §3.5](STORAGE.md)).
-4. Prepare the hub: the Dell checklist in [STORAGE.md §5](STORAGE.md), or start
-   on the Mac.
-5. Install rclone and connect Google Drive and OneDrive (`rclone config`).
-6. Run the **read-only** inventory (Phase 1) and `keepone report`. That gives
-   the real deduplicated size and settles whether the library fits on a 1 TB
-   drive.
+1. Confirm how each drive is formatted when plugged in (`diskutil info /Volumes/<name>`,
+   line "File System Personality").
+2. Measure the home **upload** speed (decides how many days uploading takes;
+   [STORAGE.md §3.5](STORAGE.md)).
+3. Install rclone on the Mac and connect Google Drive and OneDrive (`rclone config`).
+4. Run the **read-only** inventory (Phase 1) and `keepone report`.
 
-### Next development steps (after the owner's go-ahead)
-1. Smoke test with real rclone on a small throwaway Google Drive folder.
-2. `keepone set-root`: update a drive's folder path when the catalog moves from
-   the Mac to the Dell.
-3. v0.3a tags → v0.3b organiser → v0.4 family-friendly interface (roadmap §9).
+### Next development steps (vertical slices)
+1. **Slice 0 — Unified Store & Transfer foundation:** `Store` ABC + `StoreCapabilities`, `LocalDiskStore` (`SSDStore`/`HDDStore` + `VolumeInspector` with `MacOSVolumeInspector`), `RcloneCloudStore` (`GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`), `Transfer` coordinator, clean `Store` schema/CLI (`add-store`, unified `scan`), shared Store contract tests ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)).
+2. **Real rclone smoke test** on a small throwaway Google Drive folder.
+3. **Slice 1 — Core Tags (stdlib only):** **Content Key** (`sha256` preferred, `md5`/`quickxor` fallback + auto-promotion), `tags` table, `tags suggest` → unified `rules.toml`, `tags auto/add/remove`, `find`, portable `.keepone/tags.jsonl` export/import ([ADR-0003](adr/0003-content-keyed-external-tags.md)).
+4. **Slice 2 — Organiser (stdlib only):** **Atomic Folders** (code repos / `.keepone-bundle` highest priority), unified `rules.toml` templates (`manual` beats `rule`/`auto`; optional placeholders collapse; missing required or ambiguous → `_Review/`), sub-path trimming, `organize plan/apply/undo` via `Store.move()`, empty-dir pruning.
+5. **Slice 3 — Rich Media Metadata (`keepone[organize]` extra):** `ExifTool` (EXIF/GPS), `mutagen`, `guessit`, cloud header-only reads (`rclone cat --head`).
+6. **Slice 4 — Photo App Export:** explicit `tags export-xmp` sidecars with companion-move support.
 
 ## 1. The core idea: identify files by *content*, never by metadata
 
