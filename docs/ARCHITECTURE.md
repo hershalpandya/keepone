@@ -243,7 +243,7 @@ flowchart TB
     XFER --- CAT
 ```
 
-### Slices 1–4: v0.3 Tagging & Organising ([ADR-0003](adr/0003-content-keyed-external-tags.md))
+### Slices 1–4: v0.3 Tagging & Organising ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md))
 
 ```mermaid
 flowchart TB
@@ -253,8 +253,8 @@ flowchart TB
         STORES["Store.move()"]
     end
     subgraph Planned["Planned (v0.3 Slices 1–4)"]
-        TAGS["Slice 1: tags.py (stdlib)<br/>Content Key index · auto · suggest ·<br/>add/remove · find · tags.jsonl"]
-        RULES[/"unified rules.toml<br/>tags + layout templates + overrides"/]
+        TAGS["Slice 1: tags.py (stdlib)<br/>Content Key index · auto · suggest ·<br/>add/remove/show/summary · find · tags.jsonl"]
+        RULES[/"unified rules.toml<br/>[tags.*] + [layout] + [[override]]"/]
         ORG["Slice 2: organize.py (stdlib)<br/>Atomic Folders · organize.csv ·<br/>journal · undo · _Review · prune"]
         META["Slice 3: metadata.py (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
         XMP[/"Slice 4: tags export-xmp<br/>XMP sidecars (companion moves)"/]
@@ -268,7 +268,7 @@ flowchart TB
     UI <--> CAT & RULES & ORG
 ```
 
-New table planned: `tags(content_key, facet, value, origin, status)`. The
-**Content Key** prefers `sha256:…` (falling back to `md5:…` or `quickxor:…`
+New table planned (schema v3): `tags(content_key, facet, value, value_norm, origin, status, updated_at)`. The
+**Content Key** prefers `sha256:…` (falling back to `md5:…`, `sha1:…`, or `quickxor:…`
 for cloud-only files and auto-promoting when linked), so tags follow the
 content through moves, renames and copies without mutating originals.

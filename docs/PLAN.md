@@ -34,7 +34,7 @@ home for now (drives emptied; manual backup/download later). Drive formats
 ### Next development steps (vertical slices)
 1. **Slice 0 — Unified Store & Transfer foundation:** `Store` ABC + `StoreCapabilities`, `LocalDiskStore` (`SSDStore`/`HDDStore` + `VolumeInspector` with `MacOSVolumeInspector`), `RcloneCloudStore` (`GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`), `Transfer` coordinator, clean `Store` schema/CLI (`add-store`, unified `scan`), shared Store contract tests ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)).
 2. **Real rclone smoke test** on a small throwaway Google Drive folder.
-3. **Slice 1 — Core Tags (stdlib only):** **Content Key** (`sha256` preferred, `md5`/`quickxor` fallback + auto-promotion), `tags` table, `tags suggest` → unified `rules.toml`, `tags auto/add/remove`, `find`, portable `.keepone/tags.jsonl` export/import ([ADR-0003](adr/0003-content-keyed-external-tags.md)).
+3. **Slice 1 — Core Tags (stdlib only, Python ≥ 3.11):** **Content Key** (`sha256` → `md5` → `sha1` → `quickxor` + auto-promotion), `tags` table (schema v3), `tags suggest` → unified `rules.toml` (`[tags.<facet>]`), `tags auto/add/remove/show/summary`, `find`, portable `tags.jsonl` export/import ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)).
 4. **Slice 2 — Organiser (stdlib only):** **Atomic Folders** (code repos / `.keepone-bundle` highest priority), unified `rules.toml` templates (`manual` beats `rule`/`auto`; optional placeholders collapse; missing required or ambiguous → `_Review/`), sub-path trimming, `organize plan/apply/undo` via `Store.move()`, empty-dir pruning.
 5. **Slice 3 — Rich Media Metadata (`keepone[organize]` extra):** `ExifTool` (EXIF/GPS), `mutagen`, `guessit`, cloud header-only reads (`rclone cat --head`).
 6. **Slice 4 — Photo App Export:** explicit `tags export-xmp` sidecars with companion-move support.
@@ -376,16 +376,16 @@ file** with every suggestion commented out. You uncomment and adjust lines
 instead of typing from scratch:
 
 ```toml
-[school]
+[tags.school]
 "UCLA" = ["UCLA", "Bruin", "CS 31"]
 
-[job]
+[tags.job]
 "Acme Corp" = ["Acme", "acme-corp"]
 
-[person]
+[tags.person]
 "Mom" = ["Mom", "Mummy"]
 
-[event]
+[tags.event]
 "Paris trip 2014" = ["Paris Trip 2014", "Paris 2014"]
 ```
 
@@ -485,18 +485,20 @@ of copies. So:
 1. `keepone organize suggest` lists the most frequent folder names in the
    whole catalog, with counts and examples (`UCLA` 1,204 files, `Acme
    Corp` 310, `Resume` 45 …).
-2. You turn those into a small, readable rules file (`keepone-rules.toml`):
+2. You turn those into a small, readable unified rules file (`rules.toml`, see [ADR-0004](adr/0004-unified-rules-toml.md)):
 
    ```toml
-   [[rule]]
-   match = ["UCLA", "Bruin", "CS 31"]     # any path containing these words
-   to    = "Documents/School/UCLA"
+   [tags.school]
+   "UCLA" = ["UCLA", "Bruin", "CS 31"]
 
-   [[rule]]
-   match = ["Acme", "acme-corp"]
-   to    = "Documents/Work/Acme"
+   [tags.job]
+   "Acme" = ["Acme", "acme-corp"]
 
-   [[rule]]
+   [tags.topic]
+   "Finance" = ["Taxes", "W-2", "1099"]
+
+   # Slice 2 organiser overrides / layout templates live in the same file:
+   [[override]]
    match = ["Taxes", "W-2", "1099"]
    to    = "Documents/Personal/Finance/{year}"
    ```

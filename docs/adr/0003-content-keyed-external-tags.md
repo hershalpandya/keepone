@@ -1,6 +1,6 @@
 # Content-keyed external tags instead of mutating originals
 
-**Tags** are stored externally in `catalog.db` keyed by **Content Key** (`sha256` preferred, falling back to `md5` or `quickxor` for cloud-only files and auto-promoted when linked) and exported as a portable `.keepone/tags.jsonl` snapshot inside the **Library**, rather than embedded directly into files (XMP/IPTC/ID3). Photo apps that read XMP receive optional sidecar files (`IMG.jpg.xmp`) generated on demand via `keepone tags export-xmp`.
+**Tags** are stored externally in `catalog.db` keyed by **Content Key** (`sha256` preferred, falling back to `md5`, `sha1`, or `quickxor` for cloud-only files and auto-promoted when linked) and exported as a portable `.keepone/tags.jsonl` snapshot inside the **Library**, rather than embedded directly into files (XMP/IPTC/ID3). Photo apps that read XMP receive optional sidecar files (`IMG.jpg.xmp`) generated on demand via `keepone tags export-xmp`.
 
 ## Considered Options
 
