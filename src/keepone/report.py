@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from .catalog import Catalog
 from .matching import find_groups, unresolved_candidates
+from .stores.registry import LOCAL_PROVIDERS
+
+_LOCAL_SQL = f"({', '.join(repr(p) for p in sorted(LOCAL_PROVIDERS))})"
 
 
 def human(n: int) -> str:
@@ -17,25 +20,25 @@ def human(n: int) -> str:
 
 def build_report(catalog: Catalog, *, top: int = 20, cloud_only: bool = False) -> str:
     lines: list[str] = []
-    lines.append("Sources")
-    lines.append(f"  {'name':<14}{'kind':<8}{'prio':>5}{'files':>11}{'size':>11}{'hashed':>9}  root")
-    for s in catalog.sources():
+    lines.append("Stores")
+    lines.append(f"  {'name':<14}{'provider':<10}{'prio':>5}{'files':>11}{'size':>11}{'hashed':>9}  root")
+    for s in catalog.stores():
         r = catalog.db.execute(
             "SELECT COUNT(*), COALESCE(SUM(MAX(size,0)),0),"
             " SUM(sha256 IS NOT NULL OR md5 IS NOT NULL OR quickxor IS NOT NULL OR sha1 IS NOT NULL)"
-            " FROM files WHERE source_id = ? AND present = 1",
+            " FROM files WHERE store_id = ? AND present = 1",
             (s.id,),
         ).fetchone()
         lines.append(
-            f"  {s.name:<14}{s.kind:<8}{s.priority:>5}{r[0]:>11,}{human(r[1]):>11}{(r[2] or 0):>9,}  {s.root}"
+            f"  {s.name:<14}{s.provider:<10}{s.priority:>5}{r[0]:>11,}{human(r[1]):>11}{(r[2] or 0):>9,}  {s.root}"
         )
 
     pending = catalog.db.execute(
-        """SELECT s.name, COUNT(*) FROM files f JOIN sources s ON s.id = f.source_id
-           WHERE s.kind = 'local' AND f.present = 1 AND f.sha256 IS NULL AND f.size > 0
-             AND f.size IN (SELECT size FROM files WHERE present = 1 AND size > 0
-                            GROUP BY size HAVING COUNT(*) > 1)
-           GROUP BY s.name ORDER BY s.name"""
+        f"""SELECT s.name, COUNT(*) FROM files f JOIN stores s ON s.id = f.store_id
+            WHERE s.provider IN {_LOCAL_SQL} AND f.present = 1 AND f.sha256 IS NULL AND f.size > 0
+              AND f.size IN (SELECT size FROM files WHERE present = 1 AND size > 0
+                             GROUP BY size HAVING COUNT(*) > 1)
+            GROUP BY s.name ORDER BY s.name"""
     ).fetchall()
     if pending:
         lines.append("")
@@ -50,12 +53,12 @@ def build_report(catalog: Catalog, *, top: int = 20, cloud_only: bool = False) -
     lines.append(f"Duplicate groups: {len(groups):,}   space taken by extra copies: {human(wasted)}")
     if conflicts:
         lines.append(f"  WARNING: {conflicts} group(s) have conflicting hashes and will never be acted on")
-    per_source: dict[str, int] = {}
+    per_store: dict[str, int] = {}
     for g in groups:
         for m in g.members:
-            per_source[m.source.name] = per_source.get(m.source.name, 0) + 1
-    if per_source:
-        lines.append("  files involved in duplicates per source: " + ", ".join(f"{k}={v:,}" for k, v in sorted(per_source.items())))
+            per_store[m.store.name] = per_store.get(m.store.name, 0) + 1
+    if per_store:
+        lines.append("  files involved in duplicates per store: " + ", ".join(f"{k}={v:,}" for k, v in sorted(per_store.items())))
     for g in groups[:top]:
         lines.append(f"  #{g.id}  {len(g.members)} copies x {human(g.size)}")
         for m in g.members[:6]:
@@ -65,8 +68,9 @@ def build_report(catalog: Catalog, *, top: int = 20, cloud_only: bool = False) -
             lines.append(f"      … and {len(g.members) - 6} more")
 
     unhashable = catalog.db.execute(
-        "SELECT COUNT(*) FROM files f JOIN sources s ON s.id = f.source_id WHERE s.kind = 'rclone' AND f.present = 1"
-        " AND f.sha256 IS NULL AND f.md5 IS NULL AND f.sha1 IS NULL AND f.quickxor IS NULL"
+        f"SELECT COUNT(*) FROM files f JOIN stores s ON s.id = f.store_id"
+        f" WHERE s.provider NOT IN {_LOCAL_SQL} AND f.present = 1"
+        f" AND f.sha256 IS NULL AND f.md5 IS NULL AND f.sha1 IS NULL AND f.quickxor IS NULL"
     ).fetchone()[0]
     unresolved = unresolved_candidates(catalog)
     lines.append("")
@@ -79,12 +83,12 @@ def build_report(catalog: Catalog, *, top: int = 20, cloud_only: bool = False) -
         lines.append("")
         lines.append("Content that exists ONLY in the cloud (not on any local drive):")
         rows = catalog.db.execute(
-            """
-            SELECT s.name, f.rel_path, f.size FROM files f JOIN sources s ON s.id = f.source_id
-            WHERE s.kind = 'rclone' AND f.present = 1 AND f.size > 0
+            f"""
+            SELECT s.name, f.rel_path, f.size FROM files f JOIN stores s ON s.id = f.store_id
+            WHERE s.provider NOT IN {_LOCAL_SQL} AND f.present = 1 AND f.size > 0
               AND NOT EXISTS (
-                SELECT 1 FROM files l JOIN sources ls ON ls.id = l.source_id
-                WHERE ls.kind = 'local' AND l.present = 1 AND l.size = f.size AND (
+                SELECT 1 FROM files l JOIN stores ls ON ls.id = l.store_id
+                WHERE ls.provider IN {_LOCAL_SQL} AND l.present = 1 AND l.size = f.size AND (
                       (f.md5 IS NOT NULL AND l.md5 = f.md5) OR (f.sha1 IS NOT NULL AND l.sha1 = f.sha1)
                    OR (f.sha256 IS NOT NULL AND l.sha256 = f.sha256)
                    OR (f.quickxor IS NOT NULL AND l.quickxor = f.quickxor)))

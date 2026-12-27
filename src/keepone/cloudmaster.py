@@ -5,7 +5,7 @@
   then re-list the Master and prove each upload is identical.
 * ``restore_from_remote``: copy the library (or part of it) down onto a freshly
   wiped drive, then hash the drive and prove every file arrived intact.
-* ``verify_remote``: re-list a cloud source and report files that vanished or
+* ``verify_remote``: re-list a cloud store and report files that vanished or
   changed since the catalog last saw them.
 
 "Already in the Master" is decided by content, not by name: a file counts as
@@ -22,10 +22,10 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .catalog import HASH_COLUMNS, Catalog, Source, remote_join
+from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
 from .cloud import import_rclone, remote_free_bytes, run_rclone, write_files_from
 from .matching import link_all
-from .scanner import hash_source, scan_source
+from .scanner import hash_store, scan_store
 
 STATS = ["--stats", "1m", "--stats-one-line"]
 
@@ -47,7 +47,7 @@ def _default_dest(base: str, rel: str) -> str:
     return posixpath.join(base, rel) if base else rel
 
 
-def _source_spec(src: Source, rel: str = "") -> str:
+def _store_spec(src: StoreRecord, rel: str = "") -> str:
     if src.is_local:
         return str(Path(src.root) / rel) if rel else src.root
     return remote_join(src.root, rel) if rel else src.root
@@ -77,11 +77,11 @@ class UploadResult:
         return not self.failed and len(self.verified) == len(self.planned)
 
 
-def plan_upload(catalog: Catalog, src: Source, master: Source, base: str) -> tuple[UploadResult, list]:
+def plan_upload(catalog: Catalog, src: StoreRecord, master: StoreRecord, base: str) -> tuple[UploadResult, list]:
     """Decide which files of ``src`` must go to the Master, and where."""
     res = UploadResult()
     members, uf = link_all(catalog)
-    master_content = {uf.find(fid) for fid, m in members.items() if m.source.id == master.id}
+    master_content = {uf.find(fid) for fid, m in members.items() if m.store.id == master.id}
     taken = {r["rel_path"] for r in catalog.files(master.id)}
     todo = []
     for row in catalog.files(src.id):
@@ -116,8 +116,8 @@ def plan_upload(catalog: Catalog, src: Source, master: Source, base: str) -> tup
 
 def consolidate_to_remote(
     catalog: Catalog,
-    src: Source,
-    master: Source,
+    src: StoreRecord,
+    master: StoreRecord,
     *,
     subdir: str | None = None,
     dry_run: bool = False,
@@ -125,10 +125,10 @@ def consolidate_to_remote(
     force: bool = False,
     max_transfer: str | None = None,
 ) -> UploadResult:
-    if master.kind != "rclone":
-        raise ValueError(f"{master.name!r} is not an rclone (cloud) source")
+    if master.is_local:
+        raise ValueError(f"{master.name!r} is not a cloud store")
     if src.id == master.id:
-        raise ValueError("source and master are the same")
+        raise ValueError("store and master are the same")
     if src.is_local and not Path(src.root).is_dir():
         raise FileNotFoundError(f"{src.root} is not available — is the drive plugged in?")
     if refresh:
@@ -154,7 +154,7 @@ def consolidate_to_remote(
         if straight:
             write_files_from((row["rel_path"] for row, _ in straight), listfile)
             p = run_rclone(
-                ["copy", _source_spec(src), dest_base, "--files-from-raw", str(listfile),
+                ["copy", _store_spec(src), dest_base, "--files-from-raw", str(listfile),
                  "--no-traverse", "--ignore-existing", *STATS, *extra],
                 check=False,
             )
@@ -162,7 +162,7 @@ def consolidate_to_remote(
                 res.rclone_warnings.append(f"rclone copy exited with {p.returncode}; verification shows what is missing")
         for row, dest in renamed:
             p = run_rclone(
-                ["copyto", _source_spec(src, row["rel_path"]), remote_join(master.root, dest), "--ignore-existing", *STATS],
+                ["copyto", _store_spec(src, row["rel_path"]), remote_join(master.root, dest), "--ignore-existing", *STATS],
                 check=False,
             )
             if p.returncode != 0:
@@ -173,7 +173,7 @@ def consolidate_to_remote(
         need_download_check = []
         for row, dest in todo:
             m = catalog.db.execute(
-                "SELECT * FROM files WHERE source_id = ? AND rel_path = ? AND present = 1", (master.id, dest)
+                "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1", (master.id, dest)
             ).fetchone()
             if m is None:
                 res.failed.append((dest, "not found in the Master after upload"))
@@ -206,7 +206,7 @@ def _download_check(catalog, src, master, base, items, tmp: Path, res: UploadRes
     write_files_from((r["rel_path"] for r, _, _ in straight), listfile)
     dest_base = remote_join(master.root, base) if base else master.root
     run_rclone(
-        ["check", _source_spec(src), dest_base, "--download", "--one-way",
+        ["check", _store_spec(src), dest_base, "--download", "--one-way",
          "--files-from-raw", str(listfile), "--combined", str(combined)],
         check=False,
     )
@@ -239,8 +239,8 @@ class RestoreResult:
 
 def restore_from_remote(
     catalog: Catalog,
-    master: Source,
-    target: Source,
+    master: StoreRecord,
+    target: StoreRecord,
     *,
     subdir: str | None = None,
     only: str | None = None,
@@ -249,8 +249,8 @@ def restore_from_remote(
     force: bool = False,
 ) -> RestoreResult:
     """Copy the Master (or the ``only`` sub-folder of it) into ``target``, then verify."""
-    if master.kind != "rclone" or not target.is_local:
-        raise ValueError("restore copies from a cloud (rclone) source to a local drive")
+    if master.is_local or not target.is_local:
+        raise ValueError("restore copies from a cloud store to a local drive")
     root = Path(target.root)
     if not root.is_dir():
         raise FileNotFoundError(f"{root} is not available — is the drive plugged in?")
@@ -277,12 +277,12 @@ def restore_from_remote(
     if p.returncode != 0:
         res.rclone_warnings.append(f"rclone copy exited with {p.returncode}; verification shows what is missing")
 
-    scan_source(catalog, target)
-    hash_source(catalog, target, all_files=True)
+    scan_store(catalog, target)
+    hash_store(catalog, target, all_files=True)
     prefix = (subdir.strip("/") + "/") if subdir else ""
     for r in rows:
         local = catalog.db.execute(
-            "SELECT * FROM files WHERE source_id = ? AND rel_path = ? AND present = 1",
+            "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1",
             (target.id, prefix + r["rel_path"]),
         ).fetchone()
         if local is None:
@@ -309,8 +309,8 @@ class RemoteVerifyResult:
     new: int = 0
 
 
-def verify_remote(catalog: Catalog, src: Source) -> RemoteVerifyResult:
-    """Compare a fresh listing of a cloud source with what the catalog knew."""
+def verify_remote(catalog: Catalog, src: StoreRecord) -> RemoteVerifyResult:
+    """Compare a fresh listing of a cloud store with what the catalog knew."""
     before = {r["rel_path"]: dict(r) for r in catalog.files(src.id)}
     import_rclone(catalog, src)
     after = {r["rel_path"]: r for r in catalog.files(src.id)}

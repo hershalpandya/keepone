@@ -1,4 +1,4 @@
-"""Cloud sources via rclone (https://rclone.org).
+"""Cloud stores via rclone (https://rclone.org).
 
 We never talk to Google/Microsoft APIs ourselves. ``rclone lsjson -R --hash``
 lists every file with the hashes the provider already stores — MD5 (and SHA-1 /
@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO
 
-from .catalog import Catalog, Source, under_prefix
+from .catalog import Catalog, StoreRecord, under_prefix
 from .quickxor import normalize_quickxor
 
 # rclone hash names -> catalog columns
@@ -84,11 +84,11 @@ def parse_modtime(value: str | None) -> float | None:
 
 
 def import_entries(
-    catalog: Catalog, source: Source, entries: Iterable[dict], *, started: float | None = None, mark_missing: bool = True
+    catalog: Catalog, store: StoreRecord, entries: Iterable[dict], *, started: float | None = None, mark_missing: bool = True
 ) -> ImportStats:
     started = started or time.time()
     stats = ImportStats()
-    nested = catalog.nested_prefixes(source)
+    nested = catalog.nested_prefixes(store)
     for e in entries:
         if e.get("IsDir"):
             continue
@@ -104,14 +104,14 @@ def import_entries(
         if size < 0 or not hashes:
             stats.unhashable += 1
         catalog.upsert_file(
-            source.id, rel, size, parse_modtime(e.get("ModTime")), hashes=hashes, seen_at=started
+            store.id, rel, size, parse_modtime(e.get("ModTime")), hashes=hashes, seen_at=started
         )
         stats.files += 1
         stats.bytes += max(size, 0)
         if stats.files % 5000 == 0:
             catalog.commit()
     if mark_missing:
-        stats.missing = catalog.mark_missing(source.id, started)
+        stats.missing = catalog.mark_missing(store.id, started)
     catalog.commit()
     return stats
 
@@ -120,23 +120,23 @@ def rclone_available() -> bool:
     return shutil.which("rclone") is not None
 
 
-def import_rclone(catalog: Catalog, source: Source, json_file: str | Path | None = None) -> ImportStats:
+def import_rclone(catalog: Catalog, store: StoreRecord, json_file: str | Path | None = None) -> ImportStats:
     """Import a listing. With ``json_file``, read a saved ``rclone lsjson`` dump;
-    otherwise run rclone against the source's remote (e.g. ``gdrive:``)."""
-    if source.kind != "rclone":
-        raise ValueError(f"source {source.name!r} is not an rclone source")
+    otherwise run rclone against the store's remote (e.g. ``gdrive:``)."""
+    if store.is_local:
+        raise ValueError(f"store {store.name!r} is not a cloud store")
     if json_file:
         with open(json_file, encoding="utf-8") as fh:
-            return import_entries(catalog, source, iter_lsjson(fh))
+            return import_entries(catalog, store, iter_lsjson(fh))
     if not rclone_available():
         raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
-    cmd = ["rclone", "lsjson", "-R", "--files-only", "--hash", "--no-mimetype", source.root]
+    cmd = ["rclone", "lsjson", "-R", "--files-only", "--hash", "--no-mimetype", store.root]
     started = time.time()
     with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8")
         assert proc.stdout is not None
         try:
-            stats = import_entries(catalog, source, iter_lsjson(proc.stdout), started=started, mark_missing=False)
+            stats = import_entries(catalog, store, iter_lsjson(proc.stdout), started=started, mark_missing=False)
         finally:
             proc.stdout.close()
             proc.wait()
@@ -144,7 +144,7 @@ def import_rclone(catalog: Catalog, source: Source, json_file: str | Path | None
             errf.seek(0)
             # a partial listing must not mark anything as missing
             raise RuntimeError(f"rclone failed ({proc.returncode}): {errf.read().strip()[-2000:]}")
-    stats.missing = catalog.mark_missing(source.id, started)
+    stats.missing = catalog.mark_missing(store.id, started)
     catalog.commit()
     return stats
 

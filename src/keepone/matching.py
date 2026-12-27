@@ -1,11 +1,11 @@
-"""Group files with identical content across every source.
+"""Group files with identical content across every store.
 
 Two files are linked when they have the same size AND share any hash value
 (sha256, md5, sha1 or quickxor). Linking is transitive (union-find), which is
 how a Google Drive file (md5 only) and a OneDrive file (quickxor only) end up
 in one group: a local copy carries both hashes and bridges them.
 
-Hard links (same device+inode on the same source) are one physical file; they
+Hard links (same device+inode on the same store) are one physical file; they
 are collapsed into a single member so they are never offered for deletion.
 """
 
@@ -15,13 +15,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
 
-from .catalog import HASH_COLUMNS, Catalog, Source
+from .catalog import HASH_COLUMNS, Catalog, StoreRecord
 
 
 @dataclass
 class Member:
     file_id: int
-    source: Source
+    store: StoreRecord
     rel_path: str
     size: int
     mtime: float | None
@@ -33,7 +33,7 @@ class Member:
 
     @property
     def display(self) -> str:
-        return self.source.display_path(self.rel_path)
+        return self.store.display_path(self.rel_path)
 
 
 @dataclass
@@ -49,7 +49,7 @@ class Group:
 
     @property
     def has_local(self) -> bool:
-        return any(m.source.is_local for m in self.members)
+        return any(m.store.is_local for m in self.members)
 
     def hash(self, column: str) -> str | None:
         for m in self.members:
@@ -78,7 +78,7 @@ class _UnionFind:
 
 
 def _load_members(catalog: Catalog, min_size: int) -> dict[int, Member]:
-    sources = {s.id: s for s in catalog.sources()}
+    stores = {s.id: s for s in catalog.stores()}
     q = f"""
         SELECT * FROM files
         WHERE present = 1 AND size >= ?
@@ -87,18 +87,18 @@ def _load_members(catalog: Catalog, min_size: int) -> dict[int, Member]:
     members: dict[int, Member] = {}
     by_inode: dict[tuple, Member] = {}
     for r in catalog.db.execute(q, (min_size,)):
-        src = sources[r["source_id"]]
-        if src.is_local and r["inode"] is not None:
-            key = (src.id, r["device"], r["inode"])
+        st = stores[r["store_id"]]
+        if st.is_local and r["inode"] is not None:
+            key = (st.id, r["device"], r["inode"])
             if key in by_inode:
                 by_inode[key].aliases.append(r["rel_path"])
                 continue
         m = Member(
-            r["id"], src, r["rel_path"], r["size"], r["mtime"], r["sha256"], r["md5"], r["sha1"], r["quickxor"]
+            r["id"], st, r["rel_path"], r["size"], r["mtime"], r["sha256"], r["md5"], r["sha1"], r["quickxor"]
         )
         members[m.file_id] = m
-        if src.is_local and r["inode"] is not None:
-            by_inode[(src.id, r["device"], r["inode"])] = m
+        if st.is_local and r["inode"] is not None:
+            by_inode[(st.id, r["device"], r["inode"])] = m
     return members
 
 
@@ -138,7 +138,7 @@ def find_groups(catalog: Catalog, *, min_size: int = 1) -> list[Group]:
     groups = [ms for ms in buckets.values() if len(ms) > 1]
     groups.sort(key=lambda ms: (-ms[0].size * (len(ms) - 1), ms[0].file_id))
     return [
-        Group(i, ms[0].size, sorted(ms, key=lambda m: (m.source.name, m.rel_path)), conflict=not _consistent(ms))
+        Group(i, ms[0].size, sorted(ms, key=lambda m: (m.store.name, m.rel_path)), conflict=not _consistent(ms))
         for i, ms in enumerate(groups, 1)
     ]
 

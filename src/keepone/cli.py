@@ -11,16 +11,29 @@ from . import __version__
 from .catalog import Catalog, default_catalog_path
 from .cloud import import_rclone
 from .cloudmaster import consolidate_to_remote, restore_from_remote, verify_remote
-from .consolidate import consolidate, verify_source
+from .consolidate import consolidate
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
 from .planner import build_plan, read_plan, summarize, write_plan
 from .report import build_report, human
-from .scanner import hash_source, scan_source
+from .scanner import hash_store, scan_store
+from .stores import (
+    KNOWN_PROVIDERS,
+    StoreCapabilities,
+    UnsupportedOperation,
+    create_store,
+    registered_providers,
+)
 
 
 def _catalog(args) -> Catalog:
     return Catalog(args.catalog)
+
+
+def _format_caps(caps: StoreCapabilities) -> str:
+    rw = "rw" if (caps.can_read and caps.can_write) else ("r" if caps.can_read else "w")
+    algos = "/".join(caps.hash_algorithms) if caps.hash_algorithms else "-"
+    return f"{rw} hashes={algos}"
 
 
 def cmd_init(args) -> int:
@@ -29,24 +42,26 @@ def cmd_init(args) -> int:
     return 0
 
 
-def cmd_add_source(args) -> int:
+def cmd_add_store(args) -> int:
     with _catalog(args) as c:
-        s = c.add_source(args.name, args.root, kind=args.kind, priority=args.priority)
-        print(f"Added {s.kind} source {s.name!r} -> {s.root} (priority {s.priority})")
+        s = c.add_store(args.name, args.root, provider=args.provider, priority=args.priority)
+        print(f"Added {s.provider} store {s.name!r} -> {s.root} (priority {s.priority})")
     return 0
 
 
-def cmd_sources(args) -> int:
+def cmd_stores(args) -> int:
+    registered = set(registered_providers())
     with _catalog(args) as c:
-        for s in c.sources():
-            print(f"{s.name:<14}{s.kind:<8}{s.priority:>5}  {s.root}")
+        for s in c.stores():
+            caps = _format_caps(create_store(s).capabilities) if s.provider in registered else "unregistered"
+            print(f"{s.name:<14}{s.provider:<10}{s.priority:>5}  {s.root}  [{caps}]")
     return 0
 
 
 def cmd_scan(args) -> int:
     with _catalog(args) as c:
-        s = c.source(args.source)
-        st = scan_source(c, s, progress=lambda n: print(f"  … {n:,} files", file=sys.stderr))
+        s = c.store(args.store)
+        st = scan_store(c, s, progress=lambda n: print(f"  … {n:,} files", file=sys.stderr))
         print(f"Scanned {s.name}: {st.files:,} files, {human(st.bytes)}; skipped {st.skipped:,}; "
               f"no longer present {st.missing:,}")
         for e in st.errors[:20]:
@@ -77,9 +92,9 @@ def _eta_printer():
 
 def cmd_hash(args) -> int:
     with _catalog(args) as c:
-        s = c.source(args.source)
+        s = c.store(args.store)
         eta = _eta_printer()
-        st = hash_source(c, s, all_files=args.all, progress=eta)
+        st = hash_store(c, s, all_files=args.all, progress=eta)
         if eta.used:
             print(file=sys.stderr)
         print(f"Hashed {st.hashed:,} files ({human(st.bytes)}) on {s.name}")
@@ -92,7 +107,7 @@ def cmd_hash(args) -> int:
 
 def cmd_import_rclone(args) -> int:
     with _catalog(args) as c:
-        s = c.source(args.source)
+        s = c.store(args.store)
         st = import_rclone(c, s, json_file=args.json)
         print(f"Imported {st.files:,} files ({human(st.bytes)}) from {s.name}; "
               f"without hash {st.unhashable:,}; no longer present {st.missing:,}")
@@ -110,7 +125,7 @@ def cmd_plan(args) -> int:
         delete_from = set(args.delete_from.split(",")) if args.delete_from else None
         if delete_from:
             for name in delete_from:
-                c.source(name)  # validate
+                c.store(name)  # validate
         rows = build_plan(find_groups(c), delete_from=delete_from, include_cloud=args.include_cloud)
         write_plan(rows, args.out)
         s = summarize(rows)
@@ -162,8 +177,8 @@ def cmd_purge(args) -> int:
 
 def cmd_consolidate(args) -> int:
     with _catalog(args) as c:
-        src, master = c.source(args.from_), c.source(args.to)
-        if master.kind == "rclone":
+        src, master = c.store(args.from_), c.store(args.to)
+        if not master.is_local:
             return _consolidate_cloud(c, src, master, args)
         res = consolidate(c, src, master, subdir=args.subdir, dry_run=args.dry_run)
         verb = "Would copy" if args.dry_run else "Copied and verified"
@@ -199,7 +214,7 @@ def _consolidate_cloud(c, src, master, args) -> int:
 
 def cmd_restore(args) -> int:
     with _catalog(args) as c:
-        res = restore_from_remote(c, c.source(args.from_), c.source(args.to), subdir=args.subdir,
+        res = restore_from_remote(c, c.store(args.from_), c.store(args.to), subdir=args.subdir,
                                   only=args.only, dry_run=args.dry_run, force=args.force)
         print(f"{res.files:,} files ({human(res.bytes)}) in the selection")
         if args.dry_run:
@@ -215,16 +230,16 @@ def cmd_restore(args) -> int:
 
 def cmd_verify(args) -> int:
     with _catalog(args) as c:
-        src = c.source(args.source)
-        if src.kind == "rclone":
-            r = verify_remote(c, src)
+        s = c.store(args.store)
+        if not s.is_local:
+            r = verify_remote(c, s)
             print(f"OK {r.ok:,}; changed {len(r.changed):,}; missing {len(r.missing):,}; new {r.new:,}")
             for p in r.changed[:50]:
                 print(f"  CHANGED {p}")
             for p in r.missing[:50]:
                 print(f"  missing {p}")
             return 0 if not (r.changed or r.missing) else 2
-        res = verify_source(c, src)
+        res = c.open_store(args.store).verify(c)
         print(f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; not hashed {res.not_hashed:,}")
         for p in res.corrupted:
             print(f"  CORRUPTED {p}")
@@ -241,37 +256,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="create the catalog").set_defaults(func=cmd_init)
 
-    a = sub.add_parser("add-source", help="register a drive folder or an rclone remote")
+    a = sub.add_parser("add-store", help="register a drive folder or cloud store")
     a.add_argument("name")
     a.add_argument("root", help="folder path, or rclone remote such as gdrive:")
-    a.add_argument("--kind", choices=["local", "rclone"], default="local")
+    a.add_argument("--provider", choices=sorted(KNOWN_PROVIDERS), required=True)
     a.add_argument("--priority", type=int, default=0, help="higher = preferred copy to keep")
-    a.set_defaults(func=cmd_add_source)
+    a.set_defaults(func=cmd_add_store)
 
-    sub.add_parser("sources", help="list sources").set_defaults(func=cmd_sources)
+    sub.add_parser("stores", help="list stores").set_defaults(func=cmd_stores)
 
-    a = sub.add_parser("scan", help="record names/sizes of a local source (read-only)")
-    a.add_argument("source")
+    a = sub.add_parser("scan", help="record names/sizes of a local store (read-only)")
+    a.add_argument("store")
     a.set_defaults(func=cmd_scan)
 
-    a = sub.add_parser("hash", help="hash files on a local source (read-only)")
-    a.add_argument("source")
+    a = sub.add_parser("hash", help="hash files on a local store (read-only)")
+    a.add_argument("store")
     a.add_argument("--all", action="store_true", help="hash every file, not only size collisions")
     a.set_defaults(func=cmd_hash)
 
-    a = sub.add_parser("import-rclone", help="list a cloud source with provider hashes (no download)")
-    a.add_argument("source")
+    a = sub.add_parser("import-rclone", help="list a cloud store with provider hashes (no download)")
+    a.add_argument("store")
     a.add_argument("--json", help="use a saved `rclone lsjson -R --hash` output instead of running rclone")
     a.set_defaults(func=cmd_import_rclone)
 
-    a = sub.add_parser("report", help="summary of sources and duplicates")
+    a = sub.add_parser("report", help="summary of stores and duplicates")
     a.add_argument("--top", type=int, default=20)
     a.add_argument("--cloud-only", action="store_true", help="list content that exists only in the cloud")
     a.set_defaults(func=cmd_report)
 
     a = sub.add_parser("plan", help="write a reviewable CSV of proposed actions (changes nothing)")
     a.add_argument("--out", default="plan.csv")
-    a.add_argument("--delete-from", help="comma-separated sources allowed to lose copies (default: all)")
+    a.add_argument("--delete-from", help="comma-separated stores allowed to lose copies (default: all)")
     a.add_argument("--include-cloud", action="store_true", help="also propose removing cloud duplicates")
     a.set_defaults(func=cmd_plan)
 
@@ -293,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("consolidate", help="copy content missing from the Master (drive or cloud), with verification")
     a.add_argument("--from", dest="from_", required=True)
     a.add_argument("--to", required=True)
-    a.add_argument("--subdir", help="folder in the Master (default: the source name)")
+    a.add_argument("--subdir", help="folder in the Master (default: the store name)")
     a.add_argument("--dry-run", action="store_true")
     a.add_argument("--force", action="store_true", help="cloud: ignore the free-space check")
     a.add_argument("--max-transfer", help="cloud: stop after this much, e.g. 700G (Google's daily limit is ~750G)")
@@ -308,8 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--force", action="store_true", help="ignore the free-space check")
     a.set_defaults(func=cmd_restore)
 
-    a = sub.add_parser("verify", help="re-check a drive (re-hash) or cloud source (re-list) against the catalog")
-    a.add_argument("source")
+    a = sub.add_parser("verify", help="re-check a drive (re-hash) or cloud store (re-list) against the catalog")
+    a.add_argument("store")
     a.set_defaults(func=cmd_verify)
     return p
 
@@ -318,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (KeyError, FileNotFoundError, ValueError, RuntimeError) as e:
+    except (KeyError, FileNotFoundError, ValueError, RuntimeError, UnsupportedOperation) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

@@ -8,8 +8,9 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .catalog import Catalog, Source
+from .catalog import Catalog, StoreRecord
 from .hashing import hash_file
+from .stores import VerifyResult, create_store
 
 
 @dataclass
@@ -21,11 +22,11 @@ class ConsolidateResult:
     errors: list[tuple[str, str]] = field(default_factory=list)
 
 
-def _content_on(catalog: Catalog, source: Source) -> set[str]:
+def _content_on(catalog: Catalog, store: StoreRecord) -> set[str]:
     return {
         r[0]
         for r in catalog.db.execute(
-            "SELECT sha256 FROM files WHERE source_id = ? AND present = 1 AND sha256 IS NOT NULL", (source.id,)
+            "SELECT sha256 FROM files WHERE store_id = ? AND present = 1 AND sha256 IS NOT NULL", (store.id,)
         )
     }
 
@@ -42,14 +43,14 @@ def _free_name(path: Path) -> Path:
 
 
 def consolidate(
-    catalog: Catalog, src: Source, master: Source, *, subdir: str | None = None, dry_run: bool = False
+    catalog: Catalog, src: StoreRecord, master: StoreRecord, *, subdir: str | None = None, dry_run: bool = False
 ) -> ConsolidateResult:
     """Copy files from ``src`` into ``<master>/<subdir or src.name>/<same relative path>``
     unless identical content already exists on the master."""
     if not (src.is_local and master.is_local):
-        raise ValueError("consolidate works between local sources; fetch cloud files with rclone first")
+        raise ValueError("consolidate works between local stores; fetch cloud files with rclone first")
     if src.id == master.id:
-        raise ValueError("source and master are the same")
+        raise ValueError("store and master are the same")
     master_root = Path(master.root)
     if not master_root.is_dir():
         raise FileNotFoundError(f"{master_root} is not available — is the drive plugged in?")
@@ -79,7 +80,7 @@ def consolidate(
             h = hash_file(tmp)
             if h.sha256 != row["sha256"]:
                 tmp.unlink(missing_ok=True)
-                res.errors.append((str(s_path), "copy verification failed (source changed or bad disk?)"))
+                res.errors.append((str(s_path), "copy verification failed (file changed during copy or bad disk?)"))
                 continue
             os.rename(tmp, dest)
         except OSError as e:
@@ -105,29 +106,6 @@ def consolidate(
     return res
 
 
-@dataclass
-class VerifyResult:
-    ok: int = 0
-    corrupted: list[str] = field(default_factory=list)
-    missing: list[str] = field(default_factory=list)
-    not_hashed: int = 0
-
-
-def verify_source(catalog: Catalog, src: Source) -> VerifyResult:
+def verify_store(catalog: Catalog, store: StoreRecord) -> VerifyResult:
     """Re-read every hashed file and compare with the recorded SHA-256."""
-    res = VerifyResult()
-    for row in catalog.files(src.id):
-        if not row["sha256"]:
-            res.not_hashed += 1
-            continue
-        p = src.abspath(row["rel_path"])
-        try:
-            h = hash_file(p)
-        except FileNotFoundError:
-            res.missing.append(str(p))
-            continue
-        if h.sha256 == row["sha256"]:
-            res.ok += 1
-        else:
-            res.corrupted.append(str(p))
-    return res
+    return create_store(store).verify(catalog)

@@ -5,7 +5,7 @@ For every ``quarantine`` row, at the moment of action:
 2. they must not be the same physical file (hard link);
 3. both are read in lockstep: byte-for-byte equal AND SHA-256 equal to what the
    catalog recorded — otherwise the row is skipped;
-4. the file is *renamed* into ``<source root>/.keepone-quarantine/<run-id>/``
+4. the file is *renamed* into ``<store root>/.keepone-quarantine/<run-id>/``
    (same drive: instant, no extra space). It is never deleted here.
 
 Everything is journaled so ``undo`` can put files back, and ``purge`` (a separate,
@@ -25,7 +25,8 @@ from .catalog import Catalog
 from .cloud import write_files_from
 from .hashing import CHUNK_SIZE
 from .planner import CLOUD_DELETE, QUARANTINE
-from .scanner import QUARANTINE_DIR
+from .stores import UnsupportedOperation, create_store
+from .stores.local import QUARANTINE_DIR
 
 
 @dataclass
@@ -61,7 +62,7 @@ def apply_plan(catalog: Catalog, rows: list[dict], *, dry_run: bool = False) -> 
     result = ApplyResult(run_id=None if dry_run else catalog.new_run("apply", note=f"{len(todo)} planned"))
     quarantined: set[int] = set()
     for row in todo:
-        label = f"{row['source']}:{row['path']}"
+        label = f"{row['store']}:{row['path']}"
         try:
             cand_path, keep_path, size, sha = _check_row(catalog, row, quarantined)
             if dry_run:
@@ -69,17 +70,20 @@ def apply_plan(catalog: Catalog, rows: list[dict], *, dry_run: bool = False) -> 
                 result.bytes += size
                 continue
             assert result.run_id is not None
-            src = catalog.source(row["source"])
-            dest = Path(src.root) / QUARANTINE_DIR / result.run_id / row["path"]
-            if dest.exists():
-                raise Skip("quarantine destination already exists")
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            store_rec = catalog.store(row["store"])
+            store_obj = create_store(store_rec)
             try:
-                os.rename(cand_path, dest)
+                dest = store_obj.quarantine(row["path"], result.run_id)
+            except FileExistsError as e:
+                raise Skip("quarantine destination already exists") from e
+            except FileNotFoundError as e:
+                raise Skip("file not found on disk") from e
             except OSError as e:
                 if e.errno == errno.EXDEV:
                     raise Skip("quarantine folder is on a different drive; not copying") from e
                 raise Skip(f"could not move: {e.strerror}") from e
+            except (UnsupportedOperation, ValueError) as e:
+                raise Skip(str(e)) from e
             catalog.db.execute("UPDATE files SET present = 0 WHERE id = ?", (int(row["file_id"]),))
             catalog.journal(
                 result.run_id, "quarantine", str(cand_path), "done",
@@ -116,8 +120,8 @@ def _check_row(catalog: Catalog, row: dict, quarantined: set[int]) -> tuple[Path
         raise Skip("file or keeper no longer in catalog")
     if not f["present"] or not k["present"]:
         raise Skip("file or keeper marked missing in catalog")
-    src, ksrc = catalog.source_by_id(f["source_id"]), catalog.source_by_id(k["source_id"])
-    if src.name != row["source"] or f["rel_path"] != row["path"]:
+    src, ksrc = catalog.store_by_id(f["store_id"]), catalog.store_by_id(k["store_id"])
+    if src.name != row["store"] or f["rel_path"] != row["path"]:
         raise Skip("plan row does not match catalog (edited plan?)")
     if not src.is_local or not ksrc.is_local:
         raise Skip("file and keeper must both be on local drives")
@@ -213,20 +217,20 @@ def purge_run(catalog: Catalog, run_id: str) -> PurgeResult:
 
 
 def export_cloud_deletes(catalog: Catalog, rows: list[dict], out_dir: str | Path) -> list[tuple[str, Path, int, str]]:
-    """Write one ``--files-from`` list per cloud source; returns
-    (source, list file, count, suggested rclone command). Nothing is deleted."""
+    """Write one ``--files-from`` list per cloud store; returns
+    (store, list file, count, suggested rclone command). Nothing is deleted."""
     out_dir = Path(out_dir)
-    by_source: dict[str, list[str]] = {}
+    by_store: dict[str, list[str]] = {}
     for r in rows:
         if r["action"].strip().lower() == CLOUD_DELETE:
-            by_source.setdefault(r["source"], []).append(r["path"])
+            by_store.setdefault(r["store"], []).append(r["path"])
     out = []
-    for name, paths in sorted(by_source.items()):
-        src = catalog.source(name)
-        if src.is_local:
+    for name, paths in sorted(by_store.items()):
+        store = catalog.store(name)
+        if store.is_local:
             continue
         f = out_dir / f"cloud-delete-{name}.txt"
         n = write_files_from(paths, f)
-        cmd = f'rclone delete "{src.root}" --files-from "{f}" --dry-run   # remove --dry-run when happy'
+        cmd = f'rclone delete "{store.root}" --files-from "{f}" --dry-run   # remove --dry-run when happy'
         out.append((name, f, n, cmd))
     return out

@@ -7,17 +7,17 @@ from keepone.cloud import import_entries
 from keepone.executor import apply_plan, export_cloud_deletes, purge_run, undo_run, verify_pair
 from keepone.matching import find_groups
 from keepone.planner import build_plan, choose_keeper, junk_score, read_plan, write_plan
-from keepone.scanner import QUARANTINE_DIR, hash_source, scan_source
+from keepone.scanner import QUARANTINE_DIR, hash_store, scan_store
 
 
 @pytest.fixture
 def world(catalog, drives):
-    ssd = catalog.add_source("ssd", str(drives["ssd"]), priority=20)
-    hdd = catalog.add_source("hdd", str(drives["hdd"]), priority=10)
+    ssd = catalog.add_store("ssd", str(drives["ssd"]), provider="ssd", priority=20)
+    hdd = catalog.add_store("hdd", str(drives["hdd"]), provider="hdd", priority=10)
     for s in (ssd, hdd):  # scan everything first, then hash (as documented)
-        scan_source(catalog, s)
+        scan_store(catalog, s)
     for s in (ssd, hdd):
-        hash_source(catalog, s)
+        hash_store(catalog, s)
     return catalog, ssd, hdd, drives
 
 
@@ -40,7 +40,7 @@ def test_keeper_prefers_priority_then_clean_path(world):
     catalog, ssd, hdd, drives = world
     for g in find_groups(catalog):
         k = choose_keeper(g)
-        assert k.source.name == "ssd"
+        assert k.store.name == "ssd"
 
 
 def test_plan_never_removes_every_copy(world, tmp_path):
@@ -184,12 +184,12 @@ def test_cloud_copies_kept_unless_asked(world, tmp_path):
     catalog, ssd, hdd, drives = world
     import hashlib
 
-    g = catalog.add_source("gdrive", "gdrive:", kind="rclone")
+    g = catalog.add_store("gdrive", "gdrive:", provider="rclone")
     import_entries(catalog, g, [{"Path": "p.jpg", "Size": 50_000, "Hashes": {"md5": hashlib.md5(drives["photo"]).hexdigest()}}])
     _, rows = plan_rows(catalog, tmp_path)
-    assert all(r["action"] == "keep" for r in rows if r["source"] == "gdrive")
+    assert all(r["action"] == "keep" for r in rows if r["store"] == "gdrive")
     _, rows = plan_rows(catalog, tmp_path, include_cloud=True)
-    assert [r["action"] for r in rows if r["source"] == "gdrive"] == ["cloud-delete"]
+    assert [r["action"] for r in rows if r["store"] == "gdrive"] == ["cloud-delete"]
     lists = export_cloud_deletes(catalog, rows, tmp_path / "lists")
     assert lists[0][2] == 1 and (tmp_path / "lists/cloud-delete-gdrive.txt").read_text() == "p.jpg\n"
     assert "--dry-run" in lists[0][3]
@@ -199,7 +199,7 @@ def test_cloud_copies_kept_unless_asked(world, tmp_path):
 
 def test_conflicting_group_is_never_planned(catalog, tmp_path):
     # two cloud files with same md5 but different quickxor: impossible unless corrupt; must be ignored
-    s = catalog.add_source("one", "one:", kind="rclone")
+    s = catalog.add_store("one", "one:", provider="rclone")
     import_entries(catalog, s, [
         {"Path": "a", "Size": 10, "Hashes": {"md5": "1" * 32, "quickxor": "a" * 40}},
         {"Path": "b", "Size": 10, "Hashes": {"md5": "1" * 32, "quickxor": "b" * 40}},
