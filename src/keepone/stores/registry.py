@@ -18,17 +18,33 @@ _REGISTRY: dict[str, type[Store]] = {
     "ssd": SSDStore,
     "hdd": HDDStore,
 }
+_CLOUD_REGISTERED = False
+
+
+def _ensure_cloud_registered() -> None:
+    global _CLOUD_REGISTERED
+    if _CLOUD_REGISTERED:
+        return
+    from .cloud import GenericRcloneStore, GoogleDriveStore, OneDriveStore
+
+    _REGISTRY.setdefault("gdrive", GoogleDriveStore)
+    _REGISTRY.setdefault("onedrive", OneDriveStore)
+    _REGISTRY.setdefault("rclone", GenericRcloneStore)
+    _CLOUD_REGISTERED = True
 
 
 def register_store(provider: str, cls: type[Store]) -> None:
+    _ensure_cloud_registered()
     _REGISTRY[provider] = cls
 
 
 def registered_providers() -> tuple[str, ...]:
+    _ensure_cloud_registered()
     return tuple(sorted(_REGISTRY))
 
 
 def create_store(record: StoreRecord) -> Store:
+    _ensure_cloud_registered()
     cls = _REGISTRY.get(record.provider)
     if cls is None:
         available = ", ".join(registered_providers())

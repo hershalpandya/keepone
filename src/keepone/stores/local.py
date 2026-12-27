@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..hashing import FileHashes, hash_file
-from .base import Store, StoreCapabilities, StoreEntry, VerifyResult
+from .base import Store, StoreCapabilities, StoreEntry, UnsupportedOperation, VerifyResult
+from .volume import VolumeInfo, VolumeInspector, default_volume_inspector
 
 if TYPE_CHECKING:
     from ..catalog import Catalog
@@ -37,6 +38,25 @@ def should_skip_file(name: str) -> bool:
 class LocalDiskStore(Store):
     MEDIA_TYPE: str = "local"
 
+    def __init__(
+        self,
+        *,
+        id: int,
+        name: str,
+        provider: str,
+        root: str,
+        priority: int = 0,
+        volume_inspector: VolumeInspector | None = None,
+    ) -> None:
+        super().__init__(
+            id=id,
+            name=name,
+            provider=provider,
+            root=root,
+            priority=priority,
+        )
+        self._volume_inspector = volume_inspector or default_volume_inspector()
+
     @property
     def is_local(self) -> bool:
         return True
@@ -44,6 +64,11 @@ class LocalDiskStore(Store):
     @property
     def root_path(self) -> Path:
         return Path(self.root)
+
+    def volume_info(self) -> VolumeInfo | None:
+        if not self.is_available():
+            return None
+        return self._volume_inspector.inspect(self.root_path)
 
     def abspath(self, rel_path: str) -> Path:
         return self.root_path / rel_path
@@ -74,13 +99,15 @@ class LocalDiskStore(Store):
 
     @property
     def capabilities(self) -> StoreCapabilities:
+        info = self.volume_info()
+        writable = not (info is not None and info.writable is False)
         return StoreCapabilities(
             can_read=True,
-            can_write=True,
+            can_write=writable,
             hash_algorithms=("sha256", "md5", "sha1", "quickxor"),
             supports_local_hash=True,
             supports_server_side_move=False,
-            supports_quarantine=True,
+            supports_quarantine=writable,
             supports_free_space=True,
             rclone_spec=self.root,
         )
@@ -92,6 +119,19 @@ class LocalDiskStore(Store):
         if not self.is_available():
             raise FileNotFoundError(f"{self.root} is not available — is the drive plugged in?")
         return self.root_path
+
+    def require_writable(self, operation: str = "write") -> None:
+        self._require_available()
+        info = self.volume_info()
+        if info is not None and info.writable is False:
+            if info.filesystem:
+                raise UnsupportedOperation(
+                    f"cannot {operation} on read-only store "
+                    f"{self.name!r} ({self.root}, {info.filesystem})"
+                )
+            raise UnsupportedOperation(
+                f"cannot {operation} on read-only store {self.name!r} ({self.root})"
+            )
 
     def list_entries(
         self,
@@ -190,7 +230,7 @@ class LocalDiskStore(Store):
         return shutil.disk_usage(root).free
 
     def move(self, src_rel: str, dst_rel: str) -> str:
-        self._require_available()
+        self.require_writable("move")
         raw_src, src_path, _ = self._resolve_within_root(src_rel)
         raw_dst, dst_path, dst_norm = self._resolve_within_root(dst_rel)
         if raw_src.is_symlink() or not src_path.is_file():
@@ -202,7 +242,7 @@ class LocalDiskStore(Store):
         return dst_norm
 
     def quarantine(self, rel_path: str, run_id: str) -> Path:
-        self._require_available()
+        self.require_writable("quarantine")
         if (
             not run_id
             or run_id in {".", ".."}

@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from conftest import write
+from conftest import lsjson, write
 
 from keepone.catalog import Catalog, StoreRecord
 from keepone.cli import main
-from keepone.quickxor import QuickXorHash
+from keepone.quickxor import QuickXorHash, normalize_quickxor
 from keepone.stores import (
     QUARANTINE_DIR,
     HDDStore,
@@ -27,6 +27,13 @@ from keepone.stores import (
     registered_providers,
 )
 from keepone.stores import registry as store_registry
+from keepone.stores.cloud import (
+    GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES,
+    GenericRcloneStore,
+    GoogleDriveStore,
+    OneDriveStore,
+    RcloneCloudStore,
+)
 
 
 @dataclass
@@ -317,16 +324,19 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
 
 def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypatch) -> None:
     providers = registered_providers()
-    assert "ssd" in providers and "hdd" in providers
+    assert {"ssd", "hdd", "gdrive", "onedrive", "rclone"}.issubset(providers)
 
     ssd_rec = catalog.add_store("ssd1", str(tmp_path / "ssd1"), provider="ssd")
     hdd_rec = catalog.add_store("hdd1", str(tmp_path / "hdd1"), provider="hdd")
+    gdrive_rec = catalog.add_store("gd1", "gdrive:", provider="gdrive")
+    onedrive_rec = catalog.add_store("od1", "onedrive:", provider="onedrive")
+    rclone_rec = catalog.add_store("rc1", "remote:", provider="rclone")
     assert isinstance(create_store(ssd_rec), SSDStore)
     assert isinstance(create_store(hdd_rec), HDDStore)
+    assert isinstance(create_store(gdrive_rec), GoogleDriveStore)
+    assert isinstance(create_store(onedrive_rec), OneDriveStore)
+    assert isinstance(create_store(rclone_rec), GenericRcloneStore)
 
-    unreg = StoreRecord(id=99, name="g", provider="gdrive", root="gdrive:", priority=0)
-    with pytest.raises(ValueError, match="not registered"):
-        create_store(unreg)
     unknown = StoreRecord(id=100, name="u", provider="unknown", root="u:", priority=0)
     with pytest.raises(ValueError, match="not registered"):
         create_store(unknown)
@@ -400,3 +410,303 @@ def test_cli_store_commands_and_round_trip(tmp_path: Path, capsys, monkeypatch) 
     monkeypatch.setattr(LocalDiskStore, "verify", raise_unsupported)
     assert run("verify", "ssd") == 1
     assert "error: not supported here" in capsys.readouterr().err
+
+
+@pytest.fixture(params=["ssd", "hdd", "gdrive", "onedrive", "rclone"])
+def any_store(request, catalog: Catalog, tmp_path: Path, fake_rclone) -> StoreFixture:
+    provider: str = request.param
+    root = tmp_path / f"store-{provider}"
+    root.mkdir()
+    if provider == "onedrive":
+        (root / ".fake-rclone-hashes").write_text("quickxor")
+    elif provider == "gdrive":
+        (root / ".fake-rclone-hashes").write_text("md5,sha1,sha256")
+    record = catalog.add_store(f"any-{provider}", str(root), provider=provider, priority=10)
+    store = catalog.open_store(record.name)
+    return StoreFixture(store=store, record=record, root=root, catalog=catalog, provider=provider)
+
+
+def test_contract_capabilities(any_store: StoreFixture) -> None:
+    s = any_store.store
+    caps = s.capabilities
+    assert caps.can_read is True
+    assert caps.can_write is True
+    assert caps.supports_free_space is True
+    assert caps.rclone_spec == any_store.record.root
+
+    if any_store.provider in ("ssd", "hdd"):
+        assert isinstance(s, LocalDiskStore)
+        assert s.is_local is True
+        assert caps.supports_local_hash is True
+        assert caps.supports_quarantine is True
+        assert caps.supports_server_side_move is False
+        assert caps.hash_algorithms == ("sha256", "md5", "sha1", "quickxor")
+        assert caps.daily_upload_limit_bytes is None
+    elif any_store.provider == "gdrive":
+        assert isinstance(s, GoogleDriveStore)
+        assert isinstance(s, RcloneCloudStore)
+        assert s.is_local is False
+        assert caps.supports_local_hash is False
+        assert caps.supports_quarantine is False
+        assert caps.supports_server_side_move is True
+        assert caps.hash_algorithms == ("md5", "sha1", "sha256")
+        assert caps.daily_upload_limit_bytes == GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES
+        assert s.SUPPORTS_UNHASHABLE_DOCS is True
+    elif any_store.provider == "onedrive":
+        assert isinstance(s, OneDriveStore)
+        assert isinstance(s, RcloneCloudStore)
+        assert s.is_local is False
+        assert caps.supports_local_hash is False
+        assert caps.supports_quarantine is False
+        assert caps.supports_server_side_move is True
+        assert caps.hash_algorithms == ("quickxor",)
+        assert caps.daily_upload_limit_bytes is None
+        assert s.SUPPORTS_UNHASHABLE_DOCS is False
+    else:
+        assert isinstance(s, GenericRcloneStore)
+        assert isinstance(s, RcloneCloudStore)
+        assert s.is_local is False
+        assert caps.supports_local_hash is False
+        assert caps.supports_quarantine is False
+        assert caps.supports_server_side_move is True
+        assert caps.hash_algorithms == ()
+        assert caps.daily_upload_limit_bytes is None
+        assert s.SUPPORTS_UNHASHABLE_DOCS is False
+
+
+def test_contract_is_available(any_store: StoreFixture) -> None:
+    s = any_store.store
+    assert s.is_available() is True
+    any_store.root.rename(any_store.root.with_name(any_store.root.name + "-gone"))
+    assert s.is_available() is False
+
+
+def test_contract_list_entries_and_exclude_prefixes(any_store: StoreFixture) -> None:
+    root = any_store.root
+    write(root, "Photos/2020/a.jpg", b"photo-bytes")
+    write(root, "notes.txt", b"hello")
+    write(root, "nested/skip_me.bin", b"nested")
+
+    entries = list(any_store.store.list_entries(exclude_prefixes=("nested",)))
+    by_path = {e.rel_path: e for e in entries}
+    assert sorted(by_path) == ["Photos/2020/a.jpg", "notes.txt"]
+    assert by_path["notes.txt"].size == 5
+    assert by_path["notes.txt"].mtime is not None
+
+    if any_store.provider == "onedrive":
+        assert by_path["notes.txt"].hashes == {"quickxor": QuickXorHash(b"hello").hexdigest()}
+    elif any_store.provider == "gdrive":
+        assert by_path["notes.txt"].hashes == {
+            "md5": hashlib.md5(b"hello").hexdigest(),
+            "sha1": hashlib.sha1(b"hello").hexdigest(),
+            "sha256": hashlib.sha256(b"hello").hexdigest(),
+        }
+
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.list_entries()
+
+
+def test_contract_hash_entries(any_store: StoreFixture) -> None:
+    write(any_store.root, "a.bin", b"abc")
+    if any_store.store.is_local:
+        results = dict(any_store.store.hash_entries(["a.bin"]))
+        assert results["a.bin"].sha256 == hashlib.sha256(b"abc").hexdigest()
+    else:
+        with pytest.raises(UnsupportedOperation):
+            any_store.store.hash_entries(["a.bin"])
+
+
+def test_contract_free_bytes(any_store: StoreFixture) -> None:
+    free = any_store.store.free_bytes()
+    assert isinstance(free, int)
+    assert free > 0
+
+    any_store.root.rename(any_store.root.with_name(any_store.root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.free_bytes()
+
+
+def test_contract_move(any_store: StoreFixture) -> None:
+    root = any_store.root
+    write(root, "src.txt", b"payload")
+    dst_rel = any_store.store.move("src.txt", "a/b/moved.txt")
+    assert dst_rel == "a/b/moved.txt"
+    assert not (root / "src.txt").exists()
+    assert (root / "a/b/moved.txt").read_bytes() == b"payload"
+
+    write(root, "other.txt", b"other")
+    with pytest.raises(FileExistsError):
+        any_store.store.move("other.txt", "a/b/moved.txt")
+    assert (root / "other.txt").read_bytes() == b"other"
+    assert (root / "a/b/moved.txt").read_bytes() == b"payload"
+
+    with pytest.raises(FileNotFoundError):
+        any_store.store.move("does_not_exist.txt", "x.txt")
+
+    for bad_path in ("../escape.txt", "/abs/path.txt"):
+        with pytest.raises(ValueError):
+            any_store.store.move("other.txt", bad_path)
+    if not any_store.store.is_local:
+        for bad_path in ("a/../b.txt", "C:/win.txt"):
+            with pytest.raises(ValueError):
+                any_store.store.move("other.txt", bad_path)
+
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.move("other.txt", "gone.txt")
+
+
+def test_contract_quarantine(any_store: StoreFixture) -> None:
+    root = any_store.root
+    write(root, "dup/file.txt", b"duplicate")
+    if any_store.store.is_local:
+        dest = any_store.store.quarantine("dup/file.txt", "run-1")
+        assert dest == root.resolve() / QUARANTINE_DIR / "run-1" / "dup/file.txt"
+        assert dest.read_bytes() == b"duplicate"
+        assert not (root / "dup/file.txt").exists()
+    else:
+        with pytest.raises(UnsupportedOperation):
+            any_store.store.quarantine("dup/file.txt", "run-1")
+
+
+def test_contract_verify(any_store: StoreFixture) -> None:
+    root = any_store.root
+    cat = any_store.catalog
+    store_id = any_store.record.id
+
+    ok_data = b"good bytes"
+    corrupt_data = b"original bytes"
+    missing_data = b"vanished bytes"
+
+    write(root, "ok.bin", ok_data)
+    write(root, "corrupt.bin", corrupt_data)
+    write(root, "unhashed.bin", b"no hash yet")
+    if not any_store.store.is_local:
+        write(root, "extra.bin", b"brand new")
+
+    def expected_hashes(data: bytes) -> dict[str, str]:
+        if any_store.provider == "onedrive":
+            return {"quickxor": QuickXorHash(data).hexdigest()}
+        return {"sha256": hashlib.sha256(data).hexdigest()}
+
+    cat.upsert_file(store_id, "ok.bin", len(ok_data), None, hashes=expected_hashes(ok_data))
+    cat.upsert_file(
+        store_id, "corrupt.bin", len(corrupt_data), None, hashes=expected_hashes(corrupt_data)
+    )
+    cat.upsert_file(
+        store_id, "missing.bin", len(missing_data), None, hashes=expected_hashes(missing_data)
+    )
+    cat.upsert_file(store_id, "unhashed.bin", 11, None)
+    cat.commit()
+
+    # Replace corrupt.bin with same-length modified bytes
+    (root / "corrupt.bin").write_bytes(b"corrupted!!!!!")
+
+    res = any_store.store.verify(cat)
+    assert res.ok == 1
+    assert res.not_hashed == 1
+    if any_store.store.is_local:
+        assert res.corrupted == [str(root.resolve() / "corrupt.bin")]
+        assert res.missing == [str(root.resolve() / "missing.bin")]
+    else:
+        assert res.corrupted == ["corrupt.bin"]
+        assert res.missing == ["missing.bin"]
+        assert res.new == 1
+
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.verify(cat)
+
+
+def test_cloud_list_entries_json_file_and_rclone_failure(tmp_path: Path, monkeypatch) -> None:
+    import base64
+
+    qx_hex = QuickXorHash(b"onedrive").hexdigest()
+    qx_b64 = base64.b64encode(bytes.fromhex(qx_hex)).decode("ascii")
+    dump = tmp_path / "listing.json"
+    dump.write_text(
+        lsjson(
+            [
+                {"Path": "folder", "Name": "folder", "Size": -1, "IsDir": True},
+                {
+                    "Path": "doc.gdoc",
+                    "Name": "doc.gdoc",
+                    "Size": -1,
+                    "IsDir": False,
+                    "ModTime": "2026-01-01T12:00:00.123456789Z",
+                },
+                {
+                    "Path": "sub/file.txt",
+                    "Name": "file.txt",
+                    "Size": 8,
+                    "IsDir": False,
+                    "ModTime": "2026-01-02T00:00:00Z",
+                    "Hashes": {"MD5": "ABCDEF0123456789ABCDEF0123456789", "quickxor": qx_b64},
+                },
+                {"Path": "skip/ignored.txt", "Name": "ignored.txt", "Size": 1, "IsDir": False},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root="gdrive:")
+    skips = 0
+
+    def on_skip() -> None:
+        nonlocal skips
+        skips += 1
+
+    entries = list(store.list_entries(json_file=dump, exclude_prefixes=("skip",), on_skip=on_skip))
+    assert skips == 1
+    assert [e.rel_path for e in entries] == ["doc.gdoc", "sub/file.txt"]
+    assert entries[0].size == -1
+    assert entries[0].hashes == {}
+    assert entries[0].mtime is not None
+    assert entries[1].hashes["md5"] == "abcdef0123456789abcdef0123456789"
+    assert entries[1].hashes["quickxor"] == normalize_quickxor(qx_b64)
+
+    # Failed remote rclone process raises RuntimeError with stderr detail
+    import io
+    import subprocess
+
+    class _FakeProc:
+        returncode = 7
+
+        def __init__(self, *args, stderr=None, **kwargs):
+            self.stdout = io.StringIO("[]\n")
+            if stderr is not None:
+                stderr.write("remote auth expired\n")
+
+        def wait(self):
+            return self.returncode
+
+    monkeypatch.setattr(store, "is_available", lambda: True)
+    monkeypatch.setattr("keepone.stores.cloud.rclone_available", lambda: True)
+    monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+
+    with pytest.raises(RuntimeError, match=r"rclone failed \(7\): remote auth expired"):
+        list(store.list_entries())
+
+
+def test_cloud_move_fails_closed_on_probe_error(monkeypatch) -> None:
+    import subprocess
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root="gdrive:")
+    calls: list[list[str]] = []
+
+    def fake_run_rclone(args, *, capture=False, check=True):
+        calls.append(list(args))
+        if args[-1].endswith("src.txt"):
+            return subprocess.CompletedProcess(
+                args, 0, stdout='[{"Path":"src.txt","Size":1}]', stderr=""
+            )
+        return subprocess.CompletedProcess(args, 7, stdout="", stderr="transient error")
+
+    monkeypatch.setattr("keepone.stores.cloud.rclone_available", lambda: True)
+    monkeypatch.setattr(store, "is_available", lambda: True)
+    monkeypatch.setattr("keepone.stores.cloud.run_rclone", fake_run_rclone)
+
+    with pytest.raises(RuntimeError, match=r"rclone lsjson failed \(7\): transient error"):
+        store.move("src.txt", "dst.txt")
+    assert all(c[0] != "moveto" for c in calls)
