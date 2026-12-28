@@ -349,7 +349,11 @@ def cmd_consolidate(args) -> int:
         if args.dry_run:
             for rel, dest in res.planned[:20]:
                 echo(f"  {rel}  ->  {dst.name}:{dest}")
-            return 0
+            for w in res.warnings:
+                echo(f"  warning: {w}")
+            for p, why in res.failed[:50]:
+                echo(f"  SKIPPED {p}: {why}")
+            return 0 if not res.failed else 1
         for w in res.warnings:
             echo(f"  warning: {w}")
         echo(f"Verified on {dst.name}: {len(res.verified):,} of {len(res.planned):,}")

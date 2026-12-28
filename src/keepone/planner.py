@@ -8,8 +8,9 @@ Rules:
 * Cloud duplicates -> ``cloud-delete`` only with ``include_cloud`` (by default the
   cloud is treated as your off-site backup and left alone), and only when a hash
   stronger than QuickXorHash matches.
-* Sidecars (``.xmp`` next to a photo or video) are never proposed for removal:
-  they belong to their primary file, not to their identical twins (ADR-0003).
+* Atomic Folders, Sidecars (``.xmp`` next to a photo or video), Sidecar-owning
+  primaries, and their same-Store hard-link aliases are never proposed for
+  removal (ADR-0003, ADR-0007).
 * Groups whose members disagree on any hash are skipped entirely.
 * Stores with priority >= 100 (your Master copies) are never proposed for removal.
 """
@@ -17,7 +18,7 @@ Rules:
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -119,12 +120,10 @@ def build_plan(
     *,
     delete_from: set[str] | None = None,
     include_cloud: bool = False,
-    sidecar_ids: Collection[int] = (),
     unit_protection: UnitProtection | None = None,
 ) -> list[PlanRow]:
     """``delete_from``: only these store names may lose files (None = any).
-    ``unit_protection``: Atomic Folders, Sidecars, and Sidecar primaries kept whole.
-    ``sidecar_ids``: files bound to a photo or video, never removed on their own."""
+    ``unit_protection``: Atomic Folders, Sidecars, and Sidecar primaries kept whole."""
     rows: list[PlanRow] = []
     for g in groups:
         if g.conflict:
@@ -142,8 +141,6 @@ def build_plan(
                 )
             ) is not None:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, unit_reason))
-            elif m.file_id in sidecar_ids:
-                rows.append(PlanRow(g.id, KEEP, m, keeper, "Sidecar: stays with its photo or video"))
             elif delete_from is not None and m.store.name not in delete_from:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "store not selected for cleanup"))
             elif m.store.is_local:

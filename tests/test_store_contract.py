@@ -22,6 +22,8 @@ from keepone.stores import (
     StoreEntry,
     UnsupportedOperation,
     VerifyResult,
+    VolumeInfo,
+    VolumeInspector,
     create_store,
     register_store,
     registered_providers,
@@ -255,6 +257,42 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
         s.read_text("a.txt")
     with pytest.raises(UnsupportedOperation):
         s.prune_empty_dirs(["a"])
+
+
+def test_local_carry_empty_dirs_refuses_readonly_and_symlink_escape(tmp_path: Path) -> None:
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    outside = tmp_path / "outside"
+    (src_root / "proj/sub/escaped").mkdir(parents=True)
+    dst_root.mkdir()
+    outside.mkdir()
+
+    # Read-only destination store must refuse carry_empty_dirs (T4).
+    class _ROInspector(VolumeInspector):
+        def inspect(self, path: Path) -> VolumeInfo:
+            return VolumeInfo(filesystem="ntfs", writable=False, mount_point=str(dst_root))
+
+    src_store = SSDStore(id=1, name="src", provider="ssd", root=str(src_root))
+    ro_dst = HDDStore(
+        id=2, name="dst", provider="hdd", root=str(dst_root), volume_inspector=_ROInspector()
+    )
+    with pytest.raises(UnsupportedOperation):
+        ro_dst.carry_empty_dirs("proj", "src/proj", src_store=src_store)
+
+    # Symlink inside dst_dir must be refused rather than creating dirs outside dst_root (S1/A3).
+    rw_dst = HDDStore(id=2, name="dst", provider="hdd", root=str(dst_root))
+    (dst_root / "src/proj").mkdir(parents=True)
+    os.symlink(outside, dst_root / "src/proj/sub")
+    with pytest.raises(ValueError, match="symbolic link"):
+        rw_dst.carry_empty_dirs("proj", "src/proj", src_store=src_store)
+    assert not (outside / "escaped").exists()
+
+    # V3: empty dst_dir="" carries subdirectories into dst_root safely.
+    dst_empty = tmp_path / "dst_empty"
+    dst_empty.mkdir()
+    rw_empty = HDDStore(id=3, name="dst_empty", provider="hdd", root=str(dst_empty))
+    rw_empty.carry_empty_dirs("proj", "", src_store=src_store)
+    assert (dst_empty / "sub/escaped").is_dir()
 
 
 def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypatch) -> None:

@@ -9,6 +9,7 @@ from keepone.matching import find_groups
 from keepone.planner import build_plan
 from keepone.scanner import hash_store, scan_store
 from keepone.stores import UnsupportedOperation, VolumeInfo, VolumeInspector, create_store
+from keepone.stores.local import LocalDiskStore
 from keepone.transfer import Transfer, compare_hashes, parse_byte_size
 
 Usage = namedtuple("Usage", "total used free")
@@ -687,16 +688,34 @@ def test_consolidate_atomic_folder_carries_empty_dirs_and_reports_errors(
     scan_store(catalog, src)
     hash_store(catalog, src, all_files=True)
 
+    # T2: dry_run=True must NOT carry empty directories.
+    dry = Transfer(catalog).consolidate(src, dst, dry_run=True)
+    assert dry.planned
+    assert not (dst_root / "src/repo_ok/.git/refs/heads").exists()
+
     res = Transfer(catalog).consolidate(src, dst)
     assert res.complete
     assert (dst_root / "src/repo_ok/.git/refs/heads").is_dir()
     assert not (dst_root / "src/repo_ok/.git/link_dir").exists()
     assert (dst_root / "src/repo_bad/.git/refs/tags").is_dir()
 
+    # T3: real unreadable subdirectory exercises os.walk(onerror=_onerror) without monkeypatching.
+    if os.geteuid() != 0:
+        unreadable = src_root / "repo_bad/.git/refs/secret"
+        unreadable.mkdir(parents=True)
+        os.chmod(unreadable, 0o000)
+        try:
+            res_unreadable = Transfer(catalog).consolidate(src, dst, refresh=False)
+        finally:
+            os.chmod(unreadable, 0o755)
+        assert not res_unreadable.complete
+        assert any(
+            p == "src/repo_bad" and "failed to carry empty directories" in why
+            for p, why in res_unreadable.failed
+        )
+
     # Re-run when carry_empty_dirs raises OSError on one unit only: must record in res.failed
     # without aborting the other unit.
-    from keepone.stores.local import LocalDiskStore
-
     real_carry = LocalDiskStore.carry_empty_dirs
 
     def flaky_carry(self, src_dir, dst_dir, *, src_store=None):
@@ -795,9 +814,9 @@ def test_consolidate_loose_file_dedup_depends_on_atomic_folder_outcome(catalog, 
 @pytest.mark.parametrize(
     ("case", "expected_reason"),
     [
-        ("size_mismatch", "content mismatch"),
-        ("hash_mismatch", "content mismatch"),
-        ("empty_vs_nonempty", "content mismatch"),
+        ("size_mismatch", "(size "),
+        ("hash_mismatch", "hash differs"),
+        ("empty_vs_nonempty", "empty file vs non-empty destination"),
         ("untracked_local", "untracked local file"),
     ],
 )
@@ -808,6 +827,7 @@ def test_consolidate_atomic_folder_whole_unit_collision_refusal(
     write(src_root, "proj/pyproject.toml", b"[project]\n")
     write(src_root, "proj/keep.txt", b"should not be copied when sibling collides\n")
     write(src_root, "proj/clash.txt", b"" if case == "empty_vs_nonempty" else b"source123")
+    (src_root / "proj/.git/refs/heads").mkdir(parents=True)
     dst_root.mkdir()
 
     src = catalog.add_store("src", str(src_root), provider="ssd")
@@ -831,6 +851,8 @@ def test_consolidate_atomic_folder_whole_unit_collision_refusal(
     assert not res.complete
     assert not (dst_root / "src/proj/pyproject.toml").exists()
     assert not (dst_root / "src/proj/keep.txt").exists()
+    # T1: empty dirs must NOT be carried for a refused/colliding Atomic Folder.
+    assert not (dst_root / "src/proj/.git/refs/heads").exists()
     assert not list(dst_root.rglob("* (2).*"))
     assert len(res.failed) == 1
     assert res.failed[0][0] == "src/proj/clash.txt"
@@ -1077,11 +1099,11 @@ def test_consolidate_sidecar_pair_multiple_sidecars_stay_together(catalog, tmp_p
 @pytest.mark.parametrize(
     ("case", "collides_on", "expected_reason"),
     [
-        ("size_mismatch", "IMG_1.jpg.xmp", "content mismatch"),
-        ("hash_mismatch", "IMG_1.jpg.xmp", "content mismatch"),
-        ("empty_vs_nonempty", "IMG_1.jpg.xmp", "content mismatch"),
+        ("size_mismatch", "IMG_1.jpg.xmp", "(size "),
+        ("hash_mismatch", "IMG_1.jpg.xmp", "hash differs"),
+        ("empty_vs_nonempty", "IMG_1.jpg.xmp", "empty file vs non-empty destination"),
         ("untracked_local", "IMG_1.jpg.xmp", "untracked local file"),
-        ("hash_mismatch", "IMG_1.jpg", "content mismatch"),
+        ("hash_mismatch", "IMG_1.jpg", "hash differs"),
     ],
 )
 def test_consolidate_sidecar_pair_collision_refusal(
@@ -1270,3 +1292,235 @@ def test_consolidate_sidecar_inside_atomic_folder_governed_by_atomic_folder(cata
     assert len(res.failed) == 1
     assert "Atomic Folder" in res.failed[0][1]
     assert "Sidecar pair" not in res.failed[0][1]
+
+
+def test_consolidate_refuses_ancestor_file_and_symlink_collisions(catalog, tmp_path):
+    # S2: regular file at ancestor path src/proj/sub must skip whole unit and not poison dst_content.
+    src_root, dst_root, outside = tmp_path / "src", tmp_path / "dst", tmp_path / "outside"
+    shared = b"shared leaf content\n"
+    write(src_root, "a_loose/shared.txt", shared)
+    write(src_root, "proj_file/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_file/sub/leaf.txt", shared)
+
+    write(src_root, "proj_link/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_link/sub/leaf.txt", b"link leaf content\n")
+
+    write(dst_root, "src/proj_file/sub", b"i am a regular file blocking a dir")
+    outside.mkdir()
+    (dst_root / "src/proj_link").mkdir(parents=True)
+    os.symlink(outside, dst_root / "src/proj_link/sub")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    # Neither colliding Atomic Folder is half-copied.
+    assert not (dst_root / "src/proj_file/pyproject.toml").exists()
+    assert not (dst_root / "src/proj_link/pyproject.toml").exists()
+    assert not (outside / "leaf.txt").exists()
+    # Skipped proj_file did NOT poison dst_content, so loose copy IS transferred.
+    assert (dst_root / "src/a_loose/shared.txt").read_bytes() == shared
+
+    # S3: untrusted subdir="../escape" is refused during planning without probing outside dst_root.
+    res_bad_sub, todo_bad = Transfer(catalog).plan_consolidate(src, dst, "../escape")
+    assert not res_bad_sub.complete
+    assert any("invalid destination path" in why for _, why in res_bad_sub.failed)
+
+
+def test_consolidate_colliding_sidecar_pair_reserves_taken_against_loose_rename(catalog, tmp_path):
+    # A4: skipped colliding Sidecar pair (IMG (2).jpg + stale IMG (2).jpg.xmp) must reserve
+    # src/Photos/IMG (2).jpg in `taken` so a colliding loose IMG.jpg is NOT renamed next to
+    # the stale Sidecar.
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "Photos/IMG.jpg", b"loose-photo-bytes")
+    write(src_root, "Photos/IMG (2).jpg", b"paired-photo-bytes")
+    write(src_root, "Photos/IMG (2).jpg.xmp", b"paired-xmp-new")
+
+    write(dst_root, "src/Photos/IMG.jpg", b"existing-different-photo")
+    write(dst_root, "src/Photos/IMG (2).jpg.xmp", b"stale-xmp-different")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    assert not (dst_root / "src/Photos/IMG (2).jpg").exists()
+    assert (dst_root / "src/Photos/IMG (3).jpg").read_bytes() == b"loose-photo-bytes"
+
+
+def test_consolidate_posix_backslash_filename_does_not_escape_or_fail(catalog, tmp_path):
+    # S5: literal ..\pyproject.toml at store root must not be parsed as folder_rel="..".
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, r"..\pyproject.toml", b"[project]\n")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src" / r"..\pyproject.toml").read_bytes() == b"[project]\n"
+
+
+def test_consolidate_case_insensitive_collision_within_atomic_folder_refused(catalog, tmp_path):
+    # S6: cloud Atomic Folder with proj/README.md + proj/readme.md consolidating to a
+    # case-insensitive local volume must be refused whole instead of half-copied.
+    dst_root = tmp_path / "DstVol"
+    dst_root.mkdir()
+    if not (
+        (tmp_path / "dstvol").exists()
+        and os.path.samefile(dst_root, tmp_path / "dstvol")
+    ):
+        pytest.skip("requires a case-insensitive filesystem")
+
+    src = catalog.add_store("gsrc", "gdrive:src", provider="gdrive")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    with catalog.db:
+        catalog.upsert_file(
+            src.id, "proj/pyproject.toml", 10, 100.0, hashes={"md5": "m1"}
+        )
+        catalog.upsert_file(
+            src.id, "proj/README.md", 12, 100.0, hashes={"md5": "m2"}
+        )
+        catalog.upsert_file(
+            src.id, "proj/readme.md", 14, 100.0, hashes={"md5": "m3"}
+        )
+
+    res, todo = Transfer(catalog).plan_consolidate(src, dst, "gsrc")
+    assert not res.complete
+    assert todo == []
+    assert any("case-insensitive collision" in why for _, why in res.failed)
+
+
+def test_consolidate_max_transfer_does_not_carry_empty_dirs_for_unstarted_folder(catalog, tmp_path):
+    # A6/B4: when --max-transfer stops before any file of proj_b is transferred,
+    # proj_b's empty directories are not created prematurely.
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "proj_a/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_a/big.bin", b"A" * 2048)
+    (src_root / "proj_a/.git/refs/heads").mkdir(parents=True)
+    write(src_root, "proj_b/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_b/big.bin", b"B" * 2048)
+    (src_root / "proj_b/.git/refs/heads").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    r1 = Transfer(catalog).consolidate(src, dst, max_transfer="1K")
+    assert not r1.complete
+    assert (dst_root / "src/proj_a/.git/refs/heads").is_dir()
+    assert not (dst_root / "src/proj_b/.git/refs/heads").exists()
+
+    r2 = Transfer(catalog).consolidate(src, dst)
+    assert r2.complete
+    assert (dst_root / "src/proj_b/.git/refs/heads").is_dir()
+
+
+def test_consolidate_pass2_respects_taken_ci_on_case_insensitive_dst(catalog, tmp_path):
+    # V1: Pass 2 _free_rel must check taken_ci so loose files cannot collide case-insensitively
+    # with skipped colliding units (Case 2a) or queued whole units (Case 2b).
+    dst_root = tmp_path / "DstVol"
+    dst_root.mkdir()
+    if not (
+        (tmp_path / "dstvol").exists()
+        and os.path.samefile(dst_root, tmp_path / "dstvol")
+    ):
+        pytest.skip("requires a case-insensitive filesystem")
+
+    src = catalog.add_store("gsrc", "gdrive:src", provider="gdrive")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    with catalog.db:
+        # Case 2a: colliding Sidecar pair Photos/IMG (2).jpg + .xmp + loose Photos/img.jpg
+        catalog.upsert_file(src.id, "Photos/img.jpg", 10, 100.0, hashes={"md5": "m_loose"})
+        catalog.upsert_file(src.id, "Photos/IMG (2).jpg", 12, 100.0, hashes={"md5": "m_pair"})
+        catalog.upsert_file(src.id, "Photos/IMG (2).jpg.xmp", 14, 100.0, hashes={"md5": "m_xmp"})
+        catalog.upsert_file(dst.id, "gsrc/Photos/img.jpg", 10, 100.0, hashes={"md5": "m_dst_img"})
+        catalog.upsert_file(
+            dst.id, "gsrc/Photos/IMG (2).jpg.xmp", 19, 100.0, hashes={"md5": "m_dst_xmp"}
+        )
+        # Case 2b: queued Sidecar pair Album/PIC.jpg + .xmp + loose Album/pic.jpg (different bytes)
+        catalog.upsert_file(src.id, "Album/PIC.jpg", 11, 100.0, hashes={"md5": "m_pic_hi"})
+        catalog.upsert_file(src.id, "Album/PIC.jpg.xmp", 13, 100.0, hashes={"md5": "m_pic_xmp"})
+        catalog.upsert_file(src.id, "Album/pic.jpg", 15, 100.0, hashes={"md5": "m_pic_lo"})
+
+    res, _ = Transfer(catalog).plan_consolidate(src, dst, "gsrc")
+    planned_dests = {d for _, d in res.planned}
+    assert "gsrc/Photos/img (2).jpg" not in planned_dests
+    assert "gsrc/Photos/img (3).jpg" in planned_dests
+    assert "gsrc/Album/PIC.jpg" in planned_dests
+    assert "gsrc/Album/pic.jpg" not in planned_dests
+    assert "gsrc/Album/pic (2).jpg" in planned_dests
+
+
+def test_consolidate_cloud_refuses_directory_at_destination_path(catalog):
+    # V2: on cloud destinations, a catalogued child under dest means dest is a directory;
+    # a whole-unit member targeting dest must refuse the entire unit.
+    src = catalog.add_store("gsrc", "gdrive:src", provider="gdrive")
+    dst = catalog.add_store("master", "gdrive:master", provider="gdrive")
+    with catalog.db:
+        catalog.upsert_file(src.id, "proj/pyproject.toml", 10, 100.0, hashes={"md5": "m1"})
+        catalog.upsert_file(src.id, "proj/sub", 12, 100.0, hashes={"md5": "m2"})
+        catalog.upsert_file(
+            dst.id, "gsrc/proj/sub/child.txt", 15, 100.0, hashes={"md5": "m3"}
+        )
+
+    res, todo = Transfer(catalog).plan_consolidate(src, dst, "gsrc")
+    assert not res.complete
+    assert todo == []
+    assert any("is a directory on destination" in why for _, why in res.failed)
+
+
+def test_consolidate_zero_byte_loose_files_respect_taken_and_taken_ci(catalog, tmp_path):
+    # V4: 0-byte loose files in Pass 2 must route through _free_rel(..., taken, taken_ci)
+    # so they cannot collide with Pass 1 units or Pass 2 renames.
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "a/foo", b"new-foo-bytes")
+    write(src_root, "a/foo (2)", b"")
+    write(dst_root, "src/a/foo", b"existing-different-foo")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert res.complete
+    assert (dst_root / "src/a/foo (2)").read_bytes() == b"new-foo-bytes"
+    assert (dst_root / "src/a/foo (2) (2)").read_bytes() == b""
+
+
+def test_consolidate_case_insensitive_file_vs_dir_inside_atomic_folder_refused(catalog, tmp_path):
+    # V5: intra-unit case-folded file-vs-directory collision (proj/SUB/leaf.txt + proj/sub)
+    # on a case-insensitive local destination must refuse the whole unit.
+    dst_root = tmp_path / "DstVol"
+    dst_root.mkdir()
+    if not (
+        (tmp_path / "dstvol").exists()
+        and os.path.samefile(dst_root, tmp_path / "dstvol")
+    ):
+        pytest.skip("requires a case-insensitive filesystem")
+
+    src = catalog.add_store("gsrc", "gdrive:src", provider="gdrive")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    with catalog.db:
+        catalog.upsert_file(src.id, "proj/pyproject.toml", 10, 100.0, hashes={"md5": "m1"})
+        catalog.upsert_file(src.id, "proj/SUB/leaf.txt", 12, 100.0, hashes={"md5": "m2"})
+        catalog.upsert_file(src.id, "proj/sub", 14, 100.0, hashes={"md5": "m3"})
+
+    res, todo = Transfer(catalog).plan_consolidate(src, dst, "gsrc")
+    assert not res.complete
+    assert todo == []
+    assert any("case-insensitive collision" in why for _, why in res.failed)

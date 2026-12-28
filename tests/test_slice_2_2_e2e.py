@@ -5,6 +5,7 @@ from pathlib import Path
 from conftest import write
 
 from keepone.cli import main
+from keepone.csv_plan import write_rows
 from keepone.organize import ORGANIZE_PLAN_FIELDS
 from keepone.planner import PLAN_FIELDS, read_plan
 
@@ -14,13 +15,6 @@ def _read_organize_csv(path: Path) -> list[dict[str, str]]:
         reader = csv.DictReader(fh)
         assert tuple(reader.fieldnames or ()) == ORGANIZE_PLAN_FIELDS
         return list(reader)
-
-
-def _write_plan_csv(path: Path, rows: list[dict]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=PLAN_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def _rows_by_ref(rows: list[dict]) -> dict[str, dict]:
@@ -194,7 +188,7 @@ def test_slice_2_2_local_master_full_lifecycle(tmp_path, capsys):
         row = dict(by_ref[ref])
         row["action"] = "quarantine"
         edited_rows.append(row)
-    _write_plan_csv(edited_plan_csv, edited_rows)
+    write_rows(edited_plan_csv, PLAN_FIELDS, edited_rows)
 
     for extra_args in (("--dry-run",), ()):
         assert run("apply", str(edited_plan_csv), *extra_args) == 0
@@ -267,6 +261,13 @@ def test_slice_2_2_consolidate_refuses_unit_collision(tmp_path, capsys):
     assert run("hash", "ssd", "--all") == 0
     assert run("hash", "master", "--all") == 0
     capsys.readouterr()
+
+    # D2/B1: --dry-run must also surface whole-unit collisions and exit 1.
+    dry_rc = run("consolidate", "--from", "ssd", "--to", "master", "--dry-run")
+    dry_out = capsys.readouterr().out
+    assert dry_rc == 1
+    assert "SKIPPED" in dry_out
+    assert "ssd/Code/proj/main.py" in dry_out
 
     rc = run("consolidate", "--from", "ssd", "--to", "master")
     out = capsys.readouterr().out
@@ -413,7 +414,7 @@ def test_slice_2_2_cloud_master_full_lifecycle(tmp_path, capsys, fake_rclone):
         mutated = dict(protected_row)
         mutated["action"] = "cloud-delete"
         edited_rows.append(mutated)
-    _write_plan_csv(edited_plan_csv, edited_rows)
+    write_rows(edited_plan_csv, PLAN_FIELDS, edited_rows)
 
     assert run("apply", str(edited_plan_csv), "--cloud-list-dir", str(cloud_list_dir)) == 0
     apply_out = capsys.readouterr().out

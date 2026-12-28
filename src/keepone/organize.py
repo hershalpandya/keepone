@@ -36,21 +36,14 @@ from .stores.registry import create_store
 from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex, known_paths_by_key
 from .tags_query import _load_active_tags_by_key as _load_active_records
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
-from .units import PRIMARY_SIDECAR_EXTS
 from .units import (
-    AtomicFolder as _AtomicFolder,
-)
-from .units import (
-    bind_sidecars as _bind_sidecars,
-)
-from .units import (
-    detect_atomic_folders as _detect_atomic_folders,
-)
-from .units import (
-    find_owning_atomic_folder as _find_owning_atomic_folder,
-)
-from .units import (
-    normalize_rel as _normalize_rel,
+    PRIMARY_SIDECAR_EXTS,
+    AtomicFolder,
+    bind_sidecars,
+    detect_atomic_folders,
+    find_owning_atomic_folder,
+    is_excluded,
+    normalize_rel,
 )
 
 ORGANIZE_PLAN_FIELDS: tuple[str, ...] = (
@@ -77,7 +70,7 @@ SIDECAR_REASON_PREFIX = "sidecar of "
 
 @dataclass(frozen=True)
 class _ResolvedAtomicFolder:
-    folder: _AtomicFolder
+    folder: AtomicFolder
     target_root: str
     rule: str
     reason: str
@@ -142,11 +135,6 @@ def resolve_organize_store(catalog: Catalog, store_name: str | None = None) -> S
     raise ValueError(
         f"no Master store found (priority >= {MASTER_PRIORITY}); specify a store explicitly"
     )
-
-
-def _is_excluded(rel_path: str) -> bool:
-    norm = _normalize_rel(rel_path)
-    return not norm or is_protected_path(norm)
 
 
 def _path_key(rel_path: str) -> str:
@@ -224,14 +212,14 @@ def _read_bundle_destination(store_record: StoreRecord, marker_rel_path: str) ->
 
 def _parent_dir_prefixes(rel_path: str) -> tuple[str, ...]:
     """Return parent directory prefixes from deepest to shallowest (e.g. a/b/c -> a/b, a)."""
-    parts = [p for p in _normalize_rel(rel_path).split("/") if p]
+    parts = [p for p in normalize_rel(rel_path).split("/") if p]
     if len(parts) < 2:
         return ()
     return tuple("/".join(parts[:i]) for i in range(len(parts) - 1, 0, -1))
 
 
 def _resolve_atomic_folders(
-    atomic_folders: Mapping[str, _AtomicFolder],
+    atomic_folders: Mapping[str, AtomicFolder],
     config: OrganizeConfig,
     store_record: StoreRecord,
     bundle_known_prefixes: Mapping[str, Sequence[str]] | None = None,
@@ -241,7 +229,7 @@ def _resolve_atomic_folders(
 
     initial: list[_ResolvedAtomicFolder] = []
 
-    def to_review(folder: _AtomicFolder, rule: str, reason: str) -> _ResolvedAtomicFolder:
+    def to_review(folder: AtomicFolder, rule: str, reason: str) -> _ResolvedAtomicFolder:
         return _ResolvedAtomicFolder(
             folder=folder,
             target_root=f"{REVIEW_FOLDER}/{_strip_review_prefix(folder.folder_rel)}",
@@ -431,7 +419,7 @@ def _plan_atomic_file(
             reason="cloud-native doc",
         )
 
-    norm_src = _normalize_rel(src_path)
+    norm_src = normalize_rel(src_path)
     folder_rel = resolved_folder.folder.folder_rel
     internal_rel = norm_src[len(folder_rel) + 1 :]
     dst_path = f"{resolved_folder.target_root}/{internal_rel}"
@@ -458,10 +446,10 @@ def _plan_atomic_file(
 
 
 def _strip_review_prefix(rel_path: str) -> str:
-    parts = [p for p in _normalize_rel(rel_path).split("/") if p]
+    parts = [p for p in normalize_rel(rel_path).split("/") if p]
     while parts and parts[0] == REVIEW_FOLDER:
         parts.pop(0)
-    return "/".join(parts) if parts else _normalize_rel(rel_path)
+    return "/".join(parts) if parts else normalize_rel(rel_path)
 
 
 def _load_active_tags_by_key(
@@ -1053,17 +1041,9 @@ def _plan_sidecar(
     )
 
 
-def find_sidecar_ids(catalog: Catalog) -> set[int]:
-    """Ids of all Sidecars bound to a primary file, on every Store."""
-    found: set[int] = set()
-    for store in catalog.stores():
-        found |= _bind_sidecars(list(catalog.files(store.id)), {}).keys()
-    return found
-
-
 def _collect_bundle_known_prefixes(
     file_rows: Sequence[sqlite3.Row],
-    atomic_folders: Mapping[str, _AtomicFolder],
+    atomic_folders: Mapping[str, AtomicFolder],
     organize_store_id: int,
     idx: _ContentIndex,
     known_paths_ordered: Mapping[str, tuple[KnownPath, ...]],
@@ -1074,7 +1054,7 @@ def _collect_bundle_known_prefixes(
     for file_row in file_rows:
         if file_row["size"] <= 0:
             continue
-        owner = _find_owning_atomic_folder(file_row["rel_path"], atomic_folders)
+        owner = find_owning_atomic_folder(file_row["rel_path"], atomic_folders)
         if owner is None or owner.kind != "bundle":
             continue
         path_key = (organize_store_id, file_row["rel_path"])
@@ -1128,9 +1108,9 @@ def build_organize_plan(
     file_rows = [
         file_row
         for file_row in catalog.files(organize_store.id, present_only=True)
-        if not _is_excluded(file_row["rel_path"])
+        if not is_excluded(file_row["rel_path"])
     ]
-    atomic_folders = _detect_atomic_folders(
+    atomic_folders = detect_atomic_folders(
         [r["rel_path"] for r in file_rows], known_store_names
     )
     bundle_known_prefixes = _collect_bundle_known_prefixes(
@@ -1144,7 +1124,7 @@ def build_organize_plan(
     resolved_atomic = _resolve_atomic_folders(
         atomic_folders, config, organize_store, bundle_known_prefixes
     )
-    sidecar_bindings = _bind_sidecars(file_rows, atomic_folders)
+    sidecar_bindings = bind_sidecars(file_rows, atomic_folders)
     sidecars: dict[int, list[sqlite3.Row]] = defaultdict(list)
 
     raw_rows: list[OrganizeRow] = []
@@ -1155,7 +1135,7 @@ def build_organize_plan(
             continue
 
         src_path = file_row["rel_path"]
-        owner = _find_owning_atomic_folder(src_path, atomic_folders)
+        owner = find_owning_atomic_folder(src_path, atomic_folders)
         if owner is not None:
             raw_rows.append(
                 _plan_atomic_file(

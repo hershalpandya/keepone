@@ -391,12 +391,13 @@ class LocalDiskStore(Store):
     def carry_empty_dirs(
         self, src_dir: str, dst_dir: str, *, src_store: Store | None = None
     ) -> None:
-        self.require_writable("move")
+        self.require_writable("write")
         origin = self if src_store is None else src_store
         if not isinstance(origin, LocalDiskStore):
             return
         src = origin.contained_path(src_dir)
-        dst = self.contained_path(dst_dir)
+        if dst_dir:
+            self.contained_path(dst_dir)
 
         def _onerror(err: OSError) -> None:
             raise err
@@ -405,7 +406,10 @@ class LocalDiskStore(Store):
             dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
             for name in dirnames:
                 p = Path(dirpath) / name
-                (dst / p.relative_to(src)).mkdir(parents=True, exist_ok=True)
+                rel = p.relative_to(src).as_posix()
+                target_rel = f"{dst_dir}/{rel}" if dst_dir else rel
+                target = self.contained_path(target_rel)
+                target.mkdir(parents=True, exist_ok=True)
 
     def _remove_empty_tree(self, rel_dir: str) -> int:
         """Remove ``rel_dir`` when it holds nothing but directories."""

@@ -18,8 +18,11 @@ import posixpath
 import re
 import shutil
 import sqlite3
+import stat
+import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -34,7 +37,13 @@ from .stores.base import Store, UnsupportedOperation
 from .stores.cloud import RcloneCloudStore
 from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
-from .units import AtomicFolder, bind_sidecars, detect_atomic_folders, find_owning_atomic_folder
+from .units import (
+    AtomicFolder,
+    bind_sidecars,
+    detect_atomic_folders,
+    find_owning_atomic_folder,
+    is_excluded,
+)
 
 STATS = ["--stats", "1m", "--stats-one-line"]
 
@@ -124,8 +133,11 @@ def _is_taken(
     taken: set[str],
     *,
     dst_local: LocalDiskStore | None = None,
+    taken_ci: set[str] | None = None,
 ) -> bool:
     if cand in taken:
+        return True
+    if taken_ci is not None and _fold_path(cand) in taken_ci:
         return True
     if dst_local is not None:
         # A folder that cannot be read answers "no"; copying that one file then fails.
@@ -138,15 +150,16 @@ def _free_rel(
     taken: set[str],
     *,
     dst_local: LocalDiskStore | None = None,
+    taken_ci: set[str] | None = None,
 ) -> str:
-    if not _is_taken(rel, taken, dst_local=dst_local):
+    if not _is_taken(rel, taken, dst_local=dst_local, taken_ci=taken_ci):
         return rel
     head, name = posixpath.split(rel)
     stem, ext = posixpath.splitext(name)
     n = 2
     while True:
         cand = posixpath.join(head, f"{stem} ({n}){ext}")
-        if not _is_taken(cand, taken, dst_local=dst_local):
+        if not _is_taken(cand, taken, dst_local=dst_local, taken_ci=taken_ci):
             return cand
         n += 1
 
@@ -206,6 +219,91 @@ class RestoreResult:
         return not self.failed and self.verified + len(self.unverifiable) == self.files
 
 
+def _fold_path(rel_path: str) -> str:
+    return unicodedata.normalize("NFC", rel_path).casefold()
+
+
+def _is_case_insensitive_dir(root: Path) -> bool:
+    name = root.name
+    swapped = name.swapcase()
+    if swapped != name:
+        alt = root.parent / swapped
+        try:
+            return alt.exists() and os.path.samefile(root, alt)
+        except OSError:
+            pass
+    return sys.platform in ("darwin", "win32")
+
+
+def _check_unit_member(
+    row: sqlite3.Row,
+    dest: str,
+    label: str,
+    dst_by_path: Mapping[str, sqlite3.Row],
+    dst_dirs: set[str],
+    seen: set[int],
+    dst_local: LocalDiskStore | None,
+    *,
+    dst_case_insensitive: bool,
+    taken_ci: set[str],
+) -> str:
+    """Return ``'verified'``, ``'todo'``, or a collision reason for one whole-unit member."""
+    if dest in dst_dirs:
+        return f"{label} skipped: destination path {dest!r} is a directory on destination"
+    parts = dest.split("/")
+    for i in range(1, len(parts)):
+        anc = "/".join(parts[:i])
+        if anc in dst_by_path:
+            return f"{label} skipped: ancestor path {anc!r} is a file on destination"
+
+    target: Path | None = None
+    if dst_local is not None:
+        try:
+            target = dst_local.contained_path(dest)
+        except ValueError as err:
+            return f"{label} skipped: invalid destination path {dest!r} ({err})"
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            anc_path = dst_local.root_path / anc
+            try:
+                st = os.lstat(anc_path)
+            except FileNotFoundError:
+                break
+            except OSError as err:
+                return f"{label} skipped: cannot inspect ancestor {anc!r} ({err})"
+            if not stat.S_ISDIR(st.st_mode):
+                return f"{label} skipped: ancestor path {anc!r} is not a directory on destination"
+
+    size = row["size"]
+    dst_row = dst_by_path.get(dest)
+    if dst_row is not None and dst_row["id"] in seen:
+        if size == 0:
+            if dst_row["size"] == 0:
+                return "verified"
+            return (
+                f"{label} skipped: content mismatch "
+                f"at {dest!r} (empty file vs non-empty destination)"
+            )
+        if dst_row["size"] != size:
+            return (
+                f"{label} skipped: content mismatch "
+                f"at {dest!r} (size {size} vs {dst_row['size']})"
+            )
+        same = compare_hashes(row, dst_row)
+        if same is True:
+            return "verified"
+        if same is False:
+            return f"{label} skipped: content mismatch at {dest!r} (hash differs)"
+        return f"{label} skipped: unverifiable hash at {dest!r} (no shared hash type)"
+    if dst_row is not None:
+        return f"{label} skipped: unverified destination entry at {dest!r}"
+    if target is not None and os.path.lexists(target):
+        return f"{label} skipped: untracked local file at {dest!r}"
+    if dst_case_insensitive and _fold_path(dest) in taken_ci:
+        return f"{label} skipped: case-insensitive collision at {dest!r}"
+    return "todo"
+
+
 class Transfer:
     """Coordinate deduplicating consolidations and verified restores across stores."""
 
@@ -219,7 +317,7 @@ class Transfer:
         base: str,
         *,
         seen_since: float | None = None,
-    ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]], list[AtomicFolder]]:
+    ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]], list[tuple[AtomicFolder, bool]]]:
         """Two-pass consolidate planner: whole units first, then loose files."""
         src_store = _resolve_store(src)
         dst_store = _resolve_store(dst)
@@ -228,14 +326,26 @@ class Transfer:
             if isinstance(dst_store, LocalDiskStore) and dst_store.is_available()
             else None
         )
+        dst_case_insensitive = (
+            _is_case_insensitive_dir(dst_local.root_path) if dst_local is not None else False
+        )
         res = ConsolidateResult()
         members, uf = link_all(self.catalog)
         src_rows = list(self.catalog.files(src_store.id))
         dst_rows = list(self.catalog.files(dst_store.id))
         dst_by_path = {r["rel_path"]: r for r in dst_rows}
+        dst_dirs: set[str] = set()
+        for p in dst_by_path:
+            parts = p.split("/")
+            for i in range(1, len(parts)):
+                dst_dirs.add("/".join(parts[:i]))
         taken = set(dst_by_path)
+        taken_ci = {_fold_path(p) for p in taken} if dst_case_insensitive else set()
         seen = {r["id"] for r in dst_rows if seen_since is None or r["seen_at"] >= seen_since}
         seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
+        seen_paths_ci = (
+            {_fold_path(p) for p in seen_paths} if dst_case_insensitive else None
+        )
         dst_content = {uf.find(fid) for fid in members if fid in seen}
 
         # Map local source (store_id, device, inode) -> canonical Member(s) so hard-link
@@ -265,13 +375,14 @@ class Transfer:
             return None
 
         store_names = {s.name for s in self.catalog.stores()}
+        unit_src_rows = [r for r in src_rows if not is_excluded(r["rel_path"])]
         atomic_folders = detect_atomic_folders(
-            [r["rel_path"] for r in src_rows], store_names=store_names
+            [r["rel_path"] for r in unit_src_rows], store_names=store_names
         )
-        sidecar_bindings = bind_sidecars(src_rows, atomic_folders)
+        sidecar_bindings = bind_sidecars(unit_src_rows, atomic_folders)
         sidecar_unit_rows: dict[int, list[sqlite3.Row]] = {}
         sidecar_member_ids: set[int] = set()
-        for row in src_rows:
+        for row in unit_src_rows:
             parent_row = sidecar_bindings.get(row["id"])
             if parent_row is not None:
                 pid = parent_row["id"]
@@ -291,13 +402,21 @@ class Transfer:
                 loose_rows.append(row)
 
         todo: list[tuple[sqlite3.Row, str]] = []
-        carry_folders: list[AtomicFolder] = []
+        carry_folders: list[tuple[AtomicFolder, bool]] = []
 
-        def plan_whole_unit(label: str, rows: list[sqlite3.Row]) -> bool:
-            """Plan an Atomic Folder or Sidecar pair whole; return True if any member counts."""
+        def plan_whole_unit(label: str, rows: list[sqlite3.Row]) -> tuple[bool, bool]:
+            """Plan an Atomic Folder or Sidecar pair whole.
+
+            Returns ``(active, has_verified)`` where ``active`` is True when the unit had
+            no collisions and at least one verified or planned member, and ``has_verified``
+            is True when at least one member is already verified on ``dst``.
+            """
             unit_todo: list[tuple[sqlite3.Row, str]] = []
             unit_verified: list[sqlite3.Row] = []
+            unit_dests: list[str] = []
             collisions: list[tuple[str, str]] = []
+            unit_ci_dests: dict[str, str] = {}
+            unit_ci_dirs: dict[str, str] = {}
 
             for row in sorted(rows, key=lambda r: r["rel_path"]):
                 rel, size = row["rel_path"], row["size"]
@@ -308,73 +427,62 @@ class Transfer:
                     res.not_hashed += 1
                     continue
                 dest = _default_dest(base, rel)
-                dst_row = dst_by_path.get(dest)
-                if dst_row is not None and dst_row["id"] in seen:
-                    if size == 0:
-                        if dst_row["size"] == 0:
-                            unit_verified.append(row)
-                        else:
-                            collisions.append(
-                                (
-                                    dest,
-                                    f"{label} skipped: content mismatch "
-                                    f"at {dest!r} (empty file vs non-empty destination)",
-                                )
-                            )
-                    elif dst_row["size"] != size:
+                unit_dests.append(dest)
+                if dst_case_insensitive:
+                    folded = _fold_path(dest)
+                    other = unit_ci_dests.get(folded) or unit_ci_dirs.get(folded)
+                    if other is None:
+                        folded_parts = folded.split("/")
+                        for i in range(1, len(folded_parts)):
+                            anc_folded = "/".join(folded_parts[:i])
+                            if anc_folded in unit_ci_dests:
+                                other = unit_ci_dests[anc_folded]
+                                break
+                    if other is not None:
                         collisions.append(
                             (
                                 dest,
-                                f"{label} skipped: content mismatch "
-                                f"at {dest!r} (size {size} vs {dst_row['size']})",
+                                f"{label} skipped: case-insensitive collision "
+                                f"at {dest!r} (conflicts with {other!r})",
                             )
                         )
-                    else:
-                        same = compare_hashes(row, dst_row)
-                        if same is True:
-                            unit_verified.append(row)
-                        elif same is False:
-                            collisions.append(
-                                (
-                                    dest,
-                                    f"{label} skipped: content mismatch "
-                                    f"at {dest!r} (hash differs)",
-                                )
-                            )
-                        else:
-                            collisions.append(
-                                (
-                                    dest,
-                                    f"{label} skipped: unverifiable hash "
-                                    f"at {dest!r} (no shared hash type)",
-                                )
-                            )
-                elif dst_row is not None:
-                    collisions.append(
-                        (
-                            dest,
-                            f"{label} skipped: unverified destination "
-                            f"entry at {dest!r}",
-                        )
-                    )
-                elif dst_local is not None and os.path.lexists(dst_local.abspath(dest)):
-                    collisions.append(
-                        (
-                            dest,
-                            f"{label} skipped: untracked local file "
-                            f"at {dest!r}",
-                        )
-                    )
-                else:
+                        continue
+                    unit_ci_dests[folded] = dest
+                    folded_parts = folded.split("/")
+                    for i in range(1, len(folded_parts)):
+                        unit_ci_dirs.setdefault("/".join(folded_parts[:i]), dest)
+                outcome = _check_unit_member(
+                    row,
+                    dest,
+                    label,
+                    dst_by_path,
+                    dst_dirs,
+                    seen,
+                    dst_local,
+                    dst_case_insensitive=dst_case_insensitive,
+                    taken_ci=taken_ci,
+                )
+                if outcome == "verified":
+                    unit_verified.append(row)
+                elif outcome == "todo":
                     unit_todo.append((row, dest))
+                else:
+                    collisions.append((dest, outcome))
 
             res.already_present += len(unit_verified)
             if collisions:
+                # Reserve colliding unit member paths in `taken` so Pass 2 loose files
+                # cannot rename onto a skipped member's path (e.g. next to a stale Sidecar).
+                taken.update(unit_dests)
+                if dst_case_insensitive:
+                    taken_ci.update(_fold_path(d) for d in unit_dests)
                 res.failed.extend(collisions)
-                return False
+                return False, False
 
             for row, dest in unit_todo:
                 taken.add(dest)
+                if dst_case_insensitive:
+                    taken_ci.add(_fold_path(dest))
                 todo.append((row, dest))
                 res.planned.append((row["rel_path"], dest))
                 res.bytes += row["size"]
@@ -383,12 +491,15 @@ class Transfer:
                     cg = content_group_id(row)
                     if cg is not None:
                         dst_content.add(cg)
-            return bool(unit_todo or unit_verified)
+            return bool(unit_todo or unit_verified), bool(unit_verified)
 
         # Pass 1: Whole units (Atomic Folders, then Sidecar pairs) in deterministic order.
         for folder_rel in sorted(folder_rows):
-            if plan_whole_unit(f"Atomic Folder {folder_rel!r}", folder_rows[folder_rel]):
-                carry_folders.append(atomic_folders[folder_rel])
+            active, has_verified = plan_whole_unit(
+                f"Atomic Folder {folder_rel!r}", folder_rows[folder_rel]
+            )
+            if active:
+                carry_folders.append((atomic_folders[folder_rel], has_verified))
 
         for primary_id in sorted(
             sidecar_unit_rows, key=lambda pid: sidecar_unit_rows[pid][0]["rel_path"]
@@ -397,6 +508,7 @@ class Transfer:
             plan_whole_unit(f"Sidecar pair {primary_rel!r}", sidecar_unit_rows[primary_id])
 
         # Pass 2: Loose files (deduplicated against destination + non-colliding whole units).
+        pass2_taken_ci = taken_ci if dst_case_insensitive else None
         for row in loose_rows:
             rel, size = row["rel_path"], row["size"]
             if size < 0:
@@ -404,10 +516,14 @@ class Transfer:
                 continue
             if size == 0:
                 default_dest = _default_dest(base, rel)
-                if _is_taken(default_dest, seen_paths, dst_local=dst_local):
+                if _is_taken(
+                    default_dest, seen_paths, dst_local=dst_local, taken_ci=seen_paths_ci
+                ):
                     res.already_present += 1
                     continue
-                dest = default_dest
+                dest = _free_rel(
+                    default_dest, taken, dst_local=dst_local, taken_ci=pass2_taken_ci
+                )
             elif not any(row[c] for c in HASH_COLUMNS):
                 res.not_hashed += 1
                 continue
@@ -420,8 +536,12 @@ class Transfer:
                     res.already_present += 1
                     continue
                 dst_content.add(content)
-                dest = _free_rel(_default_dest(base, rel), taken, dst_local=dst_local)
+                dest = _free_rel(
+                    _default_dest(base, rel), taken, dst_local=dst_local, taken_ci=pass2_taken_ci
+                )
             taken.add(dest)
+            if dst_case_insensitive:
+                taken_ci.add(_fold_path(dest))
             todo.append((row, dest))
             res.planned.append((rel, dest))
             res.bytes += size
@@ -533,11 +653,15 @@ class Transfer:
         src_store: LocalDiskStore,
         dst_store: LocalDiskStore,
         base: str,
-        folders: list[AtomicFolder],
+        folders: list[tuple[AtomicFolder, bool]],
         res: ConsolidateResult,
     ) -> None:
-        for folder in folders:
+        verified_set = set(res.verified)
+        for folder, has_verified in folders:
             dst_folder = _default_dest(base, folder.folder_rel)
+            prefix = f"{dst_folder}/"
+            if not has_verified and not any(v.startswith(prefix) for v in verified_set):
+                continue
             try:
                 dst_store.carry_empty_dirs(folder.folder_rel, dst_folder, src_store=src_store)
             except (OSError, ValueError) as e:

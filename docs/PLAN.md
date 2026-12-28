@@ -38,13 +38,13 @@ smoke test below comes before any real data.
 | **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
 | **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
 | **Slice 2.2: Whole projects everywhere** | ✅ Shipped (#49, #50, #51, #52, #53) | Copies **Atomic Folders** and **Sidecar** pairs whole in `consolidate`, refuses colliding `name (2).ext` renames inside them, carries empty directories on `local -> local`, and protects them (plus hard-link aliases) in `plan`, `apply`, and cloud delete lists via shared `units.py` ([ADR-0007](adr/0007-whole-unit-protection.md)) |
-| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs (`Size: -1`), timestamp truncation, two Drive files with the same name in one folder. Fewer rclone calls per moved file and faster cloud tests |
+| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs (`Size: -1`), 0-byte file hashes, `check --download --combined`, timestamp truncation, two Drive files with the same name in one folder. Carry empty directories inside **Atomic Folders** on cloud consolidation. Fewer rclone calls per moved file and faster cloud tests |
 | **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
-| **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason` |
-| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, and extract a shared `content_index` module |
+| **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason`, and extract a shared `partition_store_units` helper in `units.py` |
+| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, extract a shared `content_index` module, and move `transfer.py`'s content-group lookup / `ConsolidatePlan` into `matching.py` |
 
 Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). Change lists:
-[Slices 0–2](audits/2026-12-hardening.md), [Slice 2.1](audits/2026-12-slice-2-1.md).
+[Slices 0–2](audits/2026-12-hardening.md), [Slice 2.1](audits/2026-12-slice-2-1.md), [Slice 2.2](audits/2026-12-slice-2-2.md).
 
 ### Known gaps, not in a slice yet
 * **Photos with only a folder year go to `_Review/`**, because the default `photo` template
@@ -292,13 +292,17 @@ What `consolidate` does to a cloud Master:
 
 1. It re-lists the Master (or re-scans a Master on a drive) and re-scans a source drive, so the
    decisions use fresh data. A file it could not see on the Master does not count as copied.
-2. It uploads only content the Master does not already have. "Same content"
-   is decided by fingerprints, never by names, so a photo already uploaded
+2. For loose files, it uploads only content the Master does not already have ("same content"
+   is decided by fingerprints, never by names, so a loose photo already uploaded
    from the SSD is skipped when it is found again on the HDD under another
-   name. The upload keeps the folder layout as
+   name). **Atomic Folders** and **Sidecar** pairs are copied whole even when
+   member bytes exist elsewhere in the Master ([ADR-0007](adr/0007-whole-unit-protection.md);
+   details in [USAGE.md §3](USAGE.md#3-consolidate-into-the-master-and-verify)). The upload keeps the folder layout as
    `<Master>/<Store name>/<original path>`.
-3. It **never overwrites**. If a different file already has that name, the
-   new file is uploaded as `name (2).ext`.
+3. It **never overwrites**. For loose files, if a different file already has that name, the
+   new file is uploaded as `name (2).ext`. Inside an **Atomic Folder** or **Sidecar** pair,
+   any destination collision skips the entire colliding unit and reports it as failed rather
+   than renaming to `name (2).ext` ([ADR-0007](adr/0007-whole-unit-protection.md)).
 4. It re-lists the Master and checks that every upload has the right size
    and fingerprints. OneDrive → Google copies share no fingerprint type, so
    rclone streams both copies and compares the bytes (`rclone check

@@ -1,7 +1,8 @@
 """Shared detection of Atomic Folders and Sidecar pairs across KeepOne.
 
 Pure standard-library helpers (plus ``.catalog`` and ``.stores.base``) used by
-both the organiser and cleanup (``plan``, ``apply``, ``export_cloud_deletes``)
+consolidation (``transfer.py``), cleanup (``plan``, ``apply``,
+``export_cloud_deletes``), the organiser (``organize.py``), and ``tags_auto.py``
 so every file belongs to at most one unit (Atomic Folder > Sidecar pairing).
 """
 
@@ -46,7 +47,6 @@ CODE_SUFFIX_MARKERS: tuple[str, ...] = (".sln", ".xcodeproj")
 CODE_DIR_EXACT_MARKERS: frozenset[str] = frozenset({".git"})
 CODE_DIR_SUFFIX_MARKERS: tuple[str, ...] = (".xcodeproj",)
 
-_REASON_ATOMIC_PREFIX = "Atomic Folder ("
 _REASON_SIDECAR = "Sidecar: stays with its photo or video"
 _REASON_SIDECAR_PRIMARY = "Sidecar primary: has bound Sidecar"
 
@@ -64,10 +64,10 @@ class AtomicFolder:
 
 
 def normalize_rel(rel_path: str) -> str:
-    return rel_path.replace("\\", "/").strip("/")
+    return rel_path.strip("/")
 
 
-def _is_excluded(rel_path: str) -> bool:
+def is_excluded(rel_path: str) -> bool:
     norm = normalize_rel(rel_path)
     return not norm or is_protected_path(norm)
 
@@ -109,11 +109,11 @@ def detect_atomic_folders(
 
     for raw in rel_paths:
         norm = normalize_rel(raw)
-        if not norm or _is_excluded(norm):
+        if not norm or is_excluded(norm):
             continue
         parts = norm.split("/")
-        if len(parts) < 2:
-            # Files directly at Store root cannot mark a non-empty Atomic Folder.
+        if len(parts) < 2 or any(p in ("", ".", "..") for p in parts):
+            # Files directly at Store root or malformed traversal paths cannot mark an Atomic Folder.
             continue
 
         # Check ancestor directory segments (.git/, *.xcodeproj/) with a non-empty parent.
@@ -123,6 +123,8 @@ def detect_atomic_folders(
                 seg.endswith(suf) for suf in CODE_DIR_SUFFIX_MARKERS
             ):
                 folder_rel = "/".join(parts[:i])
+                if folder_rel in containers:
+                    continue
                 marker_rel = "/".join(parts[: i + 1])
                 record(folder_rel, "code", seg, marker_rel)
 
@@ -193,7 +195,7 @@ def bind_sidecars(
         by_stem: dict[str, sqlite3.Row] = {}
 
         for row in ordered:
-            name = PurePosixPath(row["rel_path"]).name
+            name = PurePosixPath(normalize_rel(row["rel_path"])).name
             p = PurePosixPath(name)
             if p.suffix.casefold() in PRIMARY_SIDECAR_EXTS:
                 by_full_name.setdefault(name.casefold(), row)
@@ -203,7 +205,7 @@ def bind_sidecars(
             continue
 
         for row in ordered:
-            name = PurePosixPath(row["rel_path"]).name
+            name = PurePosixPath(normalize_rel(row["rel_path"])).name
             suffix = PurePosixPath(name).suffix
             if suffix.casefold() != ".xmp":
                 continue
@@ -217,36 +219,29 @@ def bind_sidecars(
     return bindings
 
 
-def _reason_rank(reason: str) -> int:
-    if reason.startswith(_REASON_ATOMIC_PREFIX):
-        return _RANK_ATOMIC
-    if reason == _REASON_SIDECAR:
-        return _RANK_SIDECAR
-    if reason == _REASON_SIDECAR_PRIMARY:
-        return _RANK_SIDECAR_PRIMARY
-    return 0
+@dataclass(frozen=True)
+class _ProtectionEntry:
+    rank: int
+    reason: str
 
 
-def _pick_best(reasons: Sequence[str | None]) -> str | None:
-    best: str | None = None
-    best_rank = 0
-    for reason in reasons:
-        if reason is None:
+def _pick_best(entries: Sequence[_ProtectionEntry | None]) -> str | None:
+    best: _ProtectionEntry | None = None
+    for entry in entries:
+        if entry is None:
             continue
-        rank = _reason_rank(reason)
-        if best is None or rank > best_rank:
-            best = reason
-            best_rank = rank
-    return best
+        if best is None or entry.rank > best.rank:
+            best = entry
+    return best.reason if best is not None else None
 
 
 @dataclass(frozen=True)
 class UnitProtection:
     """Whole-unit keep/skip reasons indexed by file id, normalized path, and inode."""
 
-    by_file_id: dict[int, str]
-    by_path: dict[tuple[int, str], str]
-    by_inode: dict[tuple[int, int, int], str]
+    _by_file_id: dict[int, _ProtectionEntry]
+    _by_path: dict[tuple[int, str], _ProtectionEntry]
+    _by_inode: dict[tuple[int, int, int], _ProtectionEntry]
 
     def reason_for_member(
         self,
@@ -255,21 +250,21 @@ class UnitProtection:
         rel_path: str,
         aliases: Sequence[str] = (),
     ) -> str | None:
-        candidates: list[str | None] = [
-            self.by_file_id.get(file_id),
-            self.by_path.get((store_id, normalize_rel(rel_path))),
+        candidates: list[_ProtectionEntry | None] = [
+            self._by_file_id.get(file_id),
+            self._by_path.get((store_id, normalize_rel(rel_path))),
         ]
         for alias in aliases:
-            candidates.append(self.by_path.get((store_id, normalize_rel(alias))))
+            candidates.append(self._by_path.get((store_id, normalize_rel(alias))))
         return _pick_best(candidates)
 
     def reason_for_row(self, row: sqlite3.Row, *, is_local: bool) -> str | None:
-        candidates: list[str | None] = [
-            self.by_file_id.get(row["id"]),
-            self.by_path.get((row["store_id"], normalize_rel(row["rel_path"]))),
+        candidates: list[_ProtectionEntry | None] = [
+            self._by_file_id.get(row["id"]),
+            self._by_path.get((row["store_id"], normalize_rel(row["rel_path"]))),
         ]
         if is_local and row["device"] is not None and row["inode"] is not None:
-            candidates.append(self.by_inode.get((row["store_id"], row["device"], row["inode"])))
+            candidates.append(self._by_inode.get((row["store_id"], row["device"], row["inode"])))
         return _pick_best(candidates)
 
 
@@ -277,16 +272,15 @@ def build_unit_protection(catalog: Catalog) -> UnitProtection:
     """Index all files belonging to an Atomic Folder or Sidecar pair across every Store."""
     stores = catalog.stores()
     store_names = {s.name for s in stores}
-    by_file_id: dict[int, str] = {}
-    by_path: dict[tuple[int, str], str] = {}
-    by_inode: dict[tuple[int, int, int], str] = {}
-    by_inode_rank: dict[tuple[int, int, int], int] = {}
+    by_file_id: dict[int, _ProtectionEntry] = {}
+    by_path: dict[tuple[int, str], _ProtectionEntry] = {}
+    by_inode: dict[tuple[int, int, int], _ProtectionEntry] = {}
 
     for store in stores:
         rows = [
             row
             for row in catalog.files(store.id)
-            if not _is_excluded(row["rel_path"])
+            if not is_excluded(row["rel_path"])
         ]
         atomic_folders = detect_atomic_folders(
             [row["rel_path"] for row in rows], store_names=store_names
@@ -301,23 +295,41 @@ def build_unit_protection(catalog: Catalog) -> UnitProtection:
 
             owner = find_owning_atomic_folder(rel_path, atomic_folders)
             if owner is not None:
-                rank = _RANK_ATOMIC
-                reason = f"Atomic Folder ({owner.folder_rel}, {owner.kind}: {owner.marker})"
+                entry = _ProtectionEntry(
+                    _RANK_ATOMIC,
+                    f"Atomic Folder ({owner.folder_rel}, {owner.kind}: {owner.marker})",
+                )
             elif file_id in sidecar_bindings:
-                rank = _RANK_SIDECAR
-                reason = _REASON_SIDECAR
+                entry = _ProtectionEntry(_RANK_SIDECAR, _REASON_SIDECAR)
             elif file_id in primary_ids:
-                rank = _RANK_SIDECAR_PRIMARY
-                reason = _REASON_SIDECAR_PRIMARY
+                entry = _ProtectionEntry(_RANK_SIDECAR_PRIMARY, _REASON_SIDECAR_PRIMARY)
             else:
                 continue
 
-            by_file_id[file_id] = reason
-            by_path[(store.id, norm)] = reason
+            by_file_id[file_id] = entry
+            by_path[(store.id, norm)] = entry
             if store.is_local and row["device"] is not None and row["inode"] is not None:
                 inode_key = (store.id, row["device"], row["inode"])
-                if rank > by_inode_rank.get(inode_key, 0):
-                    by_inode_rank[inode_key] = rank
-                    by_inode[inode_key] = reason
+                prev = by_inode.get(inode_key)
+                if prev is None or entry.rank > prev.rank:
+                    by_inode[inode_key] = entry
 
-    return UnitProtection(by_file_id=by_file_id, by_path=by_path, by_inode=by_inode)
+        # Propagate local inode protection to every present row sharing that inode
+        # (including unhashed hard-link aliases that matching._load_members omits).
+        if store.is_local:
+            for row in rows:
+                if row["device"] is None or row["inode"] is None:
+                    continue
+                inode_entry = by_inode.get((store.id, row["device"], row["inode"]))
+                if inode_entry is None:
+                    continue
+                file_id = row["id"]
+                existing_id = by_file_id.get(file_id)
+                if existing_id is None or inode_entry.rank > existing_id.rank:
+                    by_file_id[file_id] = inode_entry
+                path_key = (store.id, normalize_rel(row["rel_path"]))
+                existing_path = by_path.get(path_key)
+                if existing_path is None or inode_entry.rank > existing_path.rank:
+                    by_path[path_key] = inode_entry
+
+    return UnitProtection(_by_file_id=by_file_id, _by_path=by_path, _by_inode=by_inode)

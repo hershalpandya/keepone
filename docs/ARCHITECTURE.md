@@ -70,7 +70,7 @@ flowchart TB
     CLOUD --> RC
     Stores --> SCAN --> CAT --> MATCH
     MATCH --> REPORT & PLAN & XFER & TAGS
-    UNITS --> PLAN & EXEC & XFER & ORG & CLI
+    UNITS --> PLAN & EXEC & XFER & ORG & CLI & TAGS
     PLAN --> HUMAN --> EXEC --> Stores
     RULES --> TAGS & ORG
     TAGS --> ORG --> HUMAN --> OEXEC -->|"Store.move()"| Stores

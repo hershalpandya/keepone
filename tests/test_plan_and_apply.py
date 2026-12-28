@@ -591,3 +591,125 @@ def test_cli_plan_wires_whole_unit_protection(catalog, tmp_path):
     by_store = {r["store"]: r for r in rows}
     assert by_store["dup"]["action"] == "keep"
     assert "Atomic Folder (repo, code: pyproject.toml)" in by_store["dup"]["reason"]
+
+
+def test_plan_ignores_dir_code_markers_directly_in_store_containers(catalog, tmp_path):
+    # A1/B3: stray .git/ or *.xcodeproj/ directly inside <store_name>/ or _Review/<store_name>/
+    # must NOT turn the entire container into an Atomic Folder.
+    keep_root, dup_root = tmp_path / "keep", tmp_path / "dup"
+    payload = b"loose photo bytes inside consolidated store container\n"
+    write(keep_root, "photo.jpg", payload)
+    write(dup_root, "ssd/.git/config", b"[core]\n")
+    write(dup_root, "ssd/photo.jpg", payload)
+    write(dup_root, "_Review/ssd/App.xcodeproj/project.pbxproj", b"// xcode\n")
+    write(dup_root, "_Review/ssd/photo.jpg", payload)
+
+    catalog.add_store("ssd", str(tmp_path / "ssd_other"), provider="ssd", priority=10)
+    keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    for s in (keep, dup):
+        scan_store(catalog, s)
+    for s in (keep, dup):
+        hash_store(catalog, s, all_files=True)
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    by_path = {r["path"]: r for r in rows if r["store"] == "dup"}
+    assert by_path["ssd/photo.jpg"]["action"] == "quarantine"
+    assert by_path["_Review/ssd/photo.jpg"]["action"] == "quarantine"
+
+
+def test_plan_protects_unhashed_hardlink_alias_in_atomic_folder(catalog, tmp_path):
+    # A2/S4/B2: hashed loose file hard-linked to an unhashed file inside an Atomic Folder
+    # must be protected by plan (matching apply).
+    keep_root, dup_root = tmp_path / "keep", tmp_path / "dup"
+    payload = b"shared bytes hardlinked into unhashed project\n"
+    write(keep_root, "file.bin", payload)
+    loose = write(dup_root, "A_loose/file.bin", payload)
+    write(dup_root, "Z_proj/pyproject.toml", b"[project]\n")
+
+    keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    for s in (keep, dup):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    # Create hard link inside Z_proj and scan WITHOUT re-hashing.
+    os.link(loose, dup_root / "Z_proj/file.bin")
+    scan_store(catalog, dup)
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    dup_rows = [r for r in rows if r["store"] == "dup"]
+    assert len(dup_rows) == 1
+    assert dup_rows[0]["path"] == "A_loose/file.bin"
+    assert dup_rows[0]["action"] == "keep"
+    assert "Atomic Folder (Z_proj, code: pyproject.toml)" in dup_rows[0]["reason"]
+
+
+def test_plan_posix_backslash_filename_does_not_spoof_atomic_folder(catalog, tmp_path):
+    # S5: a literal backslash in a POSIX filename must not be split into a directory marker.
+    keep_root, dup_root = tmp_path / "keep", tmp_path / "dup"
+    payload = b"unrelated file in unrelated dir\n"
+    write(keep_root, "f.txt", payload)
+    write(dup_root, r"unrelated\pyproject.toml", b"[project]\n")
+    write(dup_root, "unrelated/f.txt", payload)
+
+    keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    for s in (keep, dup):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    dup_rows = [r for r in rows if r["store"] == "dup" and r["path"] == "unrelated/f.txt"]
+    assert len(dup_rows) == 1
+    assert dup_rows[0]["action"] == "quarantine"
+
+
+def test_unit_protection_excludes_quarantine_and_ranks_atomic_over_sidecar(catalog, tmp_path):
+    # T6: Sidecar pair inside .keepone-quarantine (and a loose hard-link alias) must be ignored.
+    # T7: Single inode hard-linked into both a Sidecar primary and an Atomic Folder gets Atomic rank.
+    keep_root, dup_root = tmp_path / "keep", tmp_path / "dup"
+    q_photo_bytes = b"quarantined-photo-bytes"
+    rank_photo_bytes = b"ranked-photo-bytes"
+    write(keep_root, "q.jpg", q_photo_bytes)
+    write(keep_root, "r.jpg", rank_photo_bytes)
+
+    loose_q = write(dup_root, "loose/q.jpg", q_photo_bytes)
+    (dup_root / QUARANTINE_DIR / "run-1").mkdir(parents=True)
+    os.link(loose_q, dup_root / QUARANTINE_DIR / "run-1/q.jpg")
+    write(dup_root, f"{QUARANTINE_DIR}/run-1/q.jpg.xmp", b"<xmp/>")
+
+    loose_r = write(dup_root, "a_loose/r.jpg", rank_photo_bytes)
+    (dup_root / "album").mkdir(parents=True)
+    os.link(loose_r, dup_root / "album/r.jpg")
+    write(dup_root, "album/r.jpg.xmp", b"<xmp/>")
+    write(dup_root, "z_proj/pyproject.toml", b"[project]\n")
+    os.link(loose_r, dup_root / "z_proj/r.jpg")
+
+    keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    for s in (keep, dup):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    # Inject quarantined Sidecar rows directly into catalog to simulate pre-existing quarantine rows.
+    st_q = os.stat(dup_root / QUARANTINE_DIR / "run-1/q.jpg")
+    with catalog.db:
+        catalog.upsert_file(
+            dup.id,
+            f"{QUARANTINE_DIR}/run-1/q.jpg",
+            len(q_photo_bytes),
+            100.0,
+            device=st_q.st_dev,
+            inode=st_q.st_ino,
+        )
+        catalog.upsert_file(dup.id, f"{QUARANTINE_DIR}/run-1/q.jpg.xmp", 6, 100.0)
+
+    prot = build_unit_protection(catalog)
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=prot)
+    by_path = {r["path"]: r for r in rows if r["store"] == "dup"}
+    # T6: loose/q.jpg is NOT protected by the quarantined Sidecar pair.
+    assert by_path["loose/q.jpg"]["action"] == "quarantine"
+    # T7: a_loose/r.jpg gets the higher-rank Atomic Folder reason over Sidecar primary.
+    assert by_path["a_loose/r.jpg"]["action"] == "keep"
+    assert by_path["a_loose/r.jpg"]["reason"].startswith("Atomic Folder (z_proj,")
