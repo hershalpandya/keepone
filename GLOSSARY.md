@@ -28,6 +28,10 @@ _Avoid_: Trash, recycle bin, delete staging
 The canonical content identifier for a file across **Stores** (`sha256` preferred, falling back to `md5`, `sha1`, or `quickxor` for cloud-only files, and automatically promoted when linked).
 _Avoid_: Content hash, file ID, key
 
+**Known Path**:
+A `(Store, rel_path)` where a **Content Key** was ever observed, kept in the **Catalog** after the file is moved, consolidated, or its original **Store** is wiped.
+_Avoid_: Path history, original path, old path, provenance
+
 **Tag**:
 A `facet:value` label attached to a **Content Key** (such as `person:Mom` or `school:UCLA`) with a recorded origin (`auto`, `rule`, or `manual`) so a file lives in one folder in the **Library** but is searchable in many ways.
 _Avoid_: Label, keyword, metadata
