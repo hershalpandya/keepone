@@ -285,17 +285,17 @@ def test_tags_auto_cli_end_to_end(drives, tmp_path, capsys):
     assert run("tags", "show", "ssd:misc/blob.xyz") == 0
     assert "kind:other (auto)" in capsys.readouterr().out
 
-    # Removing a copy from hdd prunes stale found-on:hdd on another shared file
+    # Removing a copy from hdd preserves found-on:hdd via Known Paths
     (drives["hdd"] / "old" / "song (1).mp3").unlink()
     assert run("scan", "hdd") == 0
     capsys.readouterr()
     assert run("tags", "auto") == 0
     out = capsys.readouterr().out
-    assert "pruned 1" in out
+    assert "wrote 0, pruned 0" in out
     assert run("tags", "show", "ssd:Music/song.mp3") == 0
     out = capsys.readouterr().out
     assert "found-on:ssd (auto)" in out
-    assert "found-on:hdd" not in out
+    assert "found-on:hdd (auto)" in out
 
 
 def test_find_where_and_summary_cli_end_to_end(drives, tmp_path, capsys):
@@ -584,3 +584,147 @@ def test_tags_suggest_cli_stdout_out_and_force(tmp_path, capsys):
 
     assert run("tags", "suggest", "--out", str(dest), "--force") == 0
     assert "Wrote 2 suggested rule(s)" in capsys.readouterr().out
+
+
+def test_tags_auto_cli_post_organize_apply_preserves_placement_memory(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+    rules = tmp_path / "rules.toml"
+    rules.write_text(
+        """
+[layout]
+photo = "Library/{kind}"
+
+[tags.project]
+Apollo = ["apollo"]
+""",
+        encoding="utf-8",
+    )
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    # File lives under Apollo/ with dated folder (no matching token or date in organized destination)
+    write(master, "Apollo/2020/2020-05 Notes/pic.jpg", b"apollo pic", 1_700_000_000)
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto", "--rules", str(rules)) == 0
+    assert run("organize", "plan", "--store", "master", "--rules", str(rules), "--out", str(plan_csv)) == 0
+    assert run("organize", "apply", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    # Re-run tags auto after organize moved the file out of Apollo/2020/2020-05 Notes/
+    assert run("tags", "auto", "--rules", str(rules)) == 0
+    capsys.readouterr()
+
+    assert run("tags", "show", "master:Library/photo/pic.jpg") == 0
+    out = capsys.readouterr().out
+    assert "project:Apollo (rule)" in out
+    assert "kind:photo (auto)" in out
+    assert "year:2020 (auto)" in out
+    assert "month:05 (auto)" in out
+    assert "found-on:master (auto)" in out
+
+
+def test_tags_auto_cli_wipe_and_rescan_preserves_memory(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    ssd = tmp_path / "ssd"
+    master = tmp_path / "master"
+    rules = tmp_path / "rules.toml"
+    rules.write_text('[tags.project]\nApollo = ["apollo"]\n', encoding="utf-8")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    shared_bytes = b"shared mission document" * 10
+    new_bytes = b"completely different replacement file" * 10
+    # ssd copy has older mtime (2018-03-15) and matching folder "Apollo/"
+    older_mtime = 1_521_072_000  # 2018-03-15 UTC
+    newer_mtime = 1_735_689_600  # 2025-01-01 UTC
+    write(ssd, "Apollo/notes.txt", shared_bytes, older_mtime)
+    write(master, "Library/notes.txt", shared_bytes, newer_mtime)
+
+    assert run("add-store", "ssd", str(ssd), "--provider", "ssd", "--priority", "20") == 0
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "ssd") == 0
+    assert run("hash", "ssd", "--all") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto", "--rules", str(rules)) == 0
+    capsys.readouterr()
+
+    # Wipe ssd and refill the exact same rel_path with different bytes
+    write(ssd, "Apollo/notes.txt", new_bytes, newer_mtime)
+    assert run("scan", "ssd") == 0
+    assert run("hash", "ssd", "--all") == 0
+    assert run("tags", "auto", "--rules", str(rules)) == 0
+    capsys.readouterr()
+
+    assert run("tags", "show", "master:Library/notes.txt") == 0
+    out = capsys.readouterr().out
+    assert "project:Apollo (rule)" in out
+    assert "found-on:ssd (auto)" in out
+    assert "found-on:master (auto)" in out
+    assert "year:2018 (auto)" in out
+    assert "month:03 (auto)" in out
+
+
+def test_tags_auto_cli_undo_does_not_poison_known_paths(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+    bad_rules = tmp_path / "bad_rules.toml"
+    fixed_rules = tmp_path / "fixed_rules.toml"
+
+    # Mistaken layout rule sends the file into "SecretBucket/2019/..."
+    bad_rules.write_text(
+        """
+[layout]
+photo = "SecretBucket/2019"
+
+[tags.flag]
+Oops = ["secretbucket"]
+""",
+        encoding="utf-8",
+    )
+    fixed_rules.write_text(
+        """
+[layout]
+photo = "Library/{kind}"
+
+[tags.flag]
+Oops = ["secretbucket"]
+""",
+        encoding="utf-8",
+    )
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    # File lives at neutral path with 2024 mtime
+    write(master, "Inbox/memo.jpg", b"plain memo", 1_714_521_600)  # 2024-05-01 UTC
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto", "--rules", str(bad_rules)) == 0
+    assert run("organize", "plan", "--store", "master", "--rules", str(bad_rules), "--out", str(plan_csv)) == 0
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr().out
+    assert (master / "SecretBucket" / "2019" / "memo.jpg").exists()
+    run_id = [line.split("Run id: ")[1].split()[0] for line in apply_out.splitlines() if "Run id: " in line][0]
+
+    # Undo the mistaken organize run, switch to fixed_rules, re-run tags auto
+    assert run("organize", "undo", run_id) == 0
+    assert run("tags", "auto", "--rules", str(fixed_rules)) == 0
+    capsys.readouterr()
+
+    assert run("tags", "show", "master:Inbox/memo.jpg") == 0
+    out = capsys.readouterr().out
+    assert "flag:Oops" not in out
+    assert "year:2019" not in out
+    assert "year:2024 (auto)" in out
+    assert "month:05 (auto)" in out

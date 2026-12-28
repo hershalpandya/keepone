@@ -15,9 +15,14 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 
-from .catalog import Catalog
+from .catalog import Catalog, KnownPath
 from .matching import Member
-from .tags import SINGLE_VALUED_FACETS, _build_content_index, reconcile_keys
+from .tags import (
+    SINGLE_VALUED_FACETS,
+    _build_content_index,
+    known_paths_by_key,
+    reconcile_keys,
+)
 from .tags_rules import default_rules_path, load_rules
 
 _MIN_YEAR = 1970
@@ -142,6 +147,12 @@ def _iter_member_paths(members: Sequence[Member]) -> list[str]:
     return paths
 
 
+def _union_paths(members: Sequence[Member], known_paths: Sequence[KnownPath]) -> list[str]:
+    paths = _iter_member_paths(members)
+    paths.extend(kp.rel_path for kp in known_paths)
+    return list(dict.fromkeys(paths))
+
+
 def _extract_filename_date(name: str, max_year: int) -> tuple[int, int, int] | None:
     best: tuple[int, int, int] | None = None
     full_spans: list[tuple[int, int]] = []
@@ -198,19 +209,22 @@ def _extract_folder_date(rel_path: str, max_year: int) -> tuple[int, int | None]
 
 
 def extract_date(
-    members: Sequence[Member], *, current_year: int | None = None
+    members: Sequence[Member],
+    *,
+    current_year: int | None = None,
+    known_paths: Sequence[KnownPath] = (),
 ) -> tuple[str | None, str | None]:
-    """Derive ``(year, month)`` across copies using strict 3-tier precedence.
+    """Derive ``(year, month)`` across copies and Known Paths using strict 3-tier precedence.
 
     1. Filename date (``YYYY[-_.]MM[-_.]DD``, ``YYYYMMDD``, or ``YYYY[-_.]MM``)
     2. Innermost non-backup folder: ``YYYY/YYYY-MM``, else a 4-digit year (no month guessed)
-    3. Oldest UTC ``mtime`` across copies
+    3. Oldest UTC ``mtime`` across copies and Known Paths
 
     Oldest valid date wins ties within the same tier.
     """
     ref_year = current_year if current_year is not None else datetime.now(UTC).year
     max_year = ref_year + 1
-    paths = _iter_member_paths(members)
+    paths = _union_paths(members, known_paths)
 
     # Tier 1: filename date
     best_t1: tuple[int, int, int] | None = None
@@ -227,8 +241,9 @@ def extract_date(
         year, month = min(folder_dates, key=lambda d: (d[0], d[1] is None, d[1] or 0))
         return f"{year:04d}", f"{month:02d}" if month is not None else None
 
-    # Tier 3: oldest UTC mtime across copies
+    # Tier 3: oldest UTC mtime across copies and Known Paths
     mtimes = [m.mtime for m in members if m.mtime is not None and m.mtime >= 0]
+    mtimes.extend(kp.mtime for kp in known_paths if kp.mtime is not None and kp.mtime >= 0)
     if mtimes:
         dt = datetime.fromtimestamp(min(mtimes), tz=UTC)
         if _MIN_YEAR <= dt.year <= max_year:
@@ -252,6 +267,7 @@ def auto_tag(
 
     idx = _build_content_index(catalog)
     reconciled = reconcile_keys(catalog, _index=idx)
+    known_by_key = known_paths_by_key(catalog, _index=idx)
 
     present_files = list(catalog.files(present_only=True))
     skipped_empty = sum(1 for r in present_files if r["size"] == 0)
@@ -272,15 +288,24 @@ def auto_tag(
     tags_pruned = 0
 
     for ck, ms in active_non_empty.items():
+        kps = known_by_key.get(ck, ())
+        all_paths = _union_paths(ms, kps)
+
         kind = "other"
-        for m in ms:
-            classified = classify_kind(PurePosixPath(m.rel_path).name)
+        for path in _iter_member_paths(ms):
+            classified = classify_kind(PurePosixPath(path).name)
             if classified != "other":
                 kind = classified
                 break
+        if kind == "other":
+            for kp in kps:
+                classified = classify_kind(PurePosixPath(kp.rel_path).name)
+                if classified != "other":
+                    kind = classified
+                    break
 
-        year, month = extract_date(ms, current_year=current_year)
-        found_on = sorted({m.store.name for m in ms})
+        year, month = extract_date(ms, current_year=current_year, known_paths=kps)
+        found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
 
         auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
         if year is not None:
@@ -310,7 +335,7 @@ def auto_tag(
         rule_desired: dict[tuple[str, str], str] = {}
         rule_single_facets: set[str] = set()
         if rules:
-            for facet, value, value_norm in rules.match_paths(_iter_member_paths(ms)):
+            for facet, value, value_norm in rules.match_paths(all_paths):
                 key = (facet, value_norm)
                 if key in tombstones or facet in manual_single_facets:
                     continue
