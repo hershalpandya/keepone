@@ -53,6 +53,8 @@ lose files with `plan --delete-from hdd`.
   different drives. Otherwise `apply` skips the row.
 * **Check rows inside code projects.** `plan` compares single files. If two projects hold the
   same `LICENSE`, it proposes removing one. **Sidecars** of a photo or video always stay.
+  (Whole-unit protection for **Atomic Folders** and **Sidecar**-owning primaries is designed
+  for Slice 2.2; see [ADR-0007](adr/0007-whole-unit-protection.md).)
 
 ### Undo and purge
 
@@ -104,7 +106,8 @@ are counted, but do not change the exit code. Neither does anything in a `--dry-
 
 > **Known limit.** Identical content is copied once, even inside code projects.
 > If two projects share a file, the second arrives in the Master without it.
-> Keep the original drives until this is solved.
+> Keep the original drives until this is solved (designed for Slice 2.2;
+> see [ADR-0007](adr/0007-whole-unit-protection.md)).
 
 ## 4. Refill a drive
 

@@ -9,7 +9,7 @@ A storage location managed by KeepOne, such as an external SSD, external HDD, Go
 _Avoid_: Source, target, backend, remote
 
 **Master**:
-The designated role of the single **Store** that holds the consolidated, deduplicated copy of all unique files (currently Google One 2 TB). A **Master** is protected from duplicate cleanup. A **Store** is a **Master** when its priority is 100 or more.
+The designated role of the single **Store** that holds the consolidated copy of all unique files (keeping **Atomic Folders** and **Sidecar** pairs whole even when member files share content with another copy). A **Master** is protected from duplicate cleanup. A **Store** is a **Master** when its priority is 100 or more.
 _Avoid_: Primary, central drive, main source
 
 **Library**:
@@ -37,7 +37,7 @@ A `facet:value` label attached to a **Content Key** (such as `person:Mom` or `sc
 _Avoid_: Label, keyword, metadata
 
 **Atomic Folder**:
-A directory whose files belong together as a single indivisible unit (such as a code repository or a folder marked with `.keepone-bundle`) and must be moved intact in the **Library** rather than split by file type.
+A directory whose files belong together as a single indivisible unit (such as a code repository or a folder marked with `.keepone-bundle`) and must be consolidated, protected from duplicate cleanup, and moved intact in the **Library** rather than split by file type.
 _Avoid_: Project folder, bundle, package
 
 **Review Folder**:
@@ -45,7 +45,7 @@ The `_Review/` directory in the **Library** where files land when no rule matche
 _Avoid_: Unsorted, inbox, fallback folder, misc
 
 **Sidecar**:
-A companion metadata file (such as `IMG_1234.jpg.xmp` or `IMG_1234.xmp`) bound to a sibling primary file so it moves and undoes in lockstep rather than being organised independently.
+A companion metadata file (such as `IMG_1234.jpg.xmp` or `IMG_1234.xmp`) bound to a sibling primary file so the pair is consolidated, protected from duplicate cleanup, moved, and undone in lockstep rather than handled independently.
 _Avoid_: Companion file, auxiliary file, attachment
 
 **Catalog**:

@@ -283,13 +283,20 @@ flowchart LR
         ORG["organize*.py"]
         RULES[/"rules.toml"/]
     end
+    UNITS["Slice 2.2: units.py (designed)<br/>Atomic Folders · Sidecar pairs"]
     META["Slice 3: media metadata (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
     XMP[/"Slice 4: tags export-xmp<br/>writes Sidecars"/]
     UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
+    UNITS -.-> Built
     META -.-> TAGS
     TAGS -.-> XMP
     UI <-.-> CAT & RULES & ORG
 ```
+
+Slice 2.2 ([ADR-0007](adr/0007-whole-unit-protection.md), designed, not yet built) extracts pure
+**Atomic Folder** and **Sidecar** pair detection into a stdlib-only `src/keepone/units.py` module
+shared by `organize.py`, `transfer.py`, `planner.py`, `cli.py`, and `executor.py` so whole-unit
+protection carries no dependency on `organize.py`.
 
 Slice 3 will ship as an optional extra, `keepone[organize]`, so that the core keeps
 no Python dependencies. Slice status is in
