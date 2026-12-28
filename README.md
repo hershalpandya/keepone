@@ -13,9 +13,11 @@ organise and tag what is there, without downloading everything first.
   a clean-up until you `purge` it.
 * **Tags** belong to the content, not the path, so they survive moves and renames.
 
-**Status:** Slices 0–2.2 are built and tested against a stand-in for rclone. KeepOne has
-not yet run against a real Google Drive or OneDrive. Try it on a small
-throwaway folder first ([next steps](docs/PLAN.md)).
+**Status:** Slices 0–2.3's code and automated local-remote `rclone` tests are shipped (CI runs
+against a pinned `rclone` local-folder remote), while KeepOne has **not** yet run against a real
+Google Drive or OneDrive account. Try the throwaway
+[Google Drive smoke-test checklist](docs/USAGE.md#10-real-google-drive-smoke-test-checklist) first
+(see [plan & status](docs/PLAN.md)).
 
 ## Documentation
 
@@ -86,5 +88,6 @@ commit catalogs, plans, rules, tag exports or cloud listings.
 The tests build fake drives in temporary folders and never touch real data.
 Cloud features are tested against `tests/fake_rclone.py`, a stand-in that treats
 folders as Google Drive or OneDrive and can simulate corrupted or interrupted
-transfers. The built-in OneDrive QuickXorHash is cross-checked against the
+transfers. `@pytest.mark.real_rclone` tests also run in CI against a temp local-folder
+remote using real `rclone` (and skip locally when `rclone` is absent). The built-in OneDrive QuickXorHash is cross-checked against the
 `quickxorhash` package when that package is installed.

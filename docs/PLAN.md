@@ -9,14 +9,17 @@ Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 
 ## 0. Current status and next steps (December 2026)
 
-**Built and tested:** Slices 0, 1, 2, 2.1 and 2.2, on top of v0.2. That covers cataloguing, duplicate
-reports, clean-up with Quarantine, consolidation, whole-unit protection, restore, Tags, **Known Paths**, `find`,
-and organising with undo. [USAGE.md](USAGE.md) explains every command.
+**Built and tested:** Slices 0, 1, 2, 2.1, 2.2 and 2.3 (code and automated local-remote `rclone`
+verification), on top of v0.2. That covers cataloguing, duplicate reports, clean-up with Quarantine,
+consolidation (including cloud empty directories in **Atomic Folders**), whole-unit protection,
+restore, Tags, **Known Paths**, `find`, and organising with undo. [USAGE.md](USAGE.md) explains
+every command.
 
-**Not yet tried on real clouds.** All cloud tests use a stand-in for rclone. The
-smoke test below comes before any real data.
+**Not yet tried on real Google Drive or OneDrive.** Automated cloud tests run against
+`tests/fake_rclone.py` and a pinned `rclone` binary using a local-folder remote. Live Google Drive
+and OneDrive OAuth smoke testing remains for the owner before any real data.
 
-**Not built:** Slices 2.3 to 5.
+**Not built:** Slices 3 to 5.
 
 **Decisions:** see [REQUIREMENTS.md §7](REQUIREMENTS.md#7-decisions-resolved-december-2026).
 
@@ -25,8 +28,8 @@ smoke test below comes before any real data.
    `keepone stores`, or run `diskutil info /Volumes/<name>`.
 2. Measure the home **upload** speed ([STORAGE.md §3.5](STORAGE.md#35-upload-speed-is-the-real-bottleneck)).
 3. Install rclone on the Mac and connect Google Drive and OneDrive (`rclone config`).
-4. Run the **real rclone smoke test** on a small throwaway Google Drive folder:
-   `scan`, `consolidate`, `verify`, `organize plan`, `apply` and `undo`.
+4. Run the **real Google Drive smoke test** on a small throwaway folder using the checklist in
+   [USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist).
 5. Run the **read-only** inventory (Phase 1) and `keepone report`.
 
 ### Development slices
@@ -38,7 +41,7 @@ smoke test below comes before any real data.
 | **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
 | **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
 | **Slice 2.2: Whole projects everywhere** | ✅ Shipped (#49, #50, #51, #52, #53) | Copies **Atomic Folders** and **Sidecar** pairs whole in `consolidate`, refuses colliding `name (2).ext` renames inside them, carries empty directories on `local -> local`, and protects them (plus hard-link aliases) in `plan`, `apply`, and cloud delete lists via shared `units.py` ([ADR-0007](adr/0007-whole-unit-protection.md)) |
-| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs (`Size: -1`), 0-byte file hashes, `check --download --combined`, timestamp truncation, two Drive files with the same name in one folder. Carry empty directories inside **Atomic Folders** on cloud consolidation. Fewer rclone calls per moved file and faster cloud tests |
+| **Slice 2.3: Real rclone** | 🟡 Code & local-remote CI shipped (#62–#67); Drive/OneDrive smoke test pending | Runs Store contract tests against a real `rclone` local-folder remote in CI; carries empty dirs inside **Atomic Folders** on cloud consolidation (`rclone mkdir`); uses a run-scoped `lsjson -R` snapshot for live cloud `organize apply`/`undo` (~1 `moveto` per file); guards duplicate cloud paths in `scan`/`verify`/`consolidate`/`organize`; handles 0-byte files and `--max-transfer` exit 8. Live Drive/OneDrive OAuth smoke test still pending ([USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist)) |
 | **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
 | **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason`, and extract a shared `partition_store_units` helper in `units.py` |
 | **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, extract a shared `content_index` module, and move `transfer.py`'s content-group lookup / `ConsolidatePlan` into `matching.py` |

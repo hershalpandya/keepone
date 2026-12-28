@@ -280,7 +280,7 @@ never leaves undone folders behind. Existing v4 **Catalogs** backfill `known_pat
 
 ```mermaid
 flowchart LR
-    subgraph Built["Built (Slices 0–2.2)"]
+    subgraph Built["Built (Slices 0–2.3, local-remote rclone)"]
         CAT[("catalog.db")]
         UNITS["units.py<br/>Atomic Folders · Sidecar pairs"]
         TAGS["tags*.py"]

@@ -105,8 +105,9 @@ and are not copied, and the exit code is then 1. Google Docs and similar have no
 are counted, but do not change the exit code. Neither does anything in a `--dry-run`.
 
 **Atomic Folders** and **Sidecar** pairs are copied as whole units, even if their bytes already
-exist elsewhere in the Master. On `local -> local` consolidation, empty directories inside
-**Atomic Folders** are also carried over (cloud empty directories wait for Slice 2.3). Inside a
+exist elsewhere in the Master. Empty directories inside **Atomic Folders** are also carried on
+both local and cloud consolidation (on cloud Stores via `rclone mkdir`; failures fail
+consolidation on `gdrive`/`onedrive` and warn on generic `rclone` backends). Inside a
 whole unit, a destination collision is never renamed to `name (2).ext`: the entire colliding
 unit is skipped and reported as failed until resolved
 ([ADR-0007](adr/0007-whole-unit-protection.md)).
@@ -196,8 +197,9 @@ Edit `organize.csv` before applying: change `dst_path`, or set `action` to `keep
 * Use `organize undo`, not `undo`: each refuses the other's runs. Undo the newest run first.
 * Nothing is overwritten. A name clash becomes `name (2).ext`.
 * Folders emptied by the run are removed; other empty folders stay. Turn this off with `--no-prune`.
-* On a cloud Store each file takes several rclone calls, so a large Library
-  takes hours. If it stops, make a new plan and apply
+* Live cloud `organize apply` and `organize undo` take one upfront `rclone lsjson -R`
+  snapshot and then ~1 `rclone moveto` per moved file, so a large Library still takes
+  time. If it stops, make a new plan and apply
   that. The next `apply` or `undo` first settles the file it stopped at.
 * `IMG.jpg.xmp` and `IMG.xmp` **Sidecars** move with their photo or video. If one of them
   cannot move, the others are moved back; if that fails too, a warning says which files are separated.
@@ -293,3 +295,65 @@ keepone verify master     # lists the cloud again, downloads nothing
 ```
 
 The exit code is 2 when a file is corrupted, missing or unreadable.
+
+## 10. Real Google Drive smoke-test checklist
+
+Automated CI tests run against a real `rclone` binary using a local-folder remote.
+Run this human-only checklist against a small **throwaway** Google Drive folder
+before pointing KeepOne at real data.
+
+### Prerequisites
+
+* `rclone` installed and connected to Google Drive (`rclone config`).
+* A throwaway Drive folder such as `"gdrive:KeepOne SmokeTest"` (never your real Library).
+* An isolated temp catalog passed **before** every subcommand:
+  `--catalog /tmp/keepone-smoke.db`.
+
+### 1. Seed tiny test fixtures
+
+* Local folder `/tmp/keepone-smoke-src` containing:
+  * an **Atomic Folder** (e.g. a `.git/` directory with an empty `.git/refs/heads/`),
+  * a **Sidecar** pair (e.g. `photo.jpg` and `photo.jpg.xmp`),
+  * a 0-byte file (e.g. `empty.txt`).
+* Inside `"gdrive:KeepOne SmokeTest"`:
+  * one Google Doc (`Size: -1`),
+  * optionally, two Drive files sharing the same filename in one folder (to verify duplicate-path protection).
+
+### 2. Run the throwaway workflow
+
+```bash
+keepone --catalog /tmp/keepone-smoke.db init
+keepone --catalog /tmp/keepone-smoke.db add-store smoke-local /tmp/keepone-smoke-src --provider ssd --priority 20
+keepone --catalog /tmp/keepone-smoke.db add-store smoke-drive "gdrive:KeepOne SmokeTest" --provider gdrive --priority 100
+
+keepone --catalog /tmp/keepone-smoke.db scan smoke-local
+keepone --catalog /tmp/keepone-smoke.db scan smoke-drive
+keepone --catalog /tmp/keepone-smoke.db hash smoke-local --all
+
+keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smoke-drive --dry-run
+keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smoke-drive
+keepone --catalog /tmp/keepone-smoke.db verify smoke-drive   # exit 0 when clean; 2 on duplicate/corrupt/missing/warning
+
+keepone --catalog /tmp/keepone-smoke.db tags auto --rules /tmp/keepone-smoke-rules.toml
+keepone --catalog /tmp/keepone-smoke.db organize plan --store smoke-drive --rules /tmp/keepone-smoke-rules.toml --out /tmp/keepone-smoke-organize.csv
+keepone --catalog /tmp/keepone-smoke.db organize apply /tmp/keepone-smoke-organize.csv --dry-run
+keepone --catalog /tmp/keepone-smoke.db organize apply /tmp/keepone-smoke-organize.csv   # note printed "Run id: ..."
+keepone --catalog /tmp/keepone-smoke.db organize undo RUN_ID
+```
+
+(`--rules` is accepted only on `tags auto`, `tags suggest`, and `organize plan`.)
+
+### 3. Drive-only quirks to verify
+
+* [ ] **Google Docs (`Size: -1`, no hash):** counted under `without hash` during `scan` and under `no content (e.g. Google Docs)` during `consolidate` (does not fail the exit code). `--drive-skip-gdocs` is passed only when the source is `gdrive`.
+* [ ] **Duplicate filenames sharing one Drive path** (if seeded): `scan` prints `duplicate cloud filename ...; run 'rclone dedupe' before trusting or modifying it` and skips `mark_missing`; `verify` lists them under `UNREADABLE` with exit code `2`; `consolidate` refuses to count them as copied; batch `organize apply`/`undo` refuses moves touching them. Resolve on the throwaway folder with `rclone dedupe --dry-run` first, then `rclone dedupe`.
+* [ ] **Provider hashes:** confirm `MD5`, `SHA-1`, and `SHA-256` appear in `rclone lsjson --hash` without downloading file contents, and `verify` matches them.
+* [ ] **0-byte file hashes:** check whether Drive returns hashes or empty `{}` for `empty.txt`, and confirm `keepone verify smoke-drive` counts it as `OK` (not `not hashed`).
+* [ ] **Server-side `moveto` & empty dirs:** confirm `organize apply` moves server-side (no re-upload) using the upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file), preserves `.git/refs/heads` via `rclone mkdir`, and `organize undo RUN_ID` restores cleanly.
+* [ ] **Transfer limit behavior** (optional): `--max-transfer` uses `--cutoff-mode soft`; `rclone` exit code `8` prints `reached --max-transfer limit ...; rerun to transfer remaining files`.
+
+### 4. Cleanup
+
+* Delete `/tmp/keepone-smoke.db`, `/tmp/keepone-smoke-src`, `/tmp/keepone-smoke-organize.csv`, and `/tmp/keepone-smoke-rules.toml` (if created).
+* Delete the throwaway `"gdrive:KeepOne SmokeTest"` folder in Google Drive.
+* If you also use OneDrive, repeat a quick throwaway `scan` / `consolidate` / `verify` pass to confirm `QuickXorHash` matching before real data.

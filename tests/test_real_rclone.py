@@ -7,9 +7,11 @@ cleanly when ``rclone`` is not installed.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,7 +33,9 @@ from store_contract_checks import (
 )
 
 from keepone.catalog import Catalog, remote_join
+from keepone.cli import main as cli_main
 from keepone.cloud import parse_modtime, run_rclone
+from keepone.organize import ORGANIZE_PLAN_FIELDS
 from keepone.organize_exec import apply_organize_plan, undo_organize_run
 from keepone.stores.cloud import RcloneCloudStore
 from keepone.stores.local import SSDStore
@@ -605,3 +609,175 @@ def test_real_rclone_organize_batch_listing_apply_and_undo(
     # Snapshot must be torn down after apply/undo so a newly written file is visible.
     write(root, "after.txt", b"fresh")
     assert store.exists("after.txt") is True
+
+
+def test_real_rclone_cli_full_lifecycle(
+    tmp_path: Path,
+    real_rclone_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del real_rclone_config
+    db = tmp_path / "catalog.db"
+    ssd_root = tmp_path / "ssd"
+    master_root = tmp_path / "master"
+    master_root.mkdir()
+    master_spec = f"localtest:{master_root}"
+
+    def run(*argv: str) -> int:
+        return cli_main(["--catalog", str(db), *argv])
+
+    head_bytes = b"ref: refs/heads/main\n"
+    pyproject_bytes = b'[project]\nname = "demo"\n'
+    app_bytes = b"print('hello')\n"
+    photo_bytes = b"\xff\xd8\xff\xe0photo-payload"
+    sidecar_bytes = b"<x:xmpmeta>sidecar</x:xmpmeta>"
+    empty_bytes = b""
+
+    write(ssd_root, "Code/repo/.git/HEAD", head_bytes)
+    (ssd_root / "Code/repo/.git/refs/heads").mkdir(parents=True)
+    write(ssd_root, "Code/repo/pyproject.toml", pyproject_bytes)
+    write(ssd_root, "Code/repo/src/app.py", app_bytes)
+    write(ssd_root, "Photos/IMG_20210704_120000.jpg", photo_bytes)
+    write(ssd_root, "Photos/IMG_20210704_120000.jpg.xmp", sidecar_bytes)
+    write(ssd_root, "Notes/empty.txt", empty_bytes)
+
+    seeded: dict[str, bytes] = {
+        "Code/repo/.git/HEAD": head_bytes,
+        "Code/repo/pyproject.toml": pyproject_bytes,
+        "Code/repo/src/app.py": app_bytes,
+        "Photos/IMG_20210704_120000.jpg": photo_bytes,
+        "Photos/IMG_20210704_120000.jpg.xmp": sidecar_bytes,
+        "Notes/empty.txt": empty_bytes,
+    }
+
+    assert run("init") == 0
+    assert run("add-store", "ssd", str(ssd_root), "--provider", "ssd", "--priority", "20") == 0
+    assert (
+        run("add-store", "master", master_spec, "--provider", "rclone", "--priority", "100") == 0
+    )
+    assert run("scan", "ssd") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "ssd", "--all") == 0
+    capsys.readouterr()
+
+    assert run("consolidate", "--from", "ssd", "--to", "master") == 0
+    capsys.readouterr()
+    for rel, data in seeded.items():
+        assert (master_root / "ssd" / rel).read_bytes() == data
+    assert (master_root / "ssd/Code/repo/.git/refs/heads").is_dir()
+
+    assert run("verify", "master") == 0
+    verify_out = capsys.readouterr().out
+    assert "OK 6; corrupted 0; missing 0; not hashed 0; new 0" in verify_out
+
+    assert run("tags", "auto") == 0
+    capsys.readouterr()
+
+    org_csv = tmp_path / "organize.csv"
+    assert run("organize", "plan", "--out", str(org_csv)) == 0
+    capsys.readouterr()
+    with org_csv.open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames is not None
+        assert tuple(reader.fieldnames) == ORGANIZE_PLAN_FIELDS
+        org_rows = list(reader)
+
+    by_src = {r["src_path"]: r for r in org_rows}
+    assert set(by_src) == {f"ssd/{rel}" for rel in seeded}
+
+    for rel in ("Code/repo/.git/HEAD", "Code/repo/pyproject.toml", "Code/repo/src/app.py"):
+        row = by_src[f"ssd/{rel}"]
+        assert row["action"] == "move"
+        assert row["dst_path"] == rel
+
+    photo_row = by_src["ssd/Photos/IMG_20210704_120000.jpg"]
+    sidecar_row = by_src["ssd/Photos/IMG_20210704_120000.jpg.xmp"]
+    assert photo_row["action"] == "move"
+    assert photo_row["dst_path"].startswith("Photos/2021/2021-07/")
+    assert sidecar_row["action"] == "move"
+    assert sidecar_row["dst_path"] == f"{photo_row['dst_path']}.xmp"
+
+    empty_row = by_src["ssd/Notes/empty.txt"]
+    assert empty_row["action"] in ("move", "review", "keep")
+    moved_rows = [r for r in org_rows if r["action"] in ("move", "review")]
+
+    calls: list[list[str]] = []
+    # subprocess.run() delegates to subprocess.Popen(), so spying on Popen alone
+    # records every real rclone invocation (both run_rclone and _walk_lsjson) once.
+    prev_popen = subprocess.Popen
+
+    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+
+    assert run("organize", "apply", str(org_csv)) == 0
+    apply_out = capsys.readouterr().out
+    match = re.search(r"Run id:\s+(\S+)", apply_out)
+    assert match is not None, f"missing Run id in output: {apply_out!r}"
+    run_id = match.group(1)
+
+    for row in moved_rows:
+        rel_from_ssd = row["src_path"].removeprefix("ssd/")
+        assert (master_root / row["dst_path"]).read_bytes() == seeded[rel_from_ssd]
+        assert not (master_root / row["src_path"]).exists()
+    assert (master_root / "Code/repo/.git/refs/heads").is_dir()
+    assert not (master_root / "ssd/Code/repo").exists()
+
+    apply_root_snapshots = [
+        c
+        for c in calls
+        if len(c) >= 5
+        and c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]
+        and c[4] == master_spec
+    ]
+    assert len(apply_root_snapshots) == 1
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+    # prune_empty_dirs() runs after batch_listing() exits, so its single
+    # _require_available() check issues one lsjson --max-depth 1 call.
+    assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == [
+        ["lsjson", "--max-depth", "1", "--no-mimetype", master_spec]
+    ]
+    apply_moveto = [c for c in calls if c and c[0] == "moveto"]
+    assert len(apply_moveto) == len(moved_rows)
+    assert all("--ignore-existing" not in c for c in apply_moveto)
+
+    calls.clear()
+    assert run("organize", "undo", run_id) == 0
+    capsys.readouterr()
+
+    for rel, data in seeded.items():
+        assert (master_root / "ssd" / rel).read_bytes() == data
+    for row in moved_rows:
+        assert not (master_root / row["dst_path"]).exists()
+    # undo_organize_run() calls carry_empty_dirs() and prune_empty_dirs(moved_trees=...)
+    # for moved git repositories, so the empty .git/refs/heads dir moves back too.
+    assert (master_root / "ssd/Code/repo/.git/refs/heads").is_dir()
+    assert not (master_root / "Code/repo").exists()
+
+    undo_root_snapshots = [
+        c
+        for c in calls
+        if len(c) >= 5
+        and c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]
+        and c[4] == master_spec
+    ]
+    assert len(undo_root_snapshots) == 1
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+    # prune_empty_dirs() runs after batch_listing() exits, so its single
+    # _require_available() check issues one lsjson --max-depth 1 call.
+    assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == [
+        ["lsjson", "--max-depth", "1", "--no-mimetype", master_spec]
+    ]
+    undo_moveto = [c for c in calls if c and c[0] == "moveto"]
+    assert len(undo_moveto) == len(moved_rows)
+    assert all("--ignore-existing" not in c for c in undo_moveto)
+
+    # Snapshot must be torn down after undo so a newly written file is visible.
+    write(master_root, "after.txt", b"fresh")
+    assert run("verify", "master") == 0
+    after_out = capsys.readouterr().out
+    assert "OK 6; corrupted 0; missing 0; not hashed 0; new 1" in after_out
