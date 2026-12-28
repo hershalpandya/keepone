@@ -628,3 +628,368 @@ def test_restore_error_cases(cloud_setup, tmp_path):
     offline = catalog.add_store("offline", str(tmp_path / "missing"), provider="hdd")
     with pytest.raises(FileNotFoundError):
         tx.restore(master, offline)
+
+
+# ---------------------------------------------------------------------------
+# consolidate: Atomic Folders (Slice 2.2.2)
+# ---------------------------------------------------------------------------
+
+
+def test_consolidate_atomic_folders_copied_whole_with_shared_file_and_nested_markers(
+    catalog, tmp_path
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    shared_license = b"MIT License\nCopyright 2026\n"
+    write(src_root, "proj_a/pyproject.toml", b"[project]\nname = 'a'\n")
+    write(src_root, "proj_a/LICENSE", shared_license)
+    write(src_root, "proj_a/sub/package.json", b'{"name": "nested"}')
+    write(src_root, "proj_a/sub/index.js", b"export default 1;\n")
+    write(src_root, "proj_b/.keepone-bundle", b"")
+    write(src_root, "proj_b/LICENSE", shared_license)
+    write(src_root, "proj_b/notes.txt", b"bundle notes\n")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/proj_a/pyproject.toml").read_bytes() == b"[project]\nname = 'a'\n"
+    assert (dst_root / "src/proj_a/LICENSE").read_bytes() == shared_license
+    assert (dst_root / "src/proj_a/sub/package.json").read_bytes() == b'{"name": "nested"}'
+    assert (dst_root / "src/proj_a/sub/index.js").read_bytes() == b"export default 1;\n"
+    assert (dst_root / "src/proj_b/.keepone-bundle").read_bytes() == b""
+    assert (dst_root / "src/proj_b/LICENSE").read_bytes() == shared_license
+    assert (dst_root / "src/proj_b/notes.txt").read_bytes() == b"bundle notes\n"
+
+
+def test_consolidate_atomic_folder_carries_empty_dirs_and_reports_errors(
+    catalog, tmp_path, monkeypatch
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "repo_ok/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo_ok/README.md", b"# OK\n")
+    (src_root / "repo_ok/.git/refs/heads").mkdir(parents=True)
+    # Symlinked directory inside the source repo must NOT be followed or created on dst
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (src_root / "repo_ok/.git/link_dir").symlink_to(outside)
+
+    write(src_root, "repo_bad/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo_bad/README.md", b"# Bad\n")
+    (src_root / "repo_bad/.git/refs/tags").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/repo_ok/.git/refs/heads").is_dir()
+    assert not (dst_root / "src/repo_ok/.git/link_dir").exists()
+    assert (dst_root / "src/repo_bad/.git/refs/tags").is_dir()
+
+    # Re-run when carry_empty_dirs raises OSError on one unit only: must record in res.failed
+    # without aborting the other unit.
+    from keepone.stores.local import LocalDiskStore
+
+    real_carry = LocalDiskStore.carry_empty_dirs
+
+    def flaky_carry(self, src_dir, dst_dir, *, src_store=None):
+        if src_dir == "repo_bad":
+            raise PermissionError(13, "Permission denied")
+        return real_carry(self, src_dir, dst_dir, src_store=src_store)
+
+    monkeypatch.setattr(LocalDiskStore, "carry_empty_dirs", flaky_carry)
+    res2 = Transfer(catalog).consolidate(src, dst)
+    assert not res2.complete
+    assert len(res2.failed) == 1
+    assert res2.failed[0][0] == "src/repo_bad"
+    assert "failed to carry empty directories" in res2.failed[0][1]
+    assert "Permission denied" in res2.failed[0][1]
+
+
+def test_consolidate_cloned_atomic_folders_across_two_stores(catalog, tmp_path):
+    s1_root, s2_root, dst_root = tmp_path / "s1", tmp_path / "s2", tmp_path / "dst"
+    for root in (s1_root, s2_root):
+        write(root, "app/package.json", b'{"name": "app"}\n')
+        write(root, "app/src/main.js", b"console.log('hi');\n")
+    dst_root.mkdir()
+
+    s1 = catalog.add_store("s1", str(s1_root), provider="ssd")
+    s2 = catalog.add_store("s2", str(s2_root), provider="hdd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (s1, s2):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    tx = Transfer(catalog)
+    r1 = tx.consolidate(s1, dst)
+    r2 = tx.consolidate(s2, dst)
+    assert r1.complete and r2.complete
+    assert (dst_root / "s1/app/package.json").read_bytes() == b'{"name": "app"}\n'
+    assert (dst_root / "s1/app/src/main.js").read_bytes() == b"console.log('hi');\n"
+    assert (dst_root / "s2/app/package.json").read_bytes() == b'{"name": "app"}\n'
+    assert (dst_root / "s2/app/src/main.js").read_bytes() == b"console.log('hi');\n"
+
+
+def test_consolidate_loose_file_dedup_depends_on_atomic_folder_outcome(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    shared_queued = b"shared with queued project\n"
+    shared_verified = b"shared with verified project\n"
+    shared_colliding = b"shared with colliding project\n"
+    shared_unhashed = b"shared with unhashed project\n"
+
+    # Loose files inserted before projects in scan order (alphabetical 'a_loose/...').
+    write(src_root, "a_loose/queued.txt", shared_queued)
+    write(src_root, "a_loose/verified.txt", shared_verified)
+    write(src_root, "a_loose/colliding.txt", shared_colliding)
+    write(src_root, "a_loose/unhashed.txt", shared_unhashed)
+
+    write(src_root, "proj_ok/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_ok/queued.txt", shared_queued)
+
+    write(src_root, "proj_ver/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_ver/verified.txt", shared_verified)
+    write(dst_root, "src/proj_ver/pyproject.toml", b"[project]\n")
+    write(dst_root, "src/proj_ver/verified.txt", shared_verified)
+
+    write(src_root, "proj_bad/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_bad/colliding.txt", shared_colliding)
+    write(dst_root, "src/proj_bad/pyproject.toml", b"[project]\nDIFFERENT\n")
+
+    write(src_root, "proj_unhashed/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_unhashed/unhashed.txt", shared_unhashed)
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    # Clear hashes on proj_unhashed/unhashed.txt to simulate an unhashed project member.
+    with catalog.db:
+        catalog.db.execute(
+            "UPDATE files SET sha256 = NULL, md5 = NULL, sha1 = NULL, quickxor = NULL "
+            "WHERE store_id = ? AND rel_path = ?",
+            (src.id, "proj_unhashed/unhashed.txt"),
+        )
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    planned_dests = {dest for _, dest in res.planned}
+    # Loose files matching queued or verified project members are skipped.
+    assert "src/a_loose/queued.txt" not in planned_dests
+    assert "src/a_loose/verified.txt" not in planned_dests
+    assert "src/proj_ok/queued.txt" in planned_dests
+    # Loose files matching colliding or unhashed project members are NOT skipped.
+    assert "src/a_loose/colliding.txt" in planned_dests
+    assert "src/a_loose/unhashed.txt" in planned_dests
+    assert "src/proj_bad/colliding.txt" not in planned_dests
+    assert "src/proj_unhashed/unhashed.txt" not in planned_dests
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("size_mismatch", "content mismatch"),
+        ("hash_mismatch", "content mismatch"),
+        ("empty_vs_nonempty", "content mismatch"),
+        ("untracked_local", "untracked local file"),
+    ],
+)
+def test_consolidate_atomic_folder_whole_unit_collision_refusal(
+    catalog, tmp_path, case, expected_reason
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "proj/pyproject.toml", b"[project]\n")
+    write(src_root, "proj/keep.txt", b"should not be copied when sibling collides\n")
+    write(src_root, "proj/clash.txt", b"" if case == "empty_vs_nonempty" else b"source123")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+
+    if case == "size_mismatch":
+        write(dst_root, "src/proj/clash.txt", b"longer destination content")
+    elif case == "hash_mismatch":
+        write(dst_root, "src/proj/clash.txt", b"other_123")
+    elif case == "empty_vs_nonempty":
+        write(dst_root, "src/proj/clash.txt", b"not empty")
+
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    if case == "untracked_local":
+        write(dst_root, "src/proj/clash.txt", b"untracked file on disk")
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    assert not (dst_root / "src/proj/pyproject.toml").exists()
+    assert not (dst_root / "src/proj/keep.txt").exists()
+    assert not list(dst_root.rglob("* (2).*"))
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == "src/proj/clash.txt"
+    assert "proj" in res.failed[0][1]
+    assert "src/proj/clash.txt" in res.failed[0][1]
+    assert expected_reason in res.failed[0][1]
+
+
+def test_consolidate_atomic_folder_unverifiable_hash_collision_refusal(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    src_root.mkdir()
+    dst_root.mkdir()
+    src = catalog.add_store("src", str(src_root), provider="onedrive")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+
+    with catalog.db:
+        catalog.upsert_file(
+            src.id,
+            "proj/package.json",
+            10,
+            100.0,
+            hashes={"quickxor": "qx_pkg"},
+        )
+        catalog.upsert_file(
+            src.id,
+            "proj/clash.bin",
+            10,
+            100.0,
+            hashes={"quickxor": "qx_clash"},
+        )
+        catalog.upsert_file(
+            dst.id,
+            "src/proj/clash.bin",
+            10,
+            100.0,
+            hashes={"md5": "md5_clash"},
+        )
+
+    res, todo = Transfer(catalog).plan_consolidate(src, dst, "src")
+    assert not res.complete
+    assert todo == []
+    assert res.planned == []
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == "src/proj/clash.bin"
+    assert "proj" in res.failed[0][1]
+    assert "unverifiable hash" in res.failed[0][1]
+
+
+def test_consolidate_atomic_folder_unhashed_and_cloud_doc_do_not_block_siblings(
+    catalog, tmp_path
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "proj/pyproject.toml", b"[project]\n")
+    write(src_root, "proj/hashed.txt", b"good content\n")
+    write(src_root, "proj/unhashed.txt", b"needs hash\n")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    with catalog.db:
+        catalog.db.execute(
+            "UPDATE files SET sha256 = NULL, md5 = NULL, sha1 = NULL, quickxor = NULL "
+            "WHERE store_id = ? AND rel_path = ?",
+            (src.id, "proj/unhashed.txt"),
+        )
+        catalog.upsert_file(src.id, "proj/doc.gdoc", -1, 100.0)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    assert res.not_hashed == 1
+    assert res.no_content == 1
+    assert (dst_root / "src/proj/pyproject.toml").read_bytes() == b"[project]\n"
+    assert (dst_root / "src/proj/hashed.txt").read_bytes() == b"good content\n"
+    assert not (dst_root / "src/proj/unhashed.txt").exists()
+
+
+def test_consolidate_atomic_folder_max_transfer_cutoff_and_resume(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "proj/pyproject.toml", b"[project]\n")
+    write(src_root, "proj/big1.bin", b"A" * 2048)
+    write(src_root, "proj/big2.bin", b"B" * 2048)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    tx = Transfer(catalog)
+    r1 = tx.consolidate(src, dst, max_transfer="1K")
+    assert not r1.complete
+    assert 1 <= len(r1.verified) < 3
+    assert any("--max-transfer" in w for w in r1.warnings)
+
+    r2 = tx.consolidate(src, dst)
+    assert r2.complete
+    assert (dst_root / "src/proj/pyproject.toml").read_bytes() == b"[project]\n"
+    assert (dst_root / "src/proj/big1.bin").read_bytes() == b"A" * 2048
+    assert (dst_root / "src/proj/big2.bin").read_bytes() == b"B" * 2048
+
+    # Re-run idempotency
+    r3 = tx.consolidate(src, dst)
+    assert r3.complete and r3.planned == [] and r3.already_present == 3
+
+
+def test_consolidate_atomic_folder_hard_links_bypass_alias_skip_and_dedup_loose(
+    catalog, tmp_path
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    base_file = write(src_root, "a_loose/shared.txt", b"hardlinked bytes\n")
+    (src_root / "proj1").mkdir(parents=True)
+    (src_root / "proj2").mkdir(parents=True)
+    write(src_root, "proj1/pyproject.toml", b"[project]\nname = '1'\n")
+    write(src_root, "proj2/pyproject.toml", b"[project]\nname = '2'\n")
+    os.link(base_file, src_root / "proj1/shared.txt")
+    os.link(base_file, src_root / "proj2/shared.txt")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/proj1/shared.txt").read_bytes() == b"hardlinked bytes\n"
+    assert (dst_root / "src/proj2/shared.txt").read_bytes() == b"hardlinked bytes\n"
+    assert not (dst_root / "src/a_loose/shared.txt").exists()
+
+
+def test_consolidate_known_store_names_container_rule_parity(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    shared = b"identical file content\n"
+    # Bare Makefile directly under <store_name>/ and _Review/<store_name>/ must NOT
+    # make the container an Atomic Folder.
+    write(src_root, "other/Makefile", b"all:\n")
+    write(src_root, "other/dup.txt", shared)
+    write(src_root, "_Review/other/Makefile", b"all:\n")
+    write(src_root, "_Review/other/dup.txt", shared)
+    # Explicit .keepone-bundle IS honored inside a container.
+    write(src_root, "bundle_store/.keepone-bundle", b"")
+    write(src_root, "bundle_store/dup.txt", shared)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    catalog.add_store("other", str(tmp_path / "other_root"), provider="hdd")
+    catalog.add_store("bundle_store", str(tmp_path / "bundle_root"), provider="hdd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    planned_dests = {dest for _, dest in res.planned}
+    # bundle_store is an Atomic Folder -> its dup.txt is always copied and seeds dst_content.
+    assert "src/bundle_store/dup.txt" in planned_dests
+    # Bare Makefile containers are NOT Atomic Folders -> their dup.txt files are deduped.
+    assert "src/other/dup.txt" not in planned_dests
+    assert "src/_Review/other/dup.txt" not in planned_dests

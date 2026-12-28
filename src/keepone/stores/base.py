@@ -172,11 +172,15 @@ class Store(ABC):
             f"store {self.name!r} ({self.provider}) does not support reading text"
         )
 
-    def carry_empty_dirs(self, src_dir: str, dst_dir: str) -> None:  # noqa: B027
+    def carry_empty_dirs(  # noqa: B027
+        self, src_dir: str, dst_dir: str, *, src_store: Store | None = None
+    ) -> None:
         """Recreate the empty directories of ``src_dir`` under ``dst_dir``.
 
-        Moves are file by file (ADR-0005), so empty directories, which git needs,
-        would otherwise be lost. Stores without real directories do nothing.
+        Moves and transfers are file by file (ADR-0005, ADR-0007), so empty
+        directories, which git needs, would otherwise be lost. Pass ``src_store``
+        when ``src_dir`` lives on a different Store than ``self``. Stores without
+        real directories do nothing.
         """
 
     def prune_empty_dirs(

@@ -28,12 +28,13 @@ from pathlib import Path
 from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
 from .cloud import has_line_break, run_rclone, write_files_from
 from .hashing import hash_file
-from .matching import link_all
+from .matching import Member, link_all
 from .scanner import hash_store, scan_store
 from .stores.base import Store, UnsupportedOperation
 from .stores.cloud import RcloneCloudStore
 from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
+from .units import AtomicFolder, detect_atomic_folders, find_owning_atomic_folder
 
 STATS = ["--stats", "1m", "--stats-one-line"]
 
@@ -211,6 +212,199 @@ class Transfer:
     def __init__(self, catalog: Catalog) -> None:
         self.catalog = catalog
 
+    def _plan_consolidate(
+        self,
+        src: Store | StoreRecord,
+        dst: Store | StoreRecord,
+        base: str,
+        *,
+        seen_since: float | None = None,
+    ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]], list[AtomicFolder]]:
+        """Two-pass consolidate planner: Atomic Folders first (copied whole), then loose files."""
+        src_store = _resolve_store(src)
+        dst_store = _resolve_store(dst)
+        dst_local = (
+            dst_store
+            if isinstance(dst_store, LocalDiskStore) and dst_store.is_available()
+            else None
+        )
+        res = ConsolidateResult()
+        members, uf = link_all(self.catalog)
+        src_rows = list(self.catalog.files(src_store.id))
+        dst_rows = list(self.catalog.files(dst_store.id))
+        dst_by_path = {r["rel_path"]: r for r in dst_rows}
+        taken = set(dst_by_path)
+        seen = {r["id"] for r in dst_rows if seen_since is None or r["seen_at"] >= seen_since}
+        seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
+        dst_content = {uf.find(fid) for fid in members if fid in seen}
+
+        # Map local source (store_id, device, inode) -> canonical Member(s) so hard-link
+        # aliases absent from `members` still resolve to their union-find content group.
+        src_members_by_inode: dict[tuple[int, int, int], list[Member]] = {}
+        if src_store.is_local:
+            src_by_id = {m.file_id: m for m in members.values() if m.store.id == src_store.id}
+            for r in src_rows:
+                m = src_by_id.get(r["id"])
+                if m is not None and r["device"] is not None and r["inode"] is not None:
+                    src_members_by_inode.setdefault(
+                        (src_store.id, r["device"], r["inode"]), []
+                    ).append(m)
+
+        def content_group_id(row: sqlite3.Row) -> int | None:
+            if row["id"] in members:
+                return uf.find(row["id"])
+            if src_store.is_local and row["device"] is not None and row["inode"] is not None:
+                key = (src_store.id, row["device"], row["inode"])
+                for m in src_members_by_inode.get(key, ()):
+                    if m.size == row["size"] and all(
+                        getattr(m, c) == row[c]
+                        for c in HASH_COLUMNS
+                        if getattr(m, c) and row[c]
+                    ):
+                        return uf.find(m.file_id)
+            return None
+
+        store_names = {s.name for s in self.catalog.stores()}
+        atomic_folders = detect_atomic_folders(
+            [r["rel_path"] for r in src_rows], store_names=store_names
+        )
+        folder_rows: dict[str, list[sqlite3.Row]] = {}
+        loose_rows: list[sqlite3.Row] = []
+        for row in src_rows:
+            owner = find_owning_atomic_folder(row["rel_path"], atomic_folders)
+            if owner is not None:
+                folder_rows.setdefault(owner.folder_rel, []).append(row)
+            else:
+                loose_rows.append(row)
+
+        todo: list[tuple[sqlite3.Row, str]] = []
+        carry_folders: list[AtomicFolder] = []
+
+        # Pass 1: Atomic Folders in deterministic sorted order.
+        for folder_rel in sorted(folder_rows):
+            folder = atomic_folders[folder_rel]
+            unit_todo: list[tuple[sqlite3.Row, str]] = []
+            unit_verified: list[sqlite3.Row] = []
+            collisions: list[tuple[str, str]] = []
+
+            for row in sorted(folder_rows[folder_rel], key=lambda r: r["rel_path"]):
+                rel, size = row["rel_path"], row["size"]
+                if size < 0:
+                    res.no_content += 1
+                    continue
+                if size > 0 and not any(row[c] for c in HASH_COLUMNS):
+                    res.not_hashed += 1
+                    continue
+                dest = _default_dest(base, rel)
+                dst_row = dst_by_path.get(dest)
+                if dst_row is not None and dst_row["id"] in seen:
+                    if size == 0:
+                        if dst_row["size"] == 0:
+                            unit_verified.append(row)
+                        else:
+                            collisions.append(
+                                (
+                                    dest,
+                                    f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                    f"at {dest!r} (empty file vs non-empty destination)",
+                                )
+                            )
+                    elif dst_row["size"] != size:
+                        collisions.append(
+                            (
+                                dest,
+                                f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                f"at {dest!r} (size {size} vs {dst_row['size']})",
+                            )
+                        )
+                    else:
+                        same = compare_hashes(row, dst_row)
+                        if same is True:
+                            unit_verified.append(row)
+                        elif same is False:
+                            collisions.append(
+                                (
+                                    dest,
+                                    f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                    f"at {dest!r} (hash differs)",
+                                )
+                            )
+                        else:
+                            collisions.append(
+                                (
+                                    dest,
+                                    f"Atomic Folder {folder_rel!r} skipped: unverifiable hash "
+                                    f"at {dest!r} (no shared hash type)",
+                                )
+                            )
+                elif dst_row is not None:
+                    collisions.append(
+                        (
+                            dest,
+                            f"Atomic Folder {folder_rel!r} skipped: unverified destination "
+                            f"entry at {dest!r}",
+                        )
+                    )
+                elif dst_local is not None and os.path.lexists(dst_local.abspath(dest)):
+                    collisions.append(
+                        (
+                            dest,
+                            f"Atomic Folder {folder_rel!r} skipped: untracked local file "
+                            f"at {dest!r}",
+                        )
+                    )
+                else:
+                    unit_todo.append((row, dest))
+
+            res.already_present += len(unit_verified)
+            if collisions:
+                res.failed.extend(collisions)
+                continue
+
+            for row, dest in unit_todo:
+                taken.add(dest)
+                todo.append((row, dest))
+                res.planned.append((row["rel_path"], dest))
+                res.bytes += row["size"]
+            for row in (*(r for r, _ in unit_todo), *unit_verified):
+                if row["size"] > 0:
+                    cg = content_group_id(row)
+                    if cg is not None:
+                        dst_content.add(cg)
+            if unit_todo or unit_verified:
+                carry_folders.append(folder)
+
+        # Pass 2: Loose files (deduplicated against destination + non-colliding Atomic Folders).
+        for row in loose_rows:
+            rel, size = row["rel_path"], row["size"]
+            if size < 0:
+                res.no_content += 1
+                continue
+            if size == 0:
+                default_dest = _default_dest(base, rel)
+                if _is_taken(default_dest, seen_paths, dst_local=dst_local):
+                    res.already_present += 1
+                    continue
+                dest = default_dest
+            elif not any(row[c] for c in HASH_COLUMNS):
+                res.not_hashed += 1
+                continue
+            else:
+                content = content_group_id(row)
+                if content is None:
+                    res.already_present += 1
+                    continue
+                if content in dst_content:
+                    res.already_present += 1
+                    continue
+                dst_content.add(content)
+                dest = _free_rel(_default_dest(base, rel), taken, dst_local=dst_local)
+            taken.add(dest)
+            todo.append((row, dest))
+            res.planned.append((rel, dest))
+            res.bytes += size
+        return res, todo, carry_folders
+
     def plan_consolidate(
         self,
         src: Store | StoreRecord,
@@ -223,49 +417,9 @@ class Transfer:
 
         With ``seen_since``, only files of ``dst`` seen by a scan since then count as there.
         """
-        src_store = _resolve_store(src)
-        dst_store = _resolve_store(dst)
-        dst_local = (
-            dst_store
-            if isinstance(dst_store, LocalDiskStore) and dst_store.is_available()
-            else None
+        res, todo, _carry_folders = self._plan_consolidate(
+            src, dst, base, seen_since=seen_since
         )
-        res = ConsolidateResult()
-        members, uf = link_all(self.catalog)
-        dst_rows = list(self.catalog.files(dst_store.id))
-        taken = {r["rel_path"] for r in dst_rows}
-        seen = {r["id"] for r in dst_rows if seen_since is None or r["seen_at"] >= seen_since}
-        seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
-        dst_content = {uf.find(fid) for fid in members if fid in seen}
-        todo: list[tuple[sqlite3.Row, str]] = []
-        for row in self.catalog.files(src_store.id):
-            rel, size = row["rel_path"], row["size"]
-            if size < 0:
-                res.no_content += 1
-                continue
-            if size == 0:
-                default_dest = _default_dest(base, rel)
-                if _is_taken(default_dest, seen_paths, dst_local=dst_local):
-                    res.already_present += 1
-                    continue
-                dest = default_dest
-            elif row["id"] not in members:
-                if not any(row[c] for c in HASH_COLUMNS):
-                    res.not_hashed += 1
-                else:
-                    res.already_present += 1  # hard link handled under another name
-                continue
-            else:
-                content = uf.find(row["id"])
-                if content in dst_content:
-                    res.already_present += 1
-                    continue
-                dst_content.add(content)
-                dest = _free_rel(_default_dest(base, rel), taken, dst_local=dst_local)
-            taken.add(dest)
-            todo.append((row, dest))
-            res.planned.append((rel, dest))
-            res.bytes += size
         return res, todo
 
     def consolidate(
@@ -317,10 +471,17 @@ class Transfer:
                         f"files there may be missing from this copy: {unread[0]}"
                     )
         base = src_store.name if subdir is None else subdir.strip("/")
-        res, todo = self.plan_consolidate(src_store, dst_store, base, seen_since=started)
+        res, todo, carry_folders = self._plan_consolidate(
+            src_store, dst_store, base, seen_since=started
+        )
         res.warnings.extend(warnings)
         res.source_unread = source_unread
-        if dry_run or not todo:
+        if dry_run:
+            return res
+
+        if not todo:
+            if isinstance(src_store, LocalDiskStore) and isinstance(dst_store, LocalDiskStore):
+                self._carry_empty_dirs(src_store, dst_store, base, carry_folders, res)
             return res
 
         if not force:
@@ -333,6 +494,7 @@ class Transfer:
 
         if isinstance(src_store, LocalDiskStore) and isinstance(dst_store, LocalDiskStore):
             self._consolidate_local(src_store, dst_store, todo, res, max_bytes=max_bytes)
+            self._carry_empty_dirs(src_store, dst_store, base, carry_folders, res)
             return res
 
         if not src_store.capabilities.rclone_spec or not dst_store.capabilities.rclone_spec:
@@ -343,6 +505,22 @@ class Transfer:
             src_store, dst_store, base, todo, res, max_transfer=max_transfer
         )
         return res
+
+    def _carry_empty_dirs(
+        self,
+        src_store: LocalDiskStore,
+        dst_store: LocalDiskStore,
+        base: str,
+        folders: list[AtomicFolder],
+        res: ConsolidateResult,
+    ) -> None:
+        for folder in folders:
+            dst_folder = _default_dest(base, folder.folder_rel)
+            try:
+                dst_store.carry_empty_dirs(folder.folder_rel, dst_folder, src_store=src_store)
+            except (OSError, ValueError) as e:
+                why = getattr(e, "strerror", None) or str(e)
+                res.failed.append((dst_folder, f"failed to carry empty directories: {why}"))
 
     def _consolidate_local(
         self,
