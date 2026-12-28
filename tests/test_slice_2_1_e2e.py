@@ -159,6 +159,9 @@ def test_slice_2_1_cloud_master_full_lifecycle(tmp_path, capsys, fake_rclone):
     ssd = tmp_path / "ssd"
     cloud_root = tmp_path / "gdrive-root"
     cloud_root.mkdir()
+    # Hardening T5: emulate real Google Drive (md5 only, no sha256) so cross-hash
+    # Known Path reconciliation (md5 <-> sha256) is actually exercised end-to-end.
+    (cloud_root / ".fake-rclone-hashes").write_text("md5\n", encoding="utf-8")
     rules = tmp_path / "rules.toml"
     plan1 = tmp_path / "plan1.csv"
     plan2 = tmp_path / "plan2.csv"
@@ -252,12 +255,12 @@ def test_slice_2_1_organize_undo_does_not_poison_known_paths(tmp_path, capsys):
         """
 [[override]]
 match = ["Inbox"]
-to = "Documents/WrongFolder"
+to = "Documents/WrongFolder/2019"
 """,
         encoding="utf-8",
     )
 
-    write(master, "Inbox/note.pdf", b"plain note pdf bytes")
+    write(master, "Inbox/note.pdf", b"plain note pdf bytes", 1_714_521_600)  # 2024-05-01 UTC
 
     def run(*a: str) -> int:
         return main(["--catalog", db, *a])
@@ -271,7 +274,7 @@ to = "Documents/WrongFolder"
     assert run("organize", "apply", str(plan1)) == 0
     apply_out = capsys.readouterr().out
     run_id = _extract_run_id(apply_out)
-    assert (master / "Documents/WrongFolder/note.pdf").is_file()
+    assert (master / "Documents/WrongFolder/2019/note.pdf").is_file()
 
     assert run("organize", "undo", run_id) == 0
     capsys.readouterr()
@@ -304,11 +307,14 @@ to = "Documents/Poisoned"
     find_out = capsys.readouterr().out
     assert "Inbox/note.pdf" not in find_out
 
+    # Merged from test_tags_cli.py (Hardening T9): undone folder year and name must not leak.
     assert run("tags", "show", "master:Inbox/note.pdf") == 0
     show_out = capsys.readouterr().out
     assert "flag:Poisoned" not in show_out
     assert "WrongFolder" not in show_out
     assert "Previously seen at:" not in show_out
+    assert "year:2019" not in show_out
+    assert "year:2024 (auto)" in show_out
 
 
 def test_slice_2_1_wipe_rescan_preserves_oldest_mtime_and_found_on(tmp_path, capsys):

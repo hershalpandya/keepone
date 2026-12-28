@@ -8,6 +8,7 @@ respecting ``manual > rule > auto`` precedence and ``removed`` tombstones.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Sequence
@@ -241,11 +242,18 @@ def extract_date(
         year, month = min(folder_dates, key=lambda d: (d[0], d[1] is None, d[1] or 0))
         return f"{year:04d}", f"{month:02d}" if month is not None else None
 
-    # Tier 3: oldest UTC mtime across copies and Known Paths
-    mtimes = [m.mtime for m in members if m.mtime is not None and m.mtime >= 0]
-    mtimes.extend(kp.mtime for kp in known_paths if kp.mtime is not None and kp.mtime >= 0)
-    if mtimes:
-        dt = datetime.fromtimestamp(min(mtimes), tz=UTC)
+    # Tier 3: oldest valid UTC mtime across copies and Known Paths
+    mtimes = [m.mtime for m in members if m.mtime is not None and math.isfinite(m.mtime) and m.mtime >= 0]
+    mtimes.extend(
+        kp.mtime
+        for kp in known_paths
+        if kp.mtime is not None and math.isfinite(kp.mtime) and kp.mtime >= 0
+    )
+    for ts_val in sorted(mtimes):
+        try:
+            dt = datetime.fromtimestamp(ts_val, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            continue
         if _MIN_YEAR <= dt.year <= max_year:
             return f"{dt.year:04d}", f"{dt.month:02d}"
 
@@ -292,17 +300,11 @@ def auto_tag(
         all_paths = _union_paths(ms, kps)
 
         kind = "other"
-        for path in _iter_member_paths(ms):
+        for path in all_paths:
             classified = classify_kind(PurePosixPath(path).name)
             if classified != "other":
                 kind = classified
                 break
-        if kind == "other":
-            for kp in kps:
-                classified = classify_kind(PurePosixPath(kp.rel_path).name)
-                if classified != "other":
-                    kind = classified
-                    break
 
         year, month = extract_date(ms, current_year=current_year, known_paths=kps)
         found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})

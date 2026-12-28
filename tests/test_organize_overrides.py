@@ -604,3 +604,47 @@ to = "Vault/TaxDocs/{subpath?}"
     finally:
         cat.close()
 
+
+def test_override_subpath_sanitizes_known_path_segments_and_dedupes_unhashed_base(
+    tmp_path: Path,
+) -> None:
+    """Hardening T3/T8: {subpath?} sanitizes illegal chars from Known Paths and dedupes unhashed base."""
+    cat = _make_catalog(tmp_path)
+    try:
+        rules = tmp_path / "rules.toml"
+        rules.write_text(
+            """
+[[override]]
+match = ["Tax Returns"]
+to = "Archive/Taxes/{subpath?}"
+""",
+            encoding="utf-8",
+        )
+
+        # T3: Known Path has OS-illegal characters in subpath segments -> must be sanitized.
+        _add_file(cat, "master", "Inbox/w2.pdf", sha256="aa" * 32)
+        cat.record_known_path(
+            f"sha256:{'aa' * 32}",
+            "other",
+            "Drop/Tax Returns/2024:Q1*/w2.pdf",
+            mtime=1_700_000_000.0,
+        )
+
+        # T8: Unhashed file already sitting under the override target base -> must plan as KEEP.
+        _add_file(cat, "master", "Archive/Taxes/Tax Returns/2024/1099.pdf", sha256=None)
+        cat.commit()
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        by_src = {r.src_path: r for r in plan.rows}
+
+        r_san = by_src["Inbox/w2.pdf"]
+        assert r_san.action == ACTION_MOVE
+        assert ":" not in r_san.dst_path and "*" not in r_san.dst_path
+        assert r_san.dst_path == "Archive/Taxes/2024_Q1_/w2.pdf"
+
+        r_keep = by_src["Archive/Taxes/Tax Returns/2024/1099.pdf"]
+        assert r_keep.action == ACTION_KEEP
+        assert r_keep.dst_path == "Archive/Taxes/Tax Returns/2024/1099.pdf"
+    finally:
+        cat.close()
+

@@ -327,3 +327,69 @@ def test_suggest_rules_excludes_protected_temp_and_strips_review_prefix(tmp_path
         res = suggest_rules(c, min_files=5)
         assert [s.name for s in res.suggestions] == ["Taxes"]
         assert res.suggestions[0].file_count == 5
+
+
+def test_suggest_rules_does_not_double_count_hash_conflict_files(tmp_path):
+    """Hardening A2/B3: a file that later enters a hash-conflict group must not be counted twice."""
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        store = c.add_store("ssd", "/fake/ssd", provider="ssd")
+        c.upsert_file(
+            store.id,
+            "ConflictFolder/a.bin",
+            size=100,
+            mtime=10.0,
+            hashes={"sha256": "s1", "md5": "m_shared"},
+            seen_at=100.0,
+        )
+        c.upsert_file(
+            store.id,
+            "ConflictFolder/b.bin",
+            size=100,
+            mtime=10.0,
+            hashes={"sha256": "s2", "md5": "m_shared"},
+            seen_at=100.0,
+        )
+        c.commit()
+
+        res = suggest_rules(c, min_files=1)
+        by_name = {s.name: s for s in res.suggestions}
+        assert by_name["ConflictFolder"].file_count == 2
+
+
+def test_render_suggested_rules_escapes_bidi_and_c1_controls(tmp_path):
+    """Hardening S6: rules.toml output must escape Unicode bidi overrides and C1 control chars."""
+    from keepone.tags_suggest import FolderSuggestion, SuggestResult, render_suggested_rules
+
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        store = c.add_store("ssd", "/fake/ssd", provider="ssd")
+        for i in range(5):
+            c.upsert_file(
+                store.id,
+                f"Trip\u202eSecret/p{i}.jpg",
+                size=100,
+                mtime=10.0,
+                device=1,
+                inode=i + 1,
+                seen_at=100.0,
+            )
+        c.commit()
+
+        rendered = render_suggested_rules(suggest_rules(c, min_files=5))
+        assert "\u202e" not in rendered
+        assert "\\u202e" in rendered
+
+    # Also verify C1 control characters are escaped if passed directly to render_suggested_rules.
+    c1_rendered = render_suggested_rules(
+        SuggestResult(
+            suggestions=(
+                FolderSuggestion(
+                    facet="topic", name="Bad\x9b31m", pattern="bad\x9b31m", file_count=5
+                ),
+            ),
+            min_files=5,
+        )
+    )
+    assert "\x9b" not in c1_rendered
+    assert "\\u009b" in c1_rendered

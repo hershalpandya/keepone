@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from .catalog import HASH_COLUMNS, Catalog, KnownPath, StoreRecord
+from .catalog import Catalog, KnownPath, StoreRecord, content_key_for_hashes
 from .csv_plan import read_rows, write_rows
 from .organize_rules import (
     DOCUMENT_CATEGORIES,
@@ -414,20 +414,18 @@ def _resolve_atomic_folders(
             )
             continue
 
-        # Empty .keepone-bundle: check path-based [[override]] first.
+        # Empty .keepone-bundle: check path-based [[override]] in rules.toml order
+        # (matching _match_override precedence across current folder and Known Paths).
         matched_override: OverrideRule | None = None
         path_overrides = [ov for ov in config.overrides if not ov.requires_tags]
         stripped_folder = _strip_review_prefix(folder_rel)
+        prefixes = bundle_known_prefixes.get(folder_rel, ()) if bundle_known_prefixes else ()
         for ov in path_overrides:
-            if ov.matches_path(stripped_folder):
+            if ov.matches_path(stripped_folder) or any(
+                ov.matches_path(prefix) for prefix in prefixes
+            ):
                 matched_override = ov
                 break
-        if matched_override is None and bundle_known_prefixes:
-            prefixes = bundle_known_prefixes.get(folder_rel, ())
-            for ov in path_overrides:
-                if any(ov.matches_path(prefix) for prefix in prefixes):
-                    matched_override = ov
-                    break
 
         if matched_override is not None:
             rendered_dir, missing = matched_override.template.render(values)
@@ -1226,12 +1224,39 @@ def find_sidecar_ids(catalog: Catalog) -> set[int]:
     return found
 
 
-def _fallback_content_key(row: sqlite3.Row) -> str | None:
-    for col in HASH_COLUMNS:
-        digest = row[col]
-        if digest:
-            return f"{col}:{digest}"
-    return None
+def _collect_bundle_known_prefixes(
+    file_rows: Sequence[sqlite3.Row],
+    atomic_folders: Mapping[str, _AtomicFolder],
+    organize_store_id: int,
+    idx: _ContentIndex,
+    known_paths_ordered: Mapping[str, tuple[KnownPath, ...]],
+    kp_order_key: Callable[[KnownPath], tuple[bool, str, str]],
+) -> dict[str, tuple[str, ...]]:
+    """Collect deduplicated Known Path parent prefixes for each empty ``.keepone-bundle``."""
+    bundle_known_paths: dict[str, list[KnownPath]] = defaultdict(list)
+    for file_row in file_rows:
+        if file_row["size"] <= 0:
+            continue
+        owner = _find_owning_atomic_folder(file_row["rel_path"], atomic_folders)
+        if owner is None or owner.kind != "bundle":
+            continue
+        path_key = (organize_store_id, file_row["rel_path"])
+        if path_key in idx.conflict_group_by_path:
+            continue
+        content_key = idx.path_to_canonical.get(path_key) or content_key_for_hashes(file_row)
+        if content_key is not None:
+            bundle_known_paths[owner.folder_rel].extend(known_paths_ordered.get(content_key, ()))
+    bundle_known_prefixes: dict[str, tuple[str, ...]] = {}
+    for folder_rel, kps in bundle_known_paths.items():
+        seen_prefixes: set[str] = set()
+        deduped: list[str] = []
+        for kp in sorted(kps, key=kp_order_key):
+            for prefix in _parent_dir_prefixes(kp.rel_path):
+                if prefix not in seen_prefixes:
+                    seen_prefixes.add(prefix)
+                    deduped.append(prefix)
+        bundle_known_prefixes[folder_rel] = tuple(deduped)
+    return bundle_known_prefixes
 
 
 def build_organize_plan(
@@ -1271,29 +1296,14 @@ def build_organize_plan(
     atomic_folders = _detect_atomic_folders(
         [r["rel_path"] for r in file_rows], known_store_names
     )
-    bundle_known_paths: dict[str, list[KnownPath]] = defaultdict(list)
-    for file_row in file_rows:
-        if file_row["size"] <= 0:
-            continue
-        owner = _find_owning_atomic_folder(file_row["rel_path"], atomic_folders)
-        if owner is None or owner.kind != "bundle":
-            continue
-        path_key = (organize_store.id, file_row["rel_path"])
-        if path_key in idx.conflict_group_by_path:
-            continue
-        content_key = idx.path_to_canonical.get(path_key) or _fallback_content_key(file_row)
-        if content_key is not None:
-            bundle_known_paths[owner.folder_rel].extend(known_paths_ordered.get(content_key, ()))
-    bundle_known_prefixes: dict[str, tuple[str, ...]] = {}
-    for folder_rel, kps in bundle_known_paths.items():
-        seen_prefixes: set[str] = set()
-        deduped: list[str] = []
-        for kp in sorted(kps, key=_kp_order_key):
-            for prefix in _parent_dir_prefixes(kp.rel_path):
-                if prefix not in seen_prefixes:
-                    seen_prefixes.add(prefix)
-                    deduped.append(prefix)
-        bundle_known_prefixes[folder_rel] = tuple(deduped)
+    bundle_known_prefixes = _collect_bundle_known_prefixes(
+        file_rows,
+        atomic_folders,
+        organize_store.id,
+        idx,
+        known_paths_ordered,
+        _kp_order_key,
+    )
     resolved_atomic = _resolve_atomic_folders(
         atomic_folders, config, organize_store, bundle_known_prefixes
     )
@@ -1325,7 +1335,7 @@ def build_organize_plan(
         has_conflict = path_key in idx.conflict_group_by_path
         content_key = idx.path_to_canonical.get(path_key)
         if content_key is None and not has_conflict:
-            content_key = _fallback_content_key(file_row)
+            content_key = content_key_for_hashes(file_row)
 
         file_known_paths: tuple[str, ...] = ()
         if content_key is not None and file_row["size"] > 0 and not has_conflict:

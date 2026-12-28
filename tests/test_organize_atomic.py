@@ -500,3 +500,101 @@ to = "Archive/Projects/{atomic_name}"
     assert rows2["Archive/Projects/Acme/docs/brief.pdf"]["dst_path"] == (
         "Archive/Projects/Acme/docs/brief.pdf"
     )
+
+
+def test_empty_bundle_override_precedence_respects_rules_order_on_rerun(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Hardening A1/B1: rules.toml order must win over current-path match on re-run."""
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    rules = tmp_path / "rules.toml"
+    plan1 = tmp_path / "plan1.csv"
+    plan2 = tmp_path / "plan2.csv"
+
+    rules.write_text(
+        """
+[[override]]
+match = ["Client Intake"]
+to = "Archive/Projects/{atomic_name}"
+
+[[override]]
+match = ["Archive"]
+to = "WrongArchive/{atomic_name}"
+""",
+        encoding="utf-8",
+    )
+
+    write(master, "Client Intake/Acme/.keepone-bundle", b"")
+    write(master, "Client Intake/Acme/brief.pdf", b"acme brief contents")
+
+    def run(*args: str) -> int:
+        return main(["--catalog", db, *args])
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan1)) == 0
+    assert run("organize", "apply", str(plan1)) == 0
+    capsys.readouterr()
+
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan2)) == 0
+    rows2 = {r["src_path"]: r for r in _read_csv(plan2)}
+    assert rows2["Archive/Projects/Acme/.keepone-bundle"]["action"] == ACTION_KEEP
+    assert rows2["Archive/Projects/Acme/.keepone-bundle"]["dst_path"] == (
+        "Archive/Projects/Acme/.keepone-bundle"
+    )
+    assert rows2["Archive/Projects/Acme/brief.pdf"]["action"] == ACTION_KEEP
+    assert rows2["Archive/Projects/Acme/brief.pdf"]["dst_path"] == (
+        "Archive/Projects/Acme/brief.pdf"
+    )
+
+
+def test_empty_bundle_ignores_empty_and_conflict_known_paths_and_tag_overrides(
+    tmp_path: Path,
+) -> None:
+    """Hardening T2/T4: empty files, hash-conflict files, and tag-gated overrides cannot hijack bundles."""
+    master = tmp_path / "master"
+    rules = tmp_path / "rules.toml"
+    rules.write_text(
+        """
+[[override]]
+match = ["Client Intake"]
+tags = { topic = "Secret" }
+to = "TagHijacked/{atomic_name}"
+
+[[override]]
+match = ["Client Intake"]
+to = "PathHijacked/{atomic_name}"
+""",
+        encoding="utf-8",
+    )
+
+    with Catalog(tmp_path / "cat.db") as cat:
+        write(master, "Inbox/PackA/.keepone-bundle", b"")
+        write(master, "Inbox/PackB/.keepone-bundle", b"")
+        st = cat.add_store("master", str(master), provider="ssd", priority=100)
+        # Bundle 1: only has a 0-byte hashed file + a hash-conflict file whose Known Paths match override[2].
+        cat.upsert_file(st.id, "Inbox/PackA/.keepone-bundle", 0, 1.0, hashes={"sha256": "e3b0c442"})
+        cat.upsert_file(
+            st.id, "Inbox/PackA/conflict.bin", 50, 1.0, hashes={"sha256": "s1", "md5": "m_shared"}
+        )
+        cat.upsert_file(
+            st.id, "Other/conflict2.bin", 50, 1.0, hashes={"sha256": "s2", "md5": "m_shared"}
+        )
+        cat.record_known_path("sha256:e3b0c442", "ssd", "Client Intake/X/.keepone-bundle", 1.0)
+        cat.record_known_path("sha256:s1", "ssd", "Client Intake/X/conflict.bin", 1.0)
+
+        # Bundle 2: real hashed file with Known Path matching override[1] (tag-gated) and override[2] (path-only).
+        cat.upsert_file(st.id, "Inbox/PackB/.keepone-bundle", 0, 1.0)
+        cat.upsert_file(st.id, "Inbox/PackB/doc.pdf", 100, 1.0, hashes={"sha256": "s_real"})
+        cat.record_known_path("sha256:s_real", "ssd", "Client Intake/PackB/doc.pdf", 1.0)
+        cat.commit()
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        by_src = {r.src_path: r for r in plan.rows}
+
+        # PackA must NOT be hijacked by empty-file or conflict-file Known Paths -> falls through to default Bundles/.
+        assert by_src["Inbox/PackA/conflict.bin"].dst_path == "Bundles/PackA/conflict.bin"
+        # PackB must skip tag-gated override[1] ("TagHijacked") and match path-only override[2] ("PathHijacked").
+        assert by_src["Inbox/PackB/doc.pdf"].dst_path == "PathHijacked/PackB/doc.pdf"

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__
-from .catalog import Catalog, default_catalog_path
+from .catalog import Catalog, default_catalog_path, normalize_known_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
 from .organize import (
@@ -40,7 +40,6 @@ from .tags import (
     export_tags,
     find_items,
     import_tags,
-    known_paths_by_key,
     remove_tags,
     render_suggested_rules,
     show_tags,
@@ -59,6 +58,11 @@ def echo(*values: object, end: str = "\n", file: TextIO | None = None) -> None:
     """``print`` for text that may contain file names."""
     text = " ".join(str(v) for v in values)
     print(_UNSAFE_TEXT.sub(lambda m: ascii(m[0])[1:-1], text), end=end, file=file)
+
+
+def _safe_inline(value: str) -> str:
+    """Escape line breaks in untrusted single-line values so they cannot spoof CLI output lines."""
+    return value.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _catalog(args) -> Catalog:
@@ -486,35 +490,34 @@ def cmd_tags_show(args) -> int:
             label = args.target if args.target is not None else " ".join(args.where or [])
             echo(f"No hashed items found for {label}")
             return 0
-        known_by_key = known_paths_by_key(c)
         for entry in items:
-            echo(entry.content_key)
+            echo(_safe_inline(entry.content_key))
             if entry.members:
                 for m in entry.members:
-                    echo(f"  copy: {m.store.name}:{m.rel_path}")
+                    echo(f"  copy: {_safe_inline(m.store.name)}:{_safe_inline(m.rel_path)}")
             else:
                 echo("  (no present copies)")
             if entry.tags:
                 for t in entry.tags:
-                    echo(f"  {t.facet}:{t.value} ({t.origin})")
+                    echo(f"  {_safe_inline(t.facet)}:{_safe_inline(t.value)} ({t.origin})")
             else:
                 echo("  (no tags)")
             current_paths = {
-                (m.store.name, p)
+                (m.store.name, normalize_known_path(p) or p)
                 for m in entry.members
                 for p in (m.rel_path, *m.aliases)
             }
             previous_paths = sorted(
                 {
                     (kp.store_name, kp.rel_path)
-                    for kp in known_by_key.get(entry.content_key, ())
+                    for kp in entry.known_paths
                     if (kp.store_name, kp.rel_path) not in current_paths
                 }
             )
             if previous_paths:
                 echo("  Previously seen at:")
                 for store_name, rel_path in previous_paths:
-                    echo(f"    {store_name}:{rel_path}")
+                    echo(f"    {_safe_inline(store_name)}:{_safe_inline(rel_path)}")
     return 0
 
 
@@ -734,7 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-files",
         type=int,
         default=5,
-        help="minimum number of present copies in a folder (default: %(default)s)",
+        help="minimum number of copies or Known Paths in a folder (default: %(default)s)",
     )
     tsug.add_argument(
         "--rules",
@@ -767,7 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
     tr.set_defaults(func=cmd_tags_remove)
 
-    ts = tags_sub.add_parser("show", help="show copies and active tags for files, a content key, or --where matches")
+    ts = tags_sub.add_parser("show", help="show copies, active tags, and historical Known Paths for files, a content key, or --where matches")
     ts.add_argument("target", nargs="?", default=None, help="<store>:<rel_path> or raw content key (<algo>:<digest>)")
     ts.add_argument("--where", action="append", default=None, metavar="QUERY", help="select items matching a query (repeatable)")
     ts.set_defaults(func=cmd_tags_show)
@@ -776,11 +779,11 @@ def build_parser() -> argparse.ArgumentParser:
     tsum.add_argument("--facet", help="filter counts to a single facet")
     tsum.set_defaults(func=cmd_tags_summary)
 
-    texp = tags_sub.add_parser("export", help="export tags and tombstones to a portable JSONL file")
+    texp = tags_sub.add_parser("export", help="export tags, tombstones, and Known Paths to a portable JSONL file")
     texp.add_argument("out", help="output JSONL file path")
     texp.set_defaults(func=cmd_tags_export)
 
-    timp = tags_sub.add_parser("import", help="import tags and tombstones from a portable JSONL file")
+    timp = tags_sub.add_parser("import", help="import tags, tombstones, and Known Paths from a portable JSONL file")
     timp.add_argument("src", help="input JSONL file path")
     timp.add_argument("--dry-run", action="store_true", help="preview changes without modifying the catalog")
     timp.set_defaults(func=cmd_tags_import)

@@ -546,3 +546,119 @@ def test_import_paths_backward_compat_and_validation(tmp_path):
             import_tags(dst, non_str)
         assert list(dst.db.execute("SELECT * FROM tags")) == []
         assert dst.get_known_paths() == []
+
+
+def test_import_size_mismatch_does_not_poison_local_key(tmp_path):
+    """Hardening S1: a size-mismatched record must not fall back to writing onto a colliding local key."""
+    jsonl = tmp_path / "evil.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "content_key": "sha256:aaa111",
+                "hashes": {"sha256": "aaa111"},
+                "size": 999,
+                "paths": ["evil:Tax/2025/notes.pdf"],
+                "tags": [
+                    {
+                        "facet": "topic",
+                        "value": "Poison",
+                        "origin": "manual",
+                        "status": "active",
+                        "updated_at": 10.0,
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        st = dst.add_store("master", str(tmp_path / "master"), provider="ssd", priority=100)
+        dst.upsert_file(st.id, "inbox/notes.pdf", 100, 1.0, hashes={"sha256": "aaa111"})
+        dst.commit()
+
+        res = import_tags(dst, jsonl)
+        assert res.matched_local == 0
+        assert res.tags_added == 0
+        # Neither poisoned Known Path nor poisoned Tag may land on sha256:aaa111.
+        kps = [(kp.store_name, kp.rel_path) for kp in dst.get_known_paths("sha256:aaa111")]
+        assert ("evil", "Tax/2025/notes.pdf") not in kps
+        assert show_tags(dst, "sha256:aaa111")[0].tags == []
+
+
+def test_import_skips_known_paths_for_empty_cloud_native_and_conflict_keys(tmp_path):
+    """Hardening S4/B2: import_tags must not record Known Paths for size<=0 or hash-conflict keys."""
+    jsonl = tmp_path / "excluded.jsonl"
+    records = [
+        {"content_key": "sha256:empty_sha", "size": 0, "paths": ["ssd:empty.txt"], "tags": []},
+        {"content_key": "sha256:gdoc_sha", "size": -1, "paths": ["gdrive:doc.gdoc"], "tags": []},
+        {"content_key": "sha256:local_empty", "size": None, "paths": ["ssd:zero.txt"], "tags": []},
+        {
+            "content_key": "sha256:c1",
+            "hashes": {"sha256": "c1", "md5": "m_conf"},
+            "size": 50,
+            "paths": ["ssd:conflict/a.bin"],
+            "tags": [],
+        },
+    ]
+    jsonl.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        st = dst.add_store("master", str(tmp_path / "master"), provider="ssd", priority=100)
+        dst.upsert_file(st.id, "zero.txt", 0, 1.0, hashes={"sha256": "local_empty"})
+        dst.upsert_file(st.id, "a.bin", 50, 1.0, hashes={"sha256": "c1", "md5": "m_conf"})
+        dst.upsert_file(st.id, "b.bin", 50, 1.0, hashes={"sha256": "c2", "md5": "m_conf"})
+        dst.commit()
+        before = {(kp.content_key, kp.store_name, kp.rel_path) for kp in dst.get_known_paths()}
+
+        import_tags(dst, jsonl)
+        after = {(kp.content_key, kp.store_name, kp.rel_path) for kp in dst.get_known_paths()}
+        assert after == before
+
+
+def test_export_includes_untagged_keys_with_known_paths_and_sets_0600_mode(tmp_path):
+    """Hardening A3/D2 (owner Option 1) & S7: untagged Known Paths export with tags=[]; file is 0o600."""
+    import os
+    import stat
+
+    out_file = tmp_path / "tags.jsonl"
+    with Catalog(tmp_path / "src.db") as src:
+        st = src.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=10)
+        src.upsert_file(st.id, "Taxes/2024/w2.pdf", 500, 1.0, hashes={"sha256": "s_untagged"})
+        # Conflict files should NOT be exported via known_paths
+        src.upsert_file(st.id, "Conf/a.bin", 50, 1.0, hashes={"sha256": "s_c1", "md5": "m_c"})
+        src.upsert_file(st.id, "Conf/b.bin", 50, 1.0, hashes={"sha256": "s_c2", "md5": "m_c"})
+        src.commit()
+
+        exp = export_tags(src, out_file)
+        assert exp.exported_keys == 1
+        assert exp.exported_tags == 0
+
+    lines = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["content_key"] == "sha256:s_untagged"
+    assert lines[0]["paths"] == ["ssd:Taxes/2024/w2.pdf"]
+    assert lines[0]["tags"] == []
+
+    if os.name == "posix":
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+
+
+def test_export_does_not_recover_conflicted_historical_companion_hashes(tmp_path):
+    """Hardening V1: wiped hash-conflict pairs must not export conflicted companion hashes."""
+    out_file = tmp_path / "tags.jsonl"
+    with Catalog(tmp_path / "src.db") as src:
+        st = src.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=10)
+        src.upsert_file(st.id, "Secret/a.bin", 100, 1.0, hashes={"sha256": "s1", "md5": "m_shared"})
+        src.upsert_file(st.id, "Secret/b.bin", 100, 1.0, hashes={"sha256": "s2", "md5": "m_shared"})
+        # Wipe the store so both rows become present = 0
+        src.mark_missing(st.id, seen_before=1e12)
+        src.commit()
+
+        export_tags(src, out_file)
+
+    lines = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
+    for rec in lines:
+        if rec["content_key"] == "sha256:s1":
+            assert "md5" not in rec["hashes"]

@@ -6,7 +6,9 @@ plugged in one at a time; cloud accounts are listed through rclone.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Iterator, Mapping
@@ -115,28 +117,38 @@ def content_key_for_hashes(hashes: Mapping[str, str | None] | sqlite3.Row) -> st
     return None
 
 
+_UNSAFE_KNOWN_PATH_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WIN_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+
+
 def normalize_known_path(rel_path: str) -> str | None:
     """Validate and normalise a relative path for ``known_paths``.
 
-    Returns ``None`` for empty/whitespace paths, protected/internal KeepOne paths,
-    temporary swap names, and paths that become empty after stripping repeated
-    leading ``_Review/`` prefixes.
+    Returns ``None`` for empty/whitespace paths, absolute or drive-prefixed paths,
+    paths containing control characters or ``.``/``..`` traversal segments,
+    protected/internal KeepOne paths, temporary swap names, and paths that become
+    empty after stripping repeated leading ``_Review/`` prefixes.
     """
     if not isinstance(rel_path, str) or not rel_path.strip():
         return None
+    if _UNSAFE_KNOWN_PATH_CHARS.search(rel_path):
+        return None
+    if rel_path.startswith(("/", "\\")) or _WIN_DRIVE_PREFIX.match(rel_path):
+        return None
     raw = rel_path.replace("\\", "/")
     raw_parts = [p for p in raw.split("/") if p]
-    if not raw_parts:
+    if not raw_parts or any(seg in (".", "..") for seg in raw_parts):
         return None
     if is_protected_path(raw) or any(TEMP_MARKER in seg for seg in raw_parts):
         return None
     parts = list(raw_parts)
-    while parts and parts[0] == REVIEW_FOLDER:
+    review_cf = REVIEW_FOLDER.casefold()
+    while parts and parts[0].casefold() == review_cf:
         parts.pop(0)
     if not parts:
         return None
     norm = "/".join(parts)
-    if is_protected_path(norm) or any(TEMP_MARKER in seg for seg in parts):
+    if is_protected_path(norm):
         return None
     return norm
 
@@ -352,12 +364,21 @@ class Catalog:
         Returns ``False`` if ``content_key`` is empty or ``rel_path`` is excluded.
         Does not auto-commit.
         """
-        if not content_key:
+        if not content_key or not isinstance(store_name, str):
+            return False
+        clean_store = store_name.strip()
+        if not clean_store or _UNSAFE_KNOWN_PATH_CHARS.search(clean_store):
             return False
         norm = normalize_known_path(rel_path)
         if norm is None:
             return False
-        seen_ts = time.time() if first_seen_at is None else first_seen_at
+        if mtime is not None and not math.isfinite(mtime):
+            mtime = None
+        seen_ts = (
+            time.time()
+            if (first_seen_at is None or not math.isfinite(first_seen_at))
+            else first_seen_at
+        )
         self.db.execute(
             """
             INSERT INTO known_paths(content_key, store_name, rel_path, mtime, first_seen_at)
@@ -370,7 +391,7 @@ class Catalog:
                 END,
                 first_seen_at = MIN(known_paths.first_seen_at, excluded.first_seen_at)
             """,
-            (content_key, store_name, norm, mtime, seen_ts),
+            (content_key, clean_store, norm, mtime, seen_ts),
         )
         return True
 

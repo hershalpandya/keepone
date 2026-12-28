@@ -579,3 +579,74 @@ def test_known_paths_by_key_projects_without_mutating_db(tmp_path: Path) -> None
         raw_md5 = catalog.get_known_paths("md5:m1")
         assert len(raw_md5) == 1
         assert raw_md5[0].content_key == "md5:m1"
+
+
+def test_normalize_and_record_known_path_hardening(tmp_path: Path) -> None:
+    """Hardening S2/S3/S5/C6/T6/T7: path validation, store_name, non-finite mtime, size==-1, backslashes."""
+    with Catalog(tmp_path / "catalog.db") as catalog:
+        bad_paths = [
+            "../../etc/passwd",
+            "./.keepone/catalog.db",
+            "Photos/../../.keepone/catalog.db",
+            "C:/Windows/System32/cmd.exe",
+            "c:\\Users\\x\\a.txt",
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "Photos/\x00hidden/a.jpg",
+            "Photos/\x1b[31mRED\x1b[0m/a.jpg",
+            "Photos/a.jpg\n  copy: master:fake.jpg",
+            r"_Review\.keepone\secret.txt",
+            "a/./b.jpg",
+        ]
+        for bad in bad_paths:
+            assert catalog.record_known_path("sha256:x", "ssd", bad, 10.0) is False, f"accepted {bad!r}"
+
+        # Invalid store_name rejected
+        for bad_store in ("", "   ", "bad\nstore", "bad\x00store", "bad\x1bstore"):
+            assert catalog.record_known_path("sha256:x", bad_store, "docs/a.pdf", 10.0) is False
+
+        # Backslash normalization + case-insensitive _Review stripping
+        assert catalog.record_known_path("sha256:x", "ssd", r"_Review\docs\note.md", 10.0, 20.0) is True
+        assert catalog.record_known_path("sha256:x", "ssd", "_review/docs/note2.md", 10.0, 20.0) is True
+
+        # Non-finite mtime is coerced to None; non-finite first_seen_at falls back to current time (V3)
+        assert catalog.record_known_path("sha256:nf", "ssd", "docs/inf.pdf", float("inf"), 20.0) is True
+        assert catalog.record_known_path("sha256:nan", "ssd", "docs/nan.pdf", float("nan"), float("nan")) is True
+
+        # Direct record_file_known_path rejects cloud-native size == -1 (T6)
+        gd = catalog.add_store("gdrive", "gdrive:", provider="gdrive", priority=10)
+        catalog.upsert_file(gd.id, "gdoc.gdoc", -1, 10.0, hashes={"md5": "m_gdoc"})
+        fid = next(catalog.files(gd.id))["id"]
+        assert catalog.record_file_known_path(fid) is False
+
+        catalog.commit()
+
+        assert [(kp.rel_path, kp.mtime) for kp in catalog.get_known_paths("sha256:x")] == [
+            ("docs/note.md", 10.0),
+            ("docs/note2.md", 10.0),
+        ]
+        assert catalog.get_known_paths("sha256:nf")[0].mtime is None
+        assert catalog.get_known_paths("sha256:nan")[0].mtime is None
+        assert catalog.get_known_paths("md5:m_gdoc") == []
+
+
+def test_known_paths_by_key_excludes_hash_conflict_keys(tmp_path: Path) -> None:
+    """Hardening A2: known_paths_by_key must not leak keys belonging to a hash-conflict group."""
+    from keepone.tags import known_paths_by_key
+
+    with Catalog(tmp_path / "catalog.db") as catalog:
+        ssd = catalog.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=10)
+        # First file inserted before conflict exists -> recorded in known_paths under sha256:s1.
+        catalog.upsert_file(
+            ssd.id, "Secret/a.bin", 100, 1.0, hashes={"sha256": "s1", "md5": "m_shared"}
+        )
+        # Second file creates a hash conflict on m_shared.
+        catalog.upsert_file(
+            ssd.id, "Secret/b.bin", 100, 1.0, hashes={"sha256": "s2", "md5": "m_shared"}
+        )
+        catalog.commit()
+
+        projected = known_paths_by_key(catalog)
+        assert "sha256:s1" not in projected
+        assert "sha256:s2" not in projected
+        assert "md5:m_shared" not in projected

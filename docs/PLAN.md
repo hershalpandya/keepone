@@ -38,13 +38,13 @@ smoke test below comes before any real data.
 | **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
 | **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
 | **Slice 2.2: Whole projects everywhere** | ❓ Owner decision first | **Do this before a real `consolidate` or wiping a drive.** Two projects that share a file (`LICENSE`) both arrive complete, and Sidecars are never dropped. Decision: copy Atomic Folders and Sidecars whole, even when some files are duplicates (recommended), or keep "every unique file exactly once" (M1) |
-| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs, two Drive files with the same name in one folder. Fewer rclone calls per moved file |
+| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs (`Size: -1`), timestamp truncation, two Drive files with the same name in one folder. Fewer rclone calls per moved file and faster cloud tests |
 | **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
 | **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason` |
-| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, and give clean-up and organise one shared journal module |
+| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, and extract a shared `content_index` module |
 
-Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). The first one covered
-Slices 0–2; its [change list](audits/2026-12-hardening.md) says what was fixed and what became the slices above.
+Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). Change lists:
+[Slices 0–2](audits/2026-12-hardening.md), [Slice 2.1](audits/2026-12-slice-2-1.md).
 
 ### Known gaps, not in a slice yet
 * **Photos with only a folder year go to `_Review/`**, because the default `photo` template
@@ -362,11 +362,11 @@ cover all the others and make the Master searchable:
 
 So:
 
-1. **Source of truth:** the `tags` table in the catalog, keyed by content
-   (`sha256:…`). `keepone tags export FILE` writes it as plain text, one line per file with its fingerprints,
-   known paths and tags. To keep it with a cloud Library, copy it there:
+1. **Source of truth:** the `tags` and `known_paths` tables in the catalog, keyed by content
+   (`sha256:…`). `keepone tags export FILE` writes them as plain text (mode `0600`), one line per file with its fingerprints,
+   **Known Paths** (without historical `mtime`) and tags. To keep it with a cloud Library, copy it there:
    `rclone copyto tags.jsonl "gdrive:KeepOne Library/.keepone/tags.jsonl"`. Any
-   program can read it, and `keepone tags import` rebuilds tags on another
+   program can read it, and `keepone tags import` rebuilds both **Tags** and **Known Paths** on another
    computer (for example a family member's) by matching fingerprints.
 2. **Export for photo apps** (Slice 4): XMP sidecars with hierarchical keywords
    (`Person|Mom`, `School|UCLA`). Lightroom, digiKam, darktable and Immich
@@ -394,10 +394,10 @@ the **Catalog**, so rule Tags, `found-on`, and dates survive `organize apply`
 moves and wiped/re-scanned drives.
 
 **Suggestions do most of the work.** `keepone tags suggest` mines every
-folder name across all drives and clouds. It drops generic names (`DCIM`,
+folder name across all drives, clouds, and historical **Known Paths**. It drops generic names (`DCIM`,
 `Desktop`, `New Folder`, `100CANON`…), ranks the rest by how many files sit
 under them, guesses a facet (school-like words → `school`, company-like
-words → `job`, names with a year → `event`), and can write a **starter rules
+words → `job`, event-like words → `event`), and can write a **starter rules
 file** with every suggestion commented out. You uncomment and adjust lines
 instead of typing from scratch:
 

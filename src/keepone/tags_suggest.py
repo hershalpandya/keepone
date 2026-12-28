@@ -1,9 +1,10 @@
 """Starter ``rules.toml`` mining for ``keepone tags suggest``.
 
-Inspects parent folder names across all present catalog copies, filters out
-generic/low-signal names and folders already covered by existing ``rules.toml``
-rules, guesses a likely facet (``school``, ``job``, ``event``, or ``topic``),
-and renders commented-out valid TOML rules annotated with file counts.
+Inspects parent folder names across present catalog copies and historical Known
+Paths, filters out generic/low-signal names and folders already covered by
+existing ``rules.toml`` rules, guesses a likely facet (``school``, ``job``,
+``event``, or ``topic``), and renders commented-out valid TOML rules annotated
+with file counts.
 """
 
 from __future__ import annotations
@@ -15,7 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog, normalize_known_path
+from .tags import _build_content_index, known_paths_by_key
 from .tags_rules import default_rules_path, load_rules, matches_segment, tokenize
+
+_UNSAFE_TOML_CHARS = re.compile("[\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 
 FACET_ORDER: tuple[str, ...] = ("school", "job", "event", "topic")
 
@@ -194,7 +198,7 @@ def suggest_rules(
     min_files: int = 5,
     rules_path: Path | str | None = None,
 ) -> SuggestResult:
-    """Mine parent folder names across present copies and suggest starter rules."""
+    """Mine parent folder names across present copies and Known Paths to suggest starter rules."""
     if min_files < 1:
         raise ValueError(f"min_files must be >= 1, got {min_files}")
 
@@ -202,8 +206,6 @@ def suggest_rules(
         existing_rules = load_rules(rules_path, required=True)
     else:
         existing_rules = load_rules(default_rules_path(catalog.path), required=False)
-
-    from .tags import _build_content_index, known_paths_by_key
 
     counts: Counter[str] = Counter()
     casings: dict[str, Counter[str]] = defaultdict(Counter)
@@ -240,6 +242,8 @@ def suggest_rules(
         _mine_path(norm_rel)
 
     for content_key, known_list in known_paths_by_key(catalog, _index=idx).items():
+        if content_key in idx.conflict_keys:
+            continue
         for kp in known_list:
             norm_rel = normalize_known_path(kp.rel_path)
             if norm_rel is None:
@@ -298,12 +302,17 @@ def render_suggested_rules(result: SuggestResult) -> str:
         lines.append("")
         lines.append(f"# [tags.{facet}]")
         for item in items:
-            key = json.dumps(item.name, ensure_ascii=False)
-            pat = json.dumps(item.pattern, ensure_ascii=False)
+            key = _escape_toml_string(item.name)
+            pat = _escape_toml_string(item.pattern)
             noun = "file" if item.file_count == 1 else "files"
             lines.append(f"# {key} = [{pat}]  # {item.file_count} {noun}")
 
     return "\n".join(lines) + "\n"
+
+
+def _escape_toml_string(value: str) -> str:
+    encoded = json.dumps(value, ensure_ascii=False)
+    return _UNSAFE_TOML_CHARS.sub(lambda m: f"\\u{ord(m[0]):04x}", encoded)
 
 
 def write_suggested_rules(

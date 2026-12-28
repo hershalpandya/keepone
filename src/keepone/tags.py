@@ -37,6 +37,7 @@ class ContentTags:
     content_key: str
     members: list[Member]
     tags: list[TagRecord]
+    known_paths: list[KnownPath] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -266,13 +267,17 @@ def known_paths_by_key(
 
     Stale/weaker keys are projected onto their canonical Content Key in memory;
     collisions on ``(canonical_key, store_name, rel_path)`` merge by oldest
-    non-null ``mtime`` and earliest ``first_seen_at``. Conflict groups remain
-    under their stored key.
+    non-null ``mtime`` and earliest ``first_seen_at``. Conflict groups are
+    excluded.
     """
     idx = _index if _index is not None else _build_content_index(catalog)
     merged: dict[tuple[str, str, str], KnownPath] = {}
     for kp in catalog.get_known_paths():
+        if kp.content_key in idx.conflict_keys:
+            continue
         canonical = idx.alias_to_canonical.get(kp.content_key, kp.content_key)
+        if canonical in idx.conflict_keys:
+            continue
         slot = (canonical, kp.store_name, kp.rel_path)
         existing = merged.get(slot)
         if existing is None:
@@ -519,6 +524,7 @@ def show_tags(
     idx = _build_content_index(catalog)
     reconcile_keys(catalog, _index=idx)
     resolved = _resolve_target_or_where(catalog, target, where, _index=idx, reconcile=False)
+    kp_by_key = known_paths_by_key(catalog, _index=idx)
     out: list[ContentTags] = []
     for content_key in resolved.content_keys:
         rows = catalog.db.execute(
@@ -530,6 +536,7 @@ def show_tags(
                 content_key=content_key,
                 members=list(idx.group_members.get(content_key, [])),
                 tags=[_row_to_tag(r) for r in rows],
+                known_paths=list(kp_by_key.get(content_key, [])),
             )
         )
     return out

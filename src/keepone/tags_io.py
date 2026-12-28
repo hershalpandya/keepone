@@ -1,13 +1,14 @@
-"""Portable JSONL export and import for content-keyed tags.
+"""Portable JSONL export and import for content-keyed Tags and Known Paths.
 
-Exports both active tags and ``removed`` tombstones along with all known hashes,
-file size, and informational store paths so tags can move between catalogs
-without relying on identical file paths or hash algorithms.
+Exports both active Tags and ``removed`` tombstones along with all known hashes,
+file size, and Known Paths so Tags and placement memory can move between
+Catalogs without relying on identical file paths or hash algorithms.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,10 +91,20 @@ def export_tags(catalog: Catalog, out_path: str | Path) -> ExportResult:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     exported_tags = 0
-    sorted_keys = sorted(grouped)
-    with path.open("w", encoding="utf-8") as fh:
+    sorted_keys = sorted(
+        set(grouped) | {ck for ck in kp_by_key if ck not in idx.conflict_keys}
+    )
+    if os.name == "posix":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.chmod(path, 0o600)
+        fh_ctx = os.fdopen(fd, "w", encoding="utf-8")
+    else:
+        fh_ctx = path.open("w", encoding="utf-8")
+    with fh_ctx as fh:
         for ck in sorted_keys:
             hashes: dict[str, str] = {}
+            algo = ""
+            digest = ""
             if ":" in ck:
                 algo, digest = ck.split(":", 1)
                 if algo and digest:
@@ -106,13 +117,36 @@ def export_tags(catalog: Catalog, out_path: str | Path) -> ExportResult:
                     if val:
                         hashes[col] = val
 
-            size = ms[0].size if ms else None
+            size: int | None = ms[0].size if ms else None
+            # If no present copies remain (e.g. a local SSD was wiped after consolidating
+            # to a cloud Store with a weaker hash), recover companion hashes and size from
+            # historical files rows so tags.jsonl still links across hash algorithms on import.
+            if not ms and algo in HASH_COLUMNS and digest and ck not in idx.conflict_keys:
+                hist_rows = catalog.db.execute(
+                    f"SELECT size, sha256, md5, sha1, quickxor FROM files"
+                    f" WHERE {algo} = ? AND size > 0",
+                    (digest,),
+                ).fetchall()
+                hist_sizes = {int(r["size"]) for r in hist_rows}
+                if len(hist_sizes) == 1:
+                    col_vals: dict[str, set[str]] = {c: set() for c in HASH_COLUMNS}
+                    for r in hist_rows:
+                        for c in HASH_COLUMNS:
+                            if r[c]:
+                                col_vals[c].add(r[c])
+                    if all(len(v) <= 1 for v in col_vals.values()):
+                        hist_size = next(iter(hist_sizes))
+                        recovered = {c: next(iter(vals)) for c, vals in col_vals.items() if vals}
+                        if not catalog._has_hash_conflict(hist_size, recovered):
+                            size = hist_size
+                            hashes.update(recovered)
+
             kps = kp_by_key.get(ck, [])
             paths = sorted(
                 {f"{m.store.name}:{p}" for m in ms for p in (m.rel_path, *m.aliases)}
                 | {f"{kp.store_name}:{kp.rel_path}" for kp in kps}
             )
-            tag_dicts = grouped[ck]
+            tag_dicts = grouped.get(ck, [])
             exported_tags += len(tag_dicts)
 
             record = {
@@ -304,23 +338,38 @@ def import_tags(
     tags_unchanged = 0
 
     for record in records:
+        candidates = _candidate_keys(record.content_key, record.hashes)
+        has_conflict = any(cand in idx.conflict_keys for cand in candidates)
         target_ck: str | None = None
-        for cand in _candidate_keys(record.content_key, record.hashes):
+        local_size: int | None = None
+        size_mismatch = False
+        for cand in candidates:
             local_ck = idx.alias_to_canonical.get(cand)
             if local_ck is None:
                 continue
             local_ms = idx.group_members.get(local_ck, [])
             if record.size is not None and local_ms and local_ms[0].size != record.size:
+                size_mismatch = True
                 continue
             target_ck = local_ck
+            local_size = local_ms[0].size if local_ms else None
             matched_local += 1
             break
 
         if target_ck is None:
-            target_ck = _best_fallback_key(record.content_key, record.hashes)
+            fallback_ck = _best_fallback_key(record.content_key, record.hashes)
+            if size_mismatch and fallback_ck in idx.alias_to_canonical:
+                continue
+            target_ck = fallback_ck
             unmatched_preserved += 1
 
-        if not dry_run:
+        allow_known_paths = (
+            (record.size is None or record.size > 0)
+            and (local_size is None or local_size > 0)
+            and not has_conflict
+            and target_ck not in idx.conflict_keys
+        )
+        if not dry_run and allow_known_paths:
             for entry in record.paths:
                 store_name, sep, rel_path = entry.partition(":")
                 if sep and store_name.strip():

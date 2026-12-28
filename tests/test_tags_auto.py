@@ -293,22 +293,43 @@ def test_auto_tag_found_on_includes_known_path_stores(catalog, tmp_path):
 def test_auto_tag_kind_prefers_current_falls_back_to_known_path(catalog, tmp_path):
     master = catalog.add_store("master", str(tmp_path / "master"), provider="ssd", priority=100)
 
-    # Current filename is .pdf (document) even though Known Path was .jpg (photo) -> document wins
+    # Current filename is .pdf (document) even though Known Path was .jpg (photo) -> document wins.
+    # Use store name "aaa_ssd" (< "master") so kps[0] is the historical .jpg Known Path,
+    # proving current-copy precedence rather than alphabetical store order (Hardening T1).
     catalog.upsert_file(
         master.id, "Library/renamed.pdf", 100, _ts(2024, 1, 1), hashes={"sha256": "h_pdf"}
     )
-    catalog.record_known_path("sha256:h_pdf", "ssd", "old/original.jpg", _ts(2020, 1, 1))
+    catalog.record_known_path("sha256:h_pdf", "aaa_ssd", "old/original.jpg", _ts(2020, 1, 1))
 
     # Current filename has no recognized extension (other) -> falls back to Known Path .mp3 (music)
     catalog.upsert_file(
         master.id, "Library/blob", 100, _ts(2024, 1, 1), hashes={"sha256": "h_blob"}
     )
-    catalog.record_known_path("sha256:h_blob", "ssd", "Music/track.mp3", _ts(2020, 1, 1))
+    catalog.record_known_path("sha256:h_blob", "aaa_ssd", "Music/track.mp3", _ts(2020, 1, 1))
     catalog.commit()
 
     auto_tag(catalog, now=10.0, current_year=2026)
     assert _tags_map(catalog, "master:Library/renamed.pdf")["kind"] == ["document"]
     assert _tags_map(catalog, "master:Library/blob")["kind"] == ["music"]
+
+
+def test_extract_date_skips_out_of_range_and_non_finite_mtimes(catalog, tmp_path):
+    """Hardening S5: corrupt/huge/non-finite mtime in known_paths must not crash auto_tag."""
+    master = catalog.add_store("master", str(tmp_path / "master"), provider="ssd", priority=100)
+    # File's only mtime is corrupt/out-of-range (1e15) via known_paths, plus a second file with
+    # both an out-of-range mtime and a valid 2023 mtime.
+    catalog.upsert_file(master.id, "Library/doc.pdf", 100, None, hashes={"sha256": "h_huge"})
+    catalog.db.execute(
+        "INSERT INTO known_paths(content_key, store_name, rel_path, mtime, first_seen_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ("sha256:h_huge", "old_usb", "corrupt/doc.pdf", 1e15, 1.0),
+    )
+    catalog.commit()
+
+    auto_tag(catalog, now=10.0, current_year=2026)
+    tags = _tags_map(catalog, "master:Library/doc.pdf")
+    assert "year" not in tags
+    assert tags["kind"] == ["document"]
 
 
 def test_auto_tag_manual_and_tombstones_beat_known_path_derivations(catalog, tmp_path):

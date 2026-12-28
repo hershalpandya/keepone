@@ -49,7 +49,7 @@ A companion metadata file (such as `IMG_1234.jpg.xmp` or `IMG_1234.xmp`) bound t
 _Avoid_: Companion file, auxiliary file, attachment
 
 **Catalog**:
-The SQLite file (`catalog.db`) that records every file, hash, **Tag** and run across all **Stores**.
+The SQLite file (`catalog.db`) that records every file, hash, **Tag**, **Known Path** and run across all **Stores**.
 _Avoid_: Index, database
 
 **Journal**:

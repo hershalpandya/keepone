@@ -122,14 +122,17 @@ def main(argv):
             return 3
         print("[")
         lines = []
+        want_hash = "--hash" in args
         if root.is_file():
             types = hash_types(root.parent)
             st = root.stat()
-            lines.append(json.dumps({
+            entry = {
                 "Path": root.name, "Name": root.name, "Size": st.st_size, "IsDir": False,
                 "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
-                "Hashes": file_hashes(root, types),
-            }))
+            }
+            if want_hash:
+                entry["Hashes"] = file_hashes(root, types)
+            lines.append(json.dumps(entry))
         elif opt(args, "--max-depth") == "1":
             types = hash_types(root)
             for p in sorted(root.iterdir()):
@@ -142,20 +145,24 @@ def main(argv):
                         "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
                     }))
                 else:
-                    lines.append(json.dumps({
+                    entry = {
                         "Path": p.name, "Name": p.name, "Size": st.st_size, "IsDir": False,
                         "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
-                        "Hashes": file_hashes(p, types),
-                    }))
+                    }
+                    if want_hash:
+                        entry["Hashes"] = file_hashes(p, types)
+                    lines.append(json.dumps(entry))
         else:
             types = hash_types(root)
             for rel, p in sorted(walk(root)):
                 st = p.stat()
-                lines.append(json.dumps({
+                entry = {
                     "Path": rel, "Name": p.name, "Size": st.st_size, "IsDir": False,
                     "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
-                    "Hashes": file_hashes(p, types),
-                }))
+                }
+                if want_hash:
+                    entry["Hashes"] = file_hashes(p, types)
+                lines.append(json.dumps(entry))
         print(",\n".join(lines))
         print("]")
     elif cmd == "moveto":

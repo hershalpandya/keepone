@@ -146,7 +146,8 @@ current locations.
 else the oldest file date. Run it again whenever files or rules change. It
 never undoes your manual Tags or removals.
 
-Move Tags and **Known Paths** to another catalog, or back them up:
+Move Tags and **Known Paths** to another catalog, or back them up (`tags.jsonl` is written
+readable only by you and carries `(Store, rel_path)` **Known Paths**, without historical `mtime`):
 
 ```bash
 keepone tags export tags.jsonl
@@ -237,8 +238,8 @@ A stray marker file at the top of a consolidated drive (`<Store name>/Makefile`)
 
 **Known Paths** remember pre-move locations in the **Catalog**, so re-running
 `tags auto` and `organize plan` after `organize apply` is idempotent.
-Organiser-generated destinations are not recorded as Known Paths, so
-`organize undo` does not leave undone folders behind.
+Organiser-generated destinations are not recorded during `organize apply`, so
+an immediate `organize undo` (before a later `scan`) does not leave undone folders behind.
 
 ## 8. `rules.toml`
 

@@ -268,9 +268,9 @@ you removed, so `tags auto` does not add it again.
 [Content Key](../GLOSSARY.md) (reconciled alongside `tags` on hash promotion; see
 [ADR-0006](adr/0006-content-keyed-known-paths.md)). It records every observed
 `(Store, rel_path)` of a hashed non-empty file from scan, hash, **Transfer**,
-`tags import`, and the pre-move source path of `organize apply`, while excluding
-organiser-generated destinations so `organize undo` never leaves undone folders
-behind. Existing v4 **Catalogs** backfill `known_paths` from `files` and
+`tags import`, and the pre-move source path of `organize apply`, while not recording
+organiser-generated destinations during `organize apply` so an immediate `organize undo`
+never leaves undone folders behind. Existing v4 **Catalogs** backfill `known_paths` from `files` and
 `journal.original_path` on migration to schema version 5.
 
 ## 8. Planned components (designed, not built)

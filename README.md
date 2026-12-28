@@ -13,7 +13,7 @@ organise and tag what is there, without downloading everything first.
   a clean-up until you `purge` it.
 * **Tags** belong to the content, not the path, so they survive moves and renames.
 
-**Status:** Slices 0–2 are built and tested against a stand-in for rclone. KeepOne has
+**Status:** Slices 0–2.1 are built and tested against a stand-in for rclone. KeepOne has
 not yet run against a real Google Drive or OneDrive. Try it on a small
 throwaway folder first ([next steps](docs/PLAN.md)).
 

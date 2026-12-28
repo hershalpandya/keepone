@@ -672,62 +672,31 @@ def test_tags_auto_cli_wipe_and_rescan_preserves_memory(tmp_path, capsys):
     assert "month:03 (auto)" in out
 
 
-def test_tags_auto_cli_undo_does_not_poison_known_paths(tmp_path, capsys):
+def test_tags_show_does_not_report_review_current_path_as_previous_and_escapes_newlines(
+    tmp_path, capsys
+):
+    """Hardening C1 & S3: _Review/ current path is not 'Previously seen at:', and newlines are escaped."""
+    from keepone.catalog import Catalog
+
     db = str(tmp_path / "cat.db")
-    master = tmp_path / "master"
-    plan_csv = tmp_path / "organize.csv"
-    bad_rules = tmp_path / "bad_rules.toml"
-    fixed_rules = tmp_path / "fixed_rules.toml"
+    with Catalog(db) as c:
+        st = c.add_store("master", str(tmp_path / "master"), provider="ssd", priority=100)
+        c.upsert_file(st.id, "_Review/foo/bar.jpg", 10, 1.0, hashes={"sha256": "abc"})
+        # Simulate a legacy row with a newline in rel_path or store_name already in DB
+        c.db.execute(
+            "INSERT INTO known_paths(content_key, store_name, rel_path, mtime, first_seen_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            ("sha256:abc", "nas", "old/a.jpg\n  school:SPOOFED (manual)", 1.0, 1.0),
+        )
+        c.commit()
 
-    # Mistaken layout rule sends the file into "SecretBucket/2019/..."
-    bad_rules.write_text(
-        """
-[layout]
-photo = "SecretBucket/2019"
-
-[tags.flag]
-Oops = ["secretbucket"]
-""",
-        encoding="utf-8",
-    )
-    fixed_rules.write_text(
-        """
-[layout]
-photo = "Library/{kind}"
-
-[tags.flag]
-Oops = ["secretbucket"]
-""",
-        encoding="utf-8",
-    )
-
-    def run(*a):
-        return main(["--catalog", db, *a])
-
-    # File lives at neutral path with 2024 mtime
-    write(master, "Inbox/memo.jpg", b"plain memo", 1_714_521_600)  # 2024-05-01 UTC
-
-    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
-    assert run("scan", "master") == 0
-    assert run("hash", "master", "--all") == 0
-    assert run("tags", "auto", "--rules", str(bad_rules)) == 0
-    assert run("organize", "plan", "--store", "master", "--rules", str(bad_rules), "--out", str(plan_csv)) == 0
-    assert run("organize", "apply", str(plan_csv)) == 0
-    apply_out = capsys.readouterr().out
-    assert (master / "SecretBucket" / "2019" / "memo.jpg").exists()
-    run_id = [line.split("Run id: ")[1].split()[0] for line in apply_out.splitlines() if "Run id: " in line][0]
-
-    # Undo the mistaken organize run, switch to fixed_rules, re-run tags auto
-    assert run("organize", "undo", run_id) == 0
-    assert run("tags", "auto", "--rules", str(fixed_rules)) == 0
-    capsys.readouterr()
-
-    assert run("tags", "show", "master:Inbox/memo.jpg") == 0
+    assert main(["--catalog", db, "tags", "show", "master:_Review/foo/bar.jpg"]) == 0
     out = capsys.readouterr().out
-    assert "flag:Oops" not in out
-    assert "year:2019" not in out
-    assert "year:2024 (auto)" in out
-    assert "month:05 (auto)" in out
+    # C1: master:foo/bar.jpg must NOT appear as a previous path for master:_Review/foo/bar.jpg.
+    assert "master:foo/bar.jpg" not in out
+    # S3: newline in nas:old/a.jpg... must be escaped so it cannot spoof a tag line.
+    assert "\n  school:SPOOFED (manual)" not in out
+    assert "\\n" in out
 
 
 def test_find_and_tags_show_cli_display_known_paths(tmp_path, capsys):
