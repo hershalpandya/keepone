@@ -71,12 +71,12 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Requirement | Status |
 |----|-------------|--------|
 | O1 | Reorganise the Master **by the dimension that suits each kind of data**: photos by year and event, music by artist and album, documents by school / job / topic, code by project. | 🟡 `organize`, by Tags and `[layout]`. Music artist/album and EXIF dates need Slice 3 |
-| O2 | The task is too large to do by hand: the tool must **scan everything and suggest** an organisation and tags. | ✅ `tags suggest` reads folder names across *all copies* of each file |
+| O2 | The task is too large to do by hand: the tool must **scan everything and suggest** an organisation and tags. | ✅ `tags suggest` reads **Known Paths** (current and historical folder names) across *all copies* of each file |
 | O3 | The owner confirms suggestions as **rules** (a simple text file), which the tool applies everywhere. | ✅ `rules.toml` |
 | O4 | **Tags** on every file: year, location, job, school, event, person(s), plus any facet the owner invents, so the Master is **searchable** (`find person:Mom year:2014`). | 🟡 `tags`, `find`. Kind, date and `found-on` are automatic; the rest comes from rules or by hand. GPS location needs Slice 3 |
-| O5 | Tags must be **independent of any operating system** and must **not change when files are moved or renamed**. | ✅ keyed by Content Key; `tags export` writes a portable `tags.jsonl` (you choose where; it is not copied into the Library for you) |
+| O5 | Tags must be **independent of any operating system** and must **not change when files are moved or renamed**. | ✅ keyed by Content Key; `tags export` writes a portable `tags.jsonl` carrying Tags and **Known Paths** (you choose where; it is not copied into the Library for you) |
 | O6 | A file can be organised in **one** folder but found in **many** ways, through tags. | ✅ |
-| O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | ✅ `organize plan/apply/undo` |
+| O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | ✅ `organize plan/apply/undo`; **Known Paths** keep re-runs idempotent |
 | O8 | Files the rules cannot place go to a **review folder**, never to a guessed location. | ✅ `_Review/` |
 | O9 | Photo tags also readable by photo apps (Lightroom, digiKam, darktable, Immich), without rewriting the original files. | 📐 Slice 4 writes XMP Sidecars. Existing Sidecars already move with their photo |
 | O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | 📐 Slice 3 · ❌ Immich/Paperless out of scope |

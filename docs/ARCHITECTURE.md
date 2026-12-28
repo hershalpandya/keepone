@@ -176,7 +176,7 @@ tests/               pytest suite (temp folders + fake rclone, never real data)
 KeepOne needs Python 3.11 or newer and only the standard library, plus the external rclone
 tool for cloud Stores.
 
-## 7. Data model (catalog.db, schema version 4)
+## 7. Data model (catalog.db, schema version 5)
 
 ```mermaid
 erDiagram
@@ -236,6 +236,13 @@ erDiagram
         text status "active | removed"
         real updated_at
     }
+    KNOWN_PATHS {
+        text content_key PK "sha256:..., else md5, sha1, quickxor"
+        text store_name PK
+        text rel_path PK
+        real mtime
+        real first_seen_at
+    }
     META {
         text key PK
         text value "schema_version"
@@ -257,11 +264,20 @@ they have the same `size` and share any hash. Linking is transitive
 becomes known, Tags move to the stronger key. A `removed` row remembers a Tag
 you removed, so `tags auto` does not add it again.
 
+`known_paths` likewise has no foreign key to `files` and joins through the
+[Content Key](../GLOSSARY.md) (reconciled alongside `tags` on hash promotion; see
+[ADR-0006](adr/0006-content-keyed-known-paths.md)). It records every observed
+`(Store, rel_path)` of a hashed non-empty file from scan, hash, **Transfer**,
+`tags import`, and the pre-move source path of `organize apply`, while excluding
+organiser-generated destinations so `organize undo` never leaves undone folders
+behind. Existing v4 **Catalogs** backfill `known_paths` from `files` and
+`journal.original_path` on migration to schema version 5.
+
 ## 8. Planned components (designed, not built)
 
 ```mermaid
 flowchart LR
-    subgraph Built["Built (Slices 0–2)"]
+    subgraph Built["Built (Slices 0–2.1)"]
         CAT[("catalog.db")]
         TAGS["tags*.py"]
         ORG["organize*.py"]

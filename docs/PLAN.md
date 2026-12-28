@@ -9,14 +9,14 @@ Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 
 ## 0. Current status and next steps (December 2026)
 
-**Built and tested:** Slices 0, 1 and 2, on top of v0.2. That covers cataloguing, duplicate
-reports, clean-up with Quarantine, consolidation, restore, Tags, `find`,
+**Built and tested:** Slices 0, 1, 2 and 2.1, on top of v0.2. That covers cataloguing, duplicate
+reports, clean-up with Quarantine, consolidation, restore, Tags, **Known Paths**, `find`,
 and organising with undo. [USAGE.md](USAGE.md) explains every command.
 
 **Not yet tried on real clouds.** All cloud tests use a stand-in for rclone. The
 smoke test below comes before any real data.
 
-**Not built:** Slices 2.1 to 5.
+**Not built:** Slices 2.2 to 5.
 
 **Decisions:** see [REQUIREMENTS.md §7](REQUIREMENTS.md#7-decisions-resolved-december-2026).
 
@@ -36,7 +36,7 @@ smoke test below comes before any real data.
 | **Slice 0: Store & Transfer foundation** | ✅ Shipped (#8, #9, #10) | `Store` classes, `Transfer` coordinator, `add-store`, one `scan` for drives and clouds ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)) |
 | **Slice 1: Core Tags** | ✅ Shipped (#19, #20, #21) | Content Keys, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
 | **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
-| **Slice 2.1: Placement memory** | 📐 Next | **Do this before the first real `organize apply`.** Keep every path a file has had, and let tag rules and `[[override]]` match those paths too. Today organising removes the very folder names the rules matched, so a second run sends those files to `_Review/`, and re-scanning a wiped drive drops its rule Tags |
+| **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
 | **Slice 2.2: Whole projects everywhere** | ❓ Owner decision first | **Do this before a real `consolidate` or wiping a drive.** Two projects that share a file (`LICENSE`) both arrive complete, and Sidecars are never dropped. Decision: copy Atomic Folders and Sidecars whole, even when some files are duplicates (recommended), or keep "every unique file exactly once" (M1) |
 | **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs, two Drive files with the same name in one folder. Fewer rclone calls per moved file |
 | **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
@@ -389,8 +389,9 @@ The trick that makes this work at 20-year scale: **every copy contributes.**
 The same photo may be `Camera Roll/IMG_1234.jpg` on OneDrive (says nothing) and
 `Backup 2012/Paris Trip 2014/IMG_1234.jpg` on the HDD (says a lot). Because
 KeepOne knows both are the same content, the best folder names from *all*
-copies are used. Only copies still in the catalog count, so until Slice 2.1 do not re-scan a wiped
-drive under its old Store name: Tags that came only from its folders disappear at the next `tags auto`.
+copies are used. **Known Paths** remember every observed `(Store, rel_path)` in
+the **Catalog**, so rule Tags, `found-on`, and dates survive `organize apply`
+moves and wiped/re-scanned drives.
 
 **Suggestions do most of the work.** `keepone tags suggest` mines every
 folder name across all drives and clouds. It drops generic names (`DCIM`,

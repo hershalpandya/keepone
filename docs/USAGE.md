@@ -117,9 +117,9 @@ keepone restore --from master --to ssd-new --only Photos     # one folder
 
 `restore` checks every file. Follow the
 [wipe order](PLAN.md#3-hardware-recommendation) so two checked copies always exist.
-Give the refilled drive a new Store name, and **do not re-scan the old name after wiping**.
-Rule Tags come from the folder names of every copy. A re-scan drops the old
-folder names, and the next `tags auto` then removes Tags that came only from them. Manual Tags stay.
+Give the refilled drive a new Store name. **Known Paths** keep historical folder
+names in the **Catalog** even if an old **Store** is wiped and re-scanned, so
+rule Tags, `found-on`, and dates remain intact.
 
 ## 5. Tag files
 
@@ -137,14 +137,16 @@ keepone tags show "ssd:Pictures/Paris"
 keepone tags summary                                # add --facet person for one facet
 ```
 
-`tags add` and `tags remove` accept `--dry-run`.
+`tags add` and `tags remove` accept `--dry-run`. `tags show` also lists
+`Previously seen at:` when a file has historical **Known Paths** outside its
+current locations.
 
 `tags auto` sets `kind`, `year`, `month` and `found-on`, plus the rules in
 `rules.toml`. The date comes from the file name, else the year in a folder name (with the month only for `YYYY/YYYY-MM`),
 else the oldest file date. Run it again whenever files or rules change. It
 never undoes your manual Tags or removals.
 
-Move Tags to another catalog, or back them up:
+Move Tags and **Known Paths** to another catalog, or back them up:
 
 ```bash
 keepone tags export tags.jsonl
@@ -162,7 +164,8 @@ keepone find kind:photo --store ssd --json
 ```
 
 `facet:value` matches the **whole** value, ignoring case: `location:Paris` does not
-find `location:Paris, France`. A plain word matches part of any path or Tag value.
+find `location:Paris, France`. A plain word matches part of any current path,
+historical **Known Path**, or Tag value.
 
 ## 7. Organise the Library
 
@@ -232,10 +235,10 @@ or write a destination on its first line, for example `Documents/House/Renovatio
 
 A stray marker file at the top of a consolidated drive (`<Store name>/Makefile`) is ignored.
 
-> **Known limit: organise once.** Rules match folder names, and organising changes them.
-> After an `organize apply`, a second `tags auto` and `organize plan` can send files that a
-> rule placed to `_Review/`. Read the plan before applying again. Slice 2.1 in
-> [PLAN.md](PLAN.md#0-current-status-and-next-steps-december-2026) solves this.
+**Known Paths** remember pre-move locations in the **Catalog**, so re-running
+`tags auto` and `organize plan` after `organize apply` is idempotent.
+Organiser-generated destinations are not recorded as Known Paths, so
+`organize undo` does not leave undone folders behind.
 
 ## 8. `rules.toml`
 
