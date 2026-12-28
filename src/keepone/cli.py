@@ -17,7 +17,6 @@ from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
 from .organize import (
     build_organize_plan,
-    find_sidecar_ids,
     read_organize_plan,
     write_organize_plan,
 )
@@ -48,6 +47,7 @@ from .tags import (
     write_suggested_rules,
 )
 from .transfer import Transfer
+from .units import build_unit_protection
 
 # Control characters (terminal escapes) and bidirectional overrides, which can hide or
 # rewrite text on screen. File names on a foreign drive can contain them.
@@ -276,7 +276,7 @@ def cmd_plan(args) -> int:
             find_groups(c),
             delete_from=delete_from,
             include_cloud=args.include_cloud,
-            sidecar_ids=find_sidecar_ids(c),
+            unit_protection=build_unit_protection(c),
         )
         write_plan(rows, args.out)
         s = summarize(rows)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
@@ -34,9 +34,24 @@ from .stores.base import (
 )
 from .stores.registry import create_store
 from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex, known_paths_by_key
-from .tags_auto import _EXT_TO_KIND
 from .tags_query import _load_active_tags_by_key as _load_active_records
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
+from .units import PRIMARY_SIDECAR_EXTS
+from .units import (
+    AtomicFolder as _AtomicFolder,
+)
+from .units import (
+    bind_sidecars as _bind_sidecars,
+)
+from .units import (
+    detect_atomic_folders as _detect_atomic_folders,
+)
+from .units import (
+    find_owning_atomic_folder as _find_owning_atomic_folder,
+)
+from .units import (
+    normalize_rel as _normalize_rel,
+)
 
 ORGANIZE_PLAN_FIELDS: tuple[str, ...] = (
     "action",
@@ -56,38 +71,8 @@ ACTION_SKIP = "skip"
 EXCLUDED_TOP_DIRS = PROTECTED_TOP_DIRS
 MASTER_PRIORITY = PROTECTED_PRIORITY
 
-PRIMARY_SIDECAR_EXTS: frozenset[str] = frozenset(
-    ext for ext, kind in _EXT_TO_KIND.items() if kind in {"photo", "video"}
-)
 SIDECAR_RULE = "sidecar"
 SIDECAR_REASON_PREFIX = "sidecar of "
-
-BUNDLE_MARKER = ".keepone-bundle"
-CODE_EXACT_MARKERS: frozenset[str] = frozenset(
-    {
-        ".git",
-        "pyproject.toml",
-        "setup.py",
-        "package.json",
-        "Cargo.toml",
-        "go.mod",
-        "pom.xml",
-        "build.gradle",
-        "Makefile",
-        "CMakeLists.txt",
-    }
-)
-CODE_SUFFIX_MARKERS: tuple[str, ...] = (".sln", ".xcodeproj")
-CODE_DIR_EXACT_MARKERS: frozenset[str] = frozenset({".git"})
-CODE_DIR_SUFFIX_MARKERS: tuple[str, ...] = (".xcodeproj",)
-
-
-@dataclass(frozen=True)
-class _AtomicFolder:
-    folder_rel: str
-    kind: str  # "code" or "bundle"
-    marker: str
-    marker_rel_path: str
 
 
 @dataclass(frozen=True)
@@ -159,10 +144,6 @@ def resolve_organize_store(catalog: Catalog, store_name: str | None = None) -> S
     )
 
 
-def _normalize_rel(rel_path: str) -> str:
-    return rel_path.replace("\\", "/").strip("/")
-
-
 def _is_excluded(rel_path: str) -> bool:
     norm = _normalize_rel(rel_path)
     return not norm or is_protected_path(norm)
@@ -171,103 +152,6 @@ def _is_excluded(rel_path: str) -> bool:
 def _path_key(rel_path: str) -> str:
     """Key under which two paths collide on macOS, Windows and exFAT volumes."""
     return unicodedata.normalize("NFC", rel_path).casefold()
-
-
-def _detect_atomic_folders(
-    rel_paths: Sequence[str], store_names: Collection[str] = ()
-) -> dict[str, _AtomicFolder]:
-    """Detect Atomic Folders from Store-relative file paths using outermost-marker-wins.
-
-    ``_Review/`` and the consolidated ``<store>/`` folders hold unrelated files: a stray
-    ``Makefile`` directly inside them does not turn everything into one project.
-    """
-    containers = {*store_names, *(f"{REVIEW_FOLDER}/{name}" for name in store_names)}
-    candidates: dict[str, _AtomicFolder] = {}
-
-    def record(folder_rel: str, kind: str, marker: str, marker_rel_path: str) -> None:
-        if folder_rel == REVIEW_FOLDER:
-            return
-        existing = candidates.get(folder_rel)
-        if existing is None:
-            candidates[folder_rel] = _AtomicFolder(
-                folder_rel=folder_rel,
-                kind=kind,
-                marker=marker,
-                marker_rel_path=marker_rel_path,
-            )
-            return
-        # Explicit .keepone-bundle beats code markers for the same directory.
-        if (kind == "bundle" and existing.kind != "bundle") or (
-            kind == existing.kind and marker < existing.marker
-        ):
-            candidates[folder_rel] = _AtomicFolder(
-                folder_rel=folder_rel,
-                kind=kind,
-                marker=marker,
-                marker_rel_path=marker_rel_path,
-            )
-
-    for raw in rel_paths:
-        norm = _normalize_rel(raw)
-        if not norm or _is_excluded(norm):
-            continue
-        parts = norm.split("/")
-        if len(parts) < 2:
-            # Files directly at Store root cannot mark a non-empty Atomic Folder.
-            continue
-
-        # Check ancestor directory segments (.git/, *.xcodeproj/) with a non-empty parent.
-        for i in range(1, len(parts) - 1):
-            seg = parts[i]
-            if seg in CODE_DIR_EXACT_MARKERS or any(
-                seg.endswith(suf) for suf in CODE_DIR_SUFFIX_MARKERS
-            ):
-                folder_rel = "/".join(parts[:i])
-                marker_rel = "/".join(parts[: i + 1])
-                record(folder_rel, "code", seg, marker_rel)
-
-        # Check file basename marker.
-        name = parts[-1]
-        parent = "/".join(parts[:-1])
-        if name == BUNDLE_MARKER:
-            record(parent, "bundle", BUNDLE_MARKER, norm)
-        elif name in CODE_EXACT_MARKERS or any(
-            name.endswith(suf) for suf in CODE_SUFFIX_MARKERS
-        ):
-            if parent in containers:
-                continue
-            record(parent, "code", name, norm)
-
-    if not candidates:
-        return {}
-
-    # Outermost-marker-wins: absorb nested Atomic Folders into their outermost ancestor.
-    accepted: dict[str, _AtomicFolder] = {}
-    for folder_rel in sorted(candidates, key=lambda p: (p.count("/"), p)):
-        parts = folder_rel.split("/")
-        absorbed = False
-        for i in range(1, len(parts)):
-            if "/".join(parts[:i]) in accepted:
-                absorbed = True
-                break
-        if not absorbed:
-            accepted[folder_rel] = candidates[folder_rel]
-    return accepted
-
-
-def _find_owning_atomic_folder(
-    rel_path: str, atomic_folders: Mapping[str, _AtomicFolder]
-) -> _AtomicFolder | None:
-    if not atomic_folders:
-        return None
-    norm = _normalize_rel(rel_path)
-    parts = norm.split("/")
-    for i in range(1, len(parts)):
-        prefix = "/".join(parts[:i])
-        folder = atomic_folders.get(prefix)
-        if folder is not None:
-            return folder
-    return None
 
 
 def _validate_bundle_destination(raw_line: str, marker_rel_path: str) -> str:
@@ -1024,53 +908,6 @@ def derive_sidecar_dst(parent_dst: str, sidecar_src: str, parent_src: str) -> st
 
     parent_dir = "" if str(parent_dst_path.parent) == "." else parent_dst_path.parent.as_posix()
     return f"{parent_dir}/{dst_name}" if parent_dir else dst_name
-
-
-def _bind_sidecars(
-    file_rows: Sequence[sqlite3.Row],
-    atomic_folders: Mapping[str, _AtomicFolder],
-) -> dict[int, sqlite3.Row]:
-    """Map bound ``.xmp`` Sidecar ``file_id`` to its sibling primary photo/video row."""
-    by_dir: dict[str, list[sqlite3.Row]] = defaultdict(list)
-    for row in file_rows:
-        if row["size"] == -1:
-            continue
-        src_path = row["rel_path"]
-        if _find_owning_atomic_folder(src_path, atomic_folders) is not None:
-            continue
-        parent = PurePosixPath(_normalize_rel(src_path)).parent
-        dir_key = "" if str(parent) == "." else parent.as_posix()
-        by_dir[dir_key].append(row)
-
-    bindings: dict[int, sqlite3.Row] = {}
-    for dir_rows in by_dir.values():
-        ordered = sorted(dir_rows, key=lambda r: (r["rel_path"], r["id"]))
-        by_full_name: dict[str, sqlite3.Row] = {}
-        by_stem: dict[str, sqlite3.Row] = {}
-
-        for row in ordered:
-            name = PurePosixPath(row["rel_path"]).name
-            p = PurePosixPath(name)
-            if p.suffix.casefold() in PRIMARY_SIDECAR_EXTS:
-                by_full_name.setdefault(name.casefold(), row)
-                by_stem.setdefault(p.stem.casefold(), row)
-
-        if not by_full_name:
-            continue
-
-        for row in ordered:
-            name = PurePosixPath(row["rel_path"]).name
-            suffix = PurePosixPath(name).suffix
-            if suffix.casefold() != ".xmp":
-                continue
-            base = name[: -len(suffix)]
-            parent_row = by_full_name.get(base.casefold())
-            if parent_row is None:
-                parent_row = by_stem.get(base.casefold())
-            if parent_row is not None:
-                bindings[row["id"]] = parent_row
-
-    return bindings
 
 
 def _split_for_collision(dst_path: str) -> tuple[str, str, str]:

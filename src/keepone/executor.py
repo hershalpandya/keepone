@@ -34,6 +34,7 @@ from .planner import CLOUD_DELETE, PROTECTED_PRIORITY, QUARANTINE, STRONG_HASHES
 from .stores import UnsupportedOperation, create_store
 from .stores.base import is_protected_path
 from .stores.local import QUARANTINE_DIR, LocalDiskStore
+from .units import UnitProtection, build_unit_protection
 
 
 @dataclass
@@ -66,6 +67,7 @@ class Skip(Exception):
 
 def apply_plan(catalog: Catalog, rows: list[dict], *, dry_run: bool = False) -> ApplyResult:
     todo = [r for r in rows if r["action"].strip().lower() == QUARANTINE]
+    protection = build_unit_protection(catalog) if todo else None
     result = ApplyResult(run_id=None if dry_run else catalog.new_run("apply", note=f"{len(todo)} planned"))
     quarantined: set[int] = set()
     for row in todo:
@@ -73,7 +75,9 @@ def apply_plan(catalog: Catalog, rows: list[dict], *, dry_run: bool = False) -> 
         entry_id: int | None = None
         try:
             try:
-                cand_path, keep_path, size, sha = _check_row(catalog, row, quarantined)
+                cand_path, keep_path, size, sha = _check_row(
+                    catalog, row, quarantined, protection=protection
+                )
             except OSError as e:
                 raise Skip(f"could not read: {e.strerror or e}") from e
             if dry_run:
@@ -131,7 +135,13 @@ def _int(v) -> int | None:
         return None
 
 
-def _check_row(catalog: Catalog, row: dict, quarantined: set[int]) -> tuple[Path, Path, int, str]:
+def _check_row(
+    catalog: Catalog,
+    row: dict,
+    quarantined: set[int],
+    *,
+    protection: UnitProtection | None = None,
+) -> tuple[Path, Path, int, str]:
     file_id, keeper_id = _int(row.get("file_id")), _int(row.get("keeper_file_id"))
     if file_id is None or keeper_id is None:
         raise Skip("plan row has no file id / keeper id")
@@ -158,6 +168,10 @@ def _check_row(catalog: Catalog, row: dict, quarantined: set[int]) -> tuple[Path
         raise Skip("keeper is inside a quarantine folder")
     if src.priority >= PROTECTED_PRIORITY:
         raise Skip("file is on a protected Master (edited plan?)")
+    if protection is not None and (
+        unit_reason := protection.reason_for_row(f, is_local=src.is_local)
+    ) is not None:
+        raise Skip(f"protected {unit_reason} (stale or edited plan?)")
     for p, what in ((cand, "file"), (keep, "keeper")):
         if not Path(src.root if what == "file" else ksrc.root).is_dir():
             raise Skip(f"drive for {what} is not plugged in")
@@ -329,7 +343,12 @@ def purge_run(catalog: Catalog, run_id: str) -> PurgeResult:
     return res
 
 
-def _check_cloud_row(catalog: Catalog, row: dict) -> None:
+def _check_cloud_row(
+    catalog: Catalog,
+    row: dict,
+    *,
+    protection: UnitProtection | None = None,
+) -> None:
     """A cloud deletion is run by hand later, so re-check it against catalog and disk now."""
     file_id, keeper_id = _int(row.get("file_id")), _int(row.get("keeper_file_id"))
     f = catalog.file(file_id) if file_id is not None else None
@@ -341,6 +360,10 @@ def _check_cloud_row(catalog: Catalog, row: dict) -> None:
         raise Skip("plan row does not match catalog (edited plan?)")
     if store.priority >= PROTECTED_PRIORITY:
         raise Skip("file is on a protected Master (edited plan?)")
+    if protection is not None and (
+        unit_reason := protection.reason_for_row(f, is_local=store.is_local)
+    ) is not None:
+        raise Skip(f"protected {unit_reason} (stale or edited plan?)")
     if has_line_break(f["rel_path"]):
         raise Skip("file name contains a line break; delete it by hand")
     if f["size"] != k["size"] or any(f[c] and k[c] and f[c] != k[c] for c in (*STRONG_HASHES, "quickxor")):
@@ -368,6 +391,7 @@ def export_cloud_deletes(
     out_dir = Path(out_dir)
     by_store: dict[str, list[str]] = defaultdict(list)
     listed = {_int(r.get("file_id")) for r in rows if r["action"].strip().lower() == CLOUD_DELETE}
+    protection = build_unit_protection(catalog) if listed else None
     skipped: list[tuple[str, str]] = []
     for r in rows:
         if r["action"].strip().lower() != CLOUD_DELETE:
@@ -375,7 +399,7 @@ def export_cloud_deletes(
         try:
             if _int(r.get("keeper_file_id")) in listed:
                 raise Skip("keeper is itself listed for deletion (edited plan?)")
-            _check_cloud_row(catalog, r)
+            _check_cloud_row(catalog, r, protection=protection)
         except Skip as e:
             skipped.append((f"{r['store']}:{r['path']}", str(e)))
             continue

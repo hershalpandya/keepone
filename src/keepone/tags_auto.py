@@ -25,26 +25,14 @@ from .tags import (
     reconcile_keys,
 )
 from .tags_rules import default_rules_path, load_rules
+from .units import PHOTO_EXTS, VIDEO_EXTS
 
 _MIN_YEAR = 1970
 
 _EXT_TO_KIND: dict[str, str] = {}
 for _kind, _exts in (
-    (
-        "photo",
-        (
-            ".jpg", ".jpeg", ".png", ".gif", ".heic", ".heif", ".webp",
-            ".tif", ".tiff", ".bmp", ".raw", ".cr2", ".cr3", ".nef",
-            ".arw", ".dng", ".orf", ".rw2", ".svg", ".avif",
-        ),
-    ),
-    (
-        "video",
-        (
-            ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm",
-            ".m4v", ".3gp", ".mts", ".m2ts", ".mpg", ".mpeg",
-        ),
-    ),
+    ("photo", PHOTO_EXTS),
+    ("video", VIDEO_EXTS),
     (
         "music",
         (

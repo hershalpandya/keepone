@@ -1,13 +1,17 @@
 import csv
+import hashlib
+import os
 
 import pytest
 from conftest import write
 
+from keepone import cli
 from keepone.cloud import import_entries
 from keepone.executor import apply_plan, export_cloud_deletes, purge_run, undo_run, verify_pair
 from keepone.matching import find_groups
 from keepone.planner import build_plan, choose_keeper, junk_score, read_plan, write_plan
 from keepone.scanner import QUARANTINE_DIR, hash_store, scan_store
+from keepone.units import build_unit_protection
 
 
 @pytest.fixture
@@ -222,3 +226,368 @@ def test_conflicting_group_is_never_planned(catalog, tmp_path):
     groups = find_groups(catalog)
     assert groups[0].conflict
     assert build_plan(groups, include_cloud=True) == []
+
+
+def _scan_and_hash(catalog, *stores):
+    for s in stores:
+        scan_store(catalog, s)
+    for s in stores:
+        hash_store(catalog, s)
+
+
+def test_plan_protects_atomic_folders_code_bundle_nested_and_container_rule(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+
+    # Higher-priority loose copies win keeper, forcing lower-priority dup copies to be evaluated.
+    payloads = {
+        "code": b"code-bytes-unique-1",
+        "bundle": b"bundle-bytes-unique-2",
+        "marker": b"bundle-marker-bytes-3",
+        "nested": b"nested-bytes-unique-4",
+        "container_code": b"container-code-bytes-5",
+        "review_code": b"review-code-bytes-6",
+        "review_bundle": b"review-bundle-bytes-7",
+        "git_file": b"git-file-bytes-8",
+    }
+    for name, data in payloads.items():
+        write(keep_root, f"Loose/{name}.bin", data)
+
+    # Code repo Atomic Folder
+    write(dup_root, "repos/app/pyproject.toml", b"[project]\nname='app'\n")
+    write(dup_root, "repos/app/src/main.py", payloads["code"])
+    write(dup_root, "repos/app/.git/config", payloads["git_file"])
+
+    # .keepone-bundle Atomic Folder (protecting marker file itself + descendant)
+    write(dup_root, "bundles/trip/.keepone-bundle", payloads["marker"])
+    write(dup_root, "bundles/trip/sub/file.bin", payloads["bundle"])
+
+    # Nested Atomic Folder: outer pyproject.toml wins over inner package.json
+    write(dup_root, "outer/pyproject.toml", b"[project]\nname='outer'\n")
+    write(dup_root, "outer/inner/package.json", b"{}")
+    write(dup_root, "outer/inner/nested.bin", payloads["nested"])
+
+    # Container-folder rule: bare Makefile directly inside <store_name>/ or _Review/<store_name>/
+    # must NOT make the container an Atomic Folder, whereas .keepone-bundle MUST.
+    write(dup_root, "dup/Makefile", b"all:\n")
+    write(dup_root, "dup/loose_in_container.bin", payloads["container_code"])
+    write(dup_root, "_Review/dup/Makefile", b"all:\n")
+    write(dup_root, "_Review/dup/loose_in_review.bin", payloads["review_code"])
+
+    review_bundle_root = tmp_path / "rb"
+    write(review_bundle_root, "Loose/review_bundle.bin", payloads["review_bundle"])
+    write(dup_root, "_Review/rb/.keepone-bundle", b"")
+    write(dup_root, "_Review/rb/kept_by_bundle.bin", payloads["review_bundle"])
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    s_rb = catalog.add_store("rb", str(review_bundle_root), provider="ssd", priority=60)
+    _scan_and_hash(catalog, s_keep, s_dup, s_rb)
+
+    # Also test cloud Atomic Folder with include_cloud=True
+    cloud = catalog.add_store("gdrive", "gdrive:", provider="rclone", priority=5)
+    import_entries(catalog, cloud, [
+        {"Path": "cloud_proj/pyproject.toml", "Size": 10, "Hashes": {"md5": "a" * 32}},
+        {
+            "Path": "cloud_proj/code.bin",
+            "Size": len(payloads["code"]),
+            "Hashes": {"md5": hashlib.md5(payloads["code"]).hexdigest()},
+        },
+    ])
+
+    _, rows = plan_rows(
+        catalog,
+        tmp_path,
+        delete_from={"dup", "gdrive"},
+        include_cloud=True,
+        unit_protection=build_unit_protection(catalog),
+    )
+    by_key = {(r["store"], r["path"]): r for r in rows}
+
+    # Protected Atomic Folder members (including delete_from and cloud)
+    for key, expected_fragment in [
+        (("dup", "repos/app/src/main.py"), "Atomic Folder (repos/app, code: .git)"),
+        (("dup", "repos/app/.git/config"), "Atomic Folder (repos/app, code: .git)"),
+        (("dup", "bundles/trip/sub/file.bin"), "Atomic Folder (bundles/trip, bundle: .keepone-bundle)"),
+        (("dup", "bundles/trip/.keepone-bundle"), "Atomic Folder (bundles/trip, bundle: .keepone-bundle)"),
+        (("dup", "outer/inner/nested.bin"), "Atomic Folder (outer, code: pyproject.toml)"),
+        (("dup", "_Review/rb/kept_by_bundle.bin"), "Atomic Folder (_Review/rb, bundle: .keepone-bundle)"),
+        (("gdrive", "cloud_proj/code.bin"), "Atomic Folder (cloud_proj, code: pyproject.toml)"),
+    ]:
+        assert by_key[key]["action"] == "keep", key
+        assert expected_fragment in by_key[key]["reason"], by_key[key]
+
+    # Bare code markers directly inside <store_name>/ and _Review/<store_name>/ are ignored
+    assert by_key[("dup", "dup/loose_in_container.bin")]["action"] == "quarantine"
+    assert by_key[("dup", "_Review/dup/loose_in_review.bin")]["action"] == "quarantine"
+
+
+def test_plan_protects_sidecar_and_primary_with_distinct_reasons_and_precedence(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+
+    photo_dup = b"photo-with-unique-sidecar"
+    photo_with_dup_xmp = b"photo-with-dup-xmp"
+    xmp_dup = b"xmp-sidecar-bytes"
+    xmp_orphan = b"xmp-orphan-bytes"
+    atomic_photo = b"atomic-photo-bytes"
+    atomic_xmp = b"atomic-xmp-bytes"
+
+    for name, data in [
+        ("photo_dup.jpg", photo_dup),
+        ("photo_with_dup_xmp.jpg", photo_with_dup_xmp),
+        ("dup_sidecar.xmp", xmp_dup),
+        ("orphan_ref.xmp", xmp_orphan),
+        ("atomic_photo.jpg", atomic_photo),
+        ("atomic_xmp.xmp", atomic_xmp),
+    ]:
+        write(keep_root, f"Loose/{name}", data)
+
+    # Unique sidecar (not duplicated anywhere, so absent from plan.csv) still protects its primary
+    write(dup_root, "Album1/IMG_001.jpg", photo_dup)
+    write(dup_root, "Album1/IMG_001.jpg.xmp", b"unique-xmp-not-in-any-group")
+
+    # Duplicated primary + duplicated sidecar
+    write(dup_root, "Album2/IMG_002.jpg", photo_with_dup_xmp)
+    write(dup_root, "Album2/IMG_002.xmp", xmp_dup)
+
+    # Orphan .xmp (no matching photo/video sibling) is NOT protected
+    write(dup_root, "Orphans/alone.xmp", xmp_orphan)
+
+    # Atomic Folder precedence over Sidecar pairing
+    write(dup_root, "Project/pyproject.toml", b"[project]\nname='p'\n")
+    write(dup_root, "Project/IMG_003.jpg", atomic_photo)
+    write(dup_root, "Project/IMG_003.jpg.xmp", atomic_xmp)
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    _scan_and_hash(catalog, s_keep, s_dup)
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    by_key = {(r["store"], r["path"]): r for r in rows}
+
+    # Unique sidecar absent from plan.csv
+    assert ("dup", "Album1/IMG_001.jpg.xmp") not in by_key
+
+    # Primary with unique sidecar is protected as Sidecar primary
+    r_primary1 = by_key[("dup", "Album1/IMG_001.jpg")]
+    assert r_primary1["action"] == "keep"
+    assert "Sidecar primary" in r_primary1["reason"]
+
+    # Primary + sidecar both protected with distinct reasons
+    r_primary2 = by_key[("dup", "Album2/IMG_002.jpg")]
+    r_sidecar2 = by_key[("dup", "Album2/IMG_002.xmp")]
+    assert r_primary2["action"] == "keep" and "Sidecar primary" in r_primary2["reason"]
+    assert r_sidecar2["action"] == "keep" and "Sidecar:" in r_sidecar2["reason"]
+
+    # Orphan .xmp is still quarantined
+    assert by_key[("dup", "Orphans/alone.xmp")]["action"] == "quarantine"
+
+    # Atomic Folder takes precedence over Sidecar pairing for both files
+    r_ap = by_key[("dup", "Project/IMG_003.jpg")]
+    r_ax = by_key[("dup", "Project/IMG_003.jpg.xmp")]
+    assert r_ap["action"] == "keep" and "Atomic Folder (Project" in r_ap["reason"]
+    assert r_ax["action"] == "keep" and "Atomic Folder (Project" in r_ax["reason"]
+
+
+def test_plan_protects_hard_link_aliases_both_directions(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+
+    data_a = b"hardlink-data-a"
+    data_b = b"hardlink-data-b"
+    write(keep_root, "a.bin", data_a)
+    write(keep_root, "b.bin", data_b)
+
+    # Case 1: primary scanned path sorts before Atomic Folder ("A_loose" < "Z_proj")
+    p_a_orig = write(dup_root, "A_loose/file_a.bin", data_a)
+    write(dup_root, "Z_proj/pyproject.toml", b"[project]\nname='z'\n")
+    (dup_root / "Z_proj/file_a.bin").parent.mkdir(parents=True, exist_ok=True)
+    os.link(p_a_orig, dup_root / "Z_proj/file_a.bin")
+
+    # Case 2: primary scanned path is inside Atomic Folder ("A_proj" < "Z_loose")
+    write(dup_root, "A_proj/pyproject.toml", b"[project]\nname='a'\n")
+    p_b_orig = write(dup_root, "A_proj/file_b.bin", data_b)
+    (dup_root / "Z_loose").mkdir(parents=True, exist_ok=True)
+    os.link(p_b_orig, dup_root / "Z_loose/file_b.bin")
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    _scan_and_hash(catalog, s_keep, s_dup)
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    dup_rows = [r for r in rows if r["store"] == "dup"]
+    assert len(dup_rows) == 2
+    for r in dup_rows:
+        assert r["action"] == "keep"
+        assert "Atomic Folder" in r["reason"]
+
+
+def test_choose_keeper_unchanged_when_higher_priority_loose_competes_with_protected(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+    payload = b"keeper-priority-test"
+    write(keep_root, "photo.jpg", payload)
+    write(dup_root, "repo/pyproject.toml", b"[project]\nname='r'\n")
+    write(dup_root, "repo/photo.jpg", payload)
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    _scan_and_hash(catalog, s_keep, s_dup)
+
+    (group,) = find_groups(catalog)
+    assert choose_keeper(group).store.name == "keep"
+
+    _, rows = plan_rows(catalog, tmp_path, unit_protection=build_unit_protection(catalog))
+    by_store = {r["store"]: r for r in rows}
+    assert by_store["keep"]["action"] == "keep"
+    assert by_store["keep"]["reason"].startswith("keeper:")
+    assert by_store["dup"]["action"] == "keep"
+    assert "Atomic Folder (repo" in by_store["dup"]["reason"]
+
+
+def test_apply_plan_and_dry_run_refuse_protected_unit_rows(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+
+    atomic_data = b"apply-atomic-bytes"
+    marker_data = b"apply-marker-bytes"
+    primary_data = b"apply-primary-bytes"
+    sidecar_data = b"apply-sidecar-bytes"
+    alias_data = b"apply-alias-bytes"
+
+    for name, data in [
+        ("atomic.bin", atomic_data),
+        ("marker.bin", marker_data),
+        ("primary.jpg", primary_data),
+        ("sidecar.xmp", sidecar_data),
+        ("alias.bin", alias_data),
+    ]:
+        write(keep_root, f"Keep/{name}", data)
+
+    write(dup_root, "bundle/.keepone-bundle", marker_data)
+    write(dup_root, "bundle/atomic.bin", atomic_data)
+    write(dup_root, "album/primary.jpg", primary_data)
+    write(dup_root, "album/primary.jpg.xmp", sidecar_data)
+
+    # Create a loose hard link alias of an Atomic Folder member.
+    write(dup_root, "proj/pyproject.toml", b"[project]\nname='proj'\n")
+    proj_file = write(dup_root, "proj/in_proj.bin", alias_data)
+    (dup_root / "loose").mkdir(parents=True, exist_ok=True)
+    os.link(proj_file, dup_root / "loose/alias.bin")
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    _scan_and_hash(catalog, s_keep, s_dup)
+
+    # Build a stale/edited plan without unit_protection so every dup copy is marked quarantine.
+    _, rows = plan_rows(catalog, tmp_path)
+    q_paths = {r["path"] for r in rows if r["action"] == "quarantine"}
+    assert "bundle/.keepone-bundle" in q_paths
+    assert "bundle/atomic.bin" in q_paths
+    assert "album/primary.jpg" in q_paths
+    assert "album/primary.jpg.xmp" in q_paths
+
+    # Replace the dup row for alias_data with the loose hard-link path (as a stale/edited plan could).
+    loose_row = catalog.db.execute(
+        "SELECT id, rel_path FROM files WHERE store_id = ? AND rel_path = ?",
+        (s_dup.id, "loose/alias.bin"),
+    ).fetchone()
+    for r in rows:
+        if r["action"] == "quarantine" and r["path"] == "proj/in_proj.bin":
+            r["file_id"] = str(loose_row["id"])
+            r["path"] = loose_row["rel_path"]
+
+    dry = apply_plan(catalog, rows, dry_run=True)
+    real = apply_plan(catalog, rows, dry_run=False)
+
+    assert dry.done == [] and real.done == []
+    assert dry.skipped == real.skipped
+    assert len(real.skipped) == 5
+
+    reasons = dict(real.skipped)
+    assert "Atomic Folder (bundle, bundle: .keepone-bundle)" in reasons["dup:bundle/.keepone-bundle"]
+    assert "Atomic Folder (bundle, bundle: .keepone-bundle)" in reasons["dup:bundle/atomic.bin"]
+    assert "Sidecar primary" in reasons["dup:album/primary.jpg"]
+    assert "Sidecar:" in reasons["dup:album/primary.jpg.xmp"]
+    assert "Atomic Folder (proj, code: pyproject.toml)" in reasons["dup:loose/alias.bin"]
+    assert all("stale or edited plan?" in why for why in reasons.values())
+
+    # All files untouched on disk.
+    for rel in (
+        "bundle/.keepone-bundle",
+        "bundle/atomic.bin",
+        "album/primary.jpg",
+        "album/primary.jpg.xmp",
+        "loose/alias.bin",
+        "proj/in_proj.bin",
+    ):
+        assert (dup_root / rel).exists(), rel
+
+
+def test_export_cloud_deletes_refuses_protected_unit_rows(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    atomic_data = b"cloud-atomic-bytes"
+    primary_data = b"cloud-primary-bytes"
+    sidecar_data = b"cloud-sidecar-bytes"
+
+    write(keep_root, "atomic.bin", atomic_data)
+    write(keep_root, "primary.jpg", primary_data)
+    write(keep_root, "sidecar.xmp", sidecar_data)
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    cloud = catalog.add_store("gdrive", "gdrive:", provider="rclone", priority=5)
+    import_entries(catalog, cloud, [
+        {"Path": "repo/pyproject.toml", "Size": 10, "Hashes": {"md5": "b" * 32}},
+        {
+            "Path": "repo/atomic.bin",
+            "Size": len(atomic_data),
+            "Hashes": {"md5": hashlib.md5(atomic_data).hexdigest()},
+        },
+        {
+            "Path": "pics/primary.jpg",
+            "Size": len(primary_data),
+            "Hashes": {"md5": hashlib.md5(primary_data).hexdigest()},
+        },
+        {
+            "Path": "pics/primary.jpg.xmp",
+            "Size": len(sidecar_data),
+            "Hashes": {"md5": hashlib.md5(sidecar_data).hexdigest()},
+        },
+    ])
+    _scan_and_hash(catalog, s_keep)
+
+    # Build stale/edited plan without unit_protection.
+    _, rows = plan_rows(catalog, tmp_path, include_cloud=True)
+    assert len([r for r in rows if r["action"] == "cloud-delete"]) == 3
+
+    lists, skipped = export_cloud_deletes(catalog, rows, tmp_path / "lists")
+    assert lists == []
+    reasons = dict(skipped)
+    assert "Atomic Folder (repo, code: pyproject.toml)" in reasons["gdrive:repo/atomic.bin"]
+    assert "Sidecar primary" in reasons["gdrive:pics/primary.jpg"]
+    assert "Sidecar:" in reasons["gdrive:pics/primary.jpg.xmp"]
+    assert all("stale or edited plan?" in why for why in reasons.values())
+
+
+def test_cli_plan_wires_whole_unit_protection(catalog, tmp_path):
+    keep_root = tmp_path / "keep"
+    dup_root = tmp_path / "dup"
+    payload = b"cli-unit-bytes"
+    write(keep_root, "a.bin", payload)
+    write(dup_root, "repo/pyproject.toml", b"[project]\nname='r'\n")
+    write(dup_root, "repo/a.bin", payload)
+
+    s_keep = catalog.add_store("keep", str(keep_root), provider="ssd", priority=50)
+    s_dup = catalog.add_store("dup", str(dup_root), provider="hdd", priority=10)
+    _scan_and_hash(catalog, s_keep, s_dup)
+    catalog.close()
+
+    plan_csv = tmp_path / "cli_plan.csv"
+    rc = cli.main(["--catalog", str(catalog.path), "plan", "--out", str(plan_csv)])
+    assert rc == 0
+
+    rows = read_plan(plan_csv)
+    by_store = {r["store"]: r for r in rows}
+    assert by_store["dup"]["action"] == "keep"
+    assert "Atomic Folder (repo, code: pyproject.toml)" in by_store["dup"]["reason"]

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .csv_plan import read_rows, write_rows
 from .matching import Group, Member
+from .units import UnitProtection
 
 JUNK_PATTERNS = [
     r"(^|/)\.?trash",
@@ -119,8 +120,10 @@ def build_plan(
     delete_from: set[str] | None = None,
     include_cloud: bool = False,
     sidecar_ids: Collection[int] = (),
+    unit_protection: UnitProtection | None = None,
 ) -> list[PlanRow]:
     """``delete_from``: only these store names may lose files (None = any).
+    ``unit_protection``: Atomic Folders, Sidecars, and Sidecar primaries kept whole.
     ``sidecar_ids``: files bound to a photo or video, never removed on their own."""
     rows: list[PlanRow] = []
     for g in groups:
@@ -133,6 +136,12 @@ def build_plan(
                 continue
             if m.store.priority >= PROTECTED_PRIORITY:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "protected Master (priority >= 100)"))
+            elif unit_protection is not None and (
+                unit_reason := unit_protection.reason_for_member(
+                    m.store.id, m.file_id, m.rel_path, m.aliases
+                )
+            ) is not None:
+                rows.append(PlanRow(g.id, KEEP, m, keeper, unit_reason))
             elif m.file_id in sidecar_ids:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "Sidecar: stays with its photo or video"))
             elif delete_from is not None and m.store.name not in delete_from:
