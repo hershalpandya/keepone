@@ -120,9 +120,31 @@ def main(argv):
         if not root.exists():
             print(f"directory not found: {root}", file=sys.stderr)
             return 3
+        want_hash = "--hash" in args
+        if "--stat" in args:
+            st = root.stat()
+            if root.is_dir():
+                entry = {
+                    "Path": root.name,
+                    "Name": root.name,
+                    "Size": -1,
+                    "IsDir": True,
+                    "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
+                }
+            else:
+                entry = {
+                    "Path": root.name,
+                    "Name": root.name,
+                    "Size": st.st_size,
+                    "IsDir": False,
+                    "ModTime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(),
+                }
+                if want_hash:
+                    entry["Hashes"] = file_hashes(root, hash_types(root.parent))
+            print(json.dumps(entry))
+            return 0
         print("[")
         lines = []
-        want_hash = "--hash" in args
         if root.is_file():
             types = hash_types(root.parent)
             st = root.stat()

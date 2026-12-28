@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import posixpath
 import subprocess
 import tempfile
@@ -14,6 +13,7 @@ from ..catalog import HASH_COLUMNS, remote_join, under_prefix
 from ..cloud import (
     RCLONE_HASHES,
     iter_lsjson,
+    parse_lsjson_stat,
     parse_modtime,
     rclone_available,
     remote_free_bytes,
@@ -171,26 +171,27 @@ class RcloneCloudStore(Store):
         return remote_free_bytes(self.root)
 
     def _entry_exists(self, rel_norm: str) -> bool:
-        return bool(self._list_path(rel_norm))
+        return self._stat_path(rel_norm) is not None
 
     def holds(self, rel_path: str, sha256: str) -> bool:
         """Asks the provider again; ``False`` when it reports no SHA-256 or cannot be reached."""
         try:
-            entries = self._list_path(self._validate_rel_path(rel_path), "--hash")
+            entry = self._stat_path(self._validate_rel_path(rel_path), "--hash")
         except (OSError, RuntimeError, ValueError):
             return False
-        hashes = [(e.get("Hashes") or {}) for e in entries]
+        if entry is None or entry.get("IsDir"):
+            return False
+        hashes = entry.get("Hashes") or {}
         return any(
             name.lower().replace("-", "") == "sha256" and str(value).lower() == sha256
-            for h in hashes
-            for name, value in h.items()
+            for name, value in hashes.items()
         )
 
-    def _list_path(self, rel_norm: str, *flags: str) -> list[dict]:
+    def _stat_path(self, rel_norm: str, *flags: str) -> dict | None:
         proc = run_rclone(
             [
                 "lsjson",
-                "--files-only",
+                "--stat",
                 "--no-mimetype",
                 "--no-modtime",
                 *flags,
@@ -200,11 +201,11 @@ class RcloneCloudStore(Store):
             check=False,
         )
         if proc.returncode in _NOT_FOUND:
-            return []
+            return None
         if proc.returncode != 0:
             detail = (proc.stderr or "").strip()[-2000:]
             raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
-        return list(iter_lsjson(io.StringIO(proc.stdout)))
+        return parse_lsjson_stat(proc.stdout)
 
     def exists(self, rel_path: str) -> bool:
         return self._entry_exists(self._validate_rel_path(rel_path))
@@ -214,9 +215,10 @@ class RcloneCloudStore(Store):
         # and the source check below already fails when the remote is unreachable.
         src_norm = self._validate_rel_path(src_rel)
         dst_norm = self._validate_rel_path(dst_rel)
-        if not self._entry_exists(src_norm):
+        src_entry = self._stat_path(src_norm)
+        if src_entry is None or src_entry.get("IsDir"):
             raise FileNotFoundError(f"source file not found: {src_rel}")
-        if self._entry_exists(dst_norm):
+        if self._stat_path(dst_norm) is not None:
             raise FileExistsError(f"destination already exists: {dst_rel}")
         try:
             run_rclone(
@@ -225,7 +227,11 @@ class RcloneCloudStore(Store):
             )
         except RuntimeError:
             # rclone can report an error after the provider has already moved the file.
-            if self._entry_exists(src_norm) or not self._entry_exists(dst_norm):
+            if (
+                self._stat_path(src_norm) is not None
+                or (dst_entry := self._stat_path(dst_norm)) is None
+                or dst_entry.get("IsDir")
+            ):
                 raise
         return dst_norm
 
@@ -234,9 +240,10 @@ class RcloneCloudStore(Store):
             raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
         self._require_available()
         rel_norm = self._validate_rel_path(rel_path)
+        entry = self._stat_path(rel_norm)
+        if entry is None or entry.get("IsDir"):
+            raise FileNotFoundError(f"file not found: {rel_path}")
         if max_bytes == 0:
-            if not self._entry_exists(rel_norm):
-                raise FileNotFoundError(f"file not found: {rel_path}")
             return ""
         proc = run_rclone_bytes(
             ["cat", "--head", str(max_bytes), remote_join(self.root, rel_norm)],

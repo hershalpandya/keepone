@@ -3,11 +3,22 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from conftest import lsjson, write
+from store_contract_checks import (
+    StoreFixture,
+    check_free_bytes,
+    check_hash_entries,
+    check_is_available,
+    check_list_entries_and_exclude_prefixes,
+    check_move,
+    check_prune_empty_dirs,
+    check_quarantine,
+    check_read_text,
+    check_verify,
+)
 
 from keepone.catalog import Catalog, StoreRecord
 from keepone.cli import main
@@ -36,15 +47,6 @@ from keepone.stores.cloud import (
     OneDriveStore,
     RcloneCloudStore,
 )
-
-
-@dataclass
-class StoreFixture:
-    store: Store
-    record: StoreRecord
-    root: Path
-    catalog: Catalog
-    provider: str
 
 
 @pytest.fixture(params=["ssd", "hdd"])
@@ -449,182 +451,35 @@ def test_contract_capabilities(any_store: StoreFixture) -> None:
 
 
 def test_contract_is_available(any_store: StoreFixture) -> None:
-    s = any_store.store
-    assert s.is_available() is True
-    any_store.root.rename(any_store.root.with_name(any_store.root.name + "-gone"))
-    assert s.is_available() is False
+    check_is_available(any_store)
 
 
 def test_contract_list_entries_and_exclude_prefixes(any_store: StoreFixture) -> None:
-    root = any_store.root
-    write(root, "Photos/2020/a.jpg", b"photo-bytes")
-    write(root, "notes.txt", b"hello")
-    write(root, "nested/skip_me.bin", b"nested")
-
-    entries = list(any_store.store.list_entries(exclude_prefixes=("nested",)))
-    by_path = {e.rel_path: e for e in entries}
-    assert sorted(by_path) == ["Photos/2020/a.jpg", "notes.txt"]
-    assert by_path["notes.txt"].size == 5
-    assert by_path["notes.txt"].mtime is not None
-
-    if any_store.provider == "onedrive":
-        assert by_path["notes.txt"].hashes == {"quickxor": QuickXorHash(b"hello").hexdigest()}
-    elif any_store.provider == "gdrive":
-        assert by_path["notes.txt"].hashes == {
-            "md5": hashlib.md5(b"hello").hexdigest(),
-            "sha1": hashlib.sha1(b"hello").hexdigest(),
-            "sha256": hashlib.sha256(b"hello").hexdigest(),
-        }
-
-    root.rename(root.with_name(root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.list_entries()
+    check_list_entries_and_exclude_prefixes(any_store)
 
 
 def test_contract_hash_entries(any_store: StoreFixture) -> None:
-    write(any_store.root, "a.bin", b"abc")
-    if any_store.store.is_local:
-        results = dict(any_store.store.hash_entries(["a.bin"]))
-        assert results["a.bin"].sha256 == hashlib.sha256(b"abc").hexdigest()
-    else:
-        with pytest.raises(UnsupportedOperation):
-            any_store.store.hash_entries(["a.bin"])
+    check_hash_entries(any_store)
 
 
 def test_contract_free_bytes(any_store: StoreFixture) -> None:
-    free = any_store.store.free_bytes()
-    assert isinstance(free, int)
-    assert free > 0
-
-    any_store.root.rename(any_store.root.with_name(any_store.root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.free_bytes()
+    check_free_bytes(any_store)
 
 
 def test_contract_move(any_store: StoreFixture) -> None:
-    root = any_store.root
-    write(root, "src.txt", b"payload")
-    dst_rel = any_store.store.move("src.txt", "a/b/moved.txt")
-    assert dst_rel == "a/b/moved.txt"
-    assert not (root / "src.txt").exists()
-    assert (root / "a/b/moved.txt").read_bytes() == b"payload"
-
-    write(root, "other.txt", b"other")
-    with pytest.raises(FileExistsError):
-        any_store.store.move("other.txt", "a/b/moved.txt")
-    assert (root / "other.txt").read_bytes() == b"other"
-    assert (root / "a/b/moved.txt").read_bytes() == b"payload"
-
-    with pytest.raises(FileNotFoundError):
-        any_store.store.move("does_not_exist.txt", "x.txt")
-
-    for bad_path in ("../escape.txt", "/abs/path.txt"):
-        with pytest.raises(ValueError):
-            any_store.store.move("other.txt", bad_path)
-    if not any_store.store.is_local:
-        for bad_path in ("a/../b.txt", "C:/win.txt"):
-            with pytest.raises(ValueError):
-                any_store.store.move("other.txt", bad_path)
-
-    root.rename(root.with_name(root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.move("other.txt", "gone.txt")
+    check_move(any_store)
 
 
 def test_contract_quarantine(any_store: StoreFixture) -> None:
-    root = any_store.root
-    write(root, "dup/file.txt", b"duplicate")
-    if any_store.store.is_local:
-        dest = any_store.store.quarantine("dup/file.txt", "run-1")
-        assert dest == root.resolve() / QUARANTINE_DIR / "run-1" / "dup/file.txt"
-        assert dest.read_bytes() == b"duplicate"
-        assert not (root / "dup/file.txt").exists()
-    else:
-        with pytest.raises(UnsupportedOperation):
-            any_store.store.quarantine("dup/file.txt", "run-1")
+    check_quarantine(any_store)
 
 
 def test_contract_verify(any_store: StoreFixture) -> None:
-    root = any_store.root
-    cat = any_store.catalog
-    store_id = any_store.record.id
-
-    ok_data = b"good bytes"
-    corrupt_data = b"original bytes"
-    missing_data = b"vanished bytes"
-
-    write(root, "ok.bin", ok_data)
-    write(root, "corrupt.bin", corrupt_data)
-    write(root, "unhashed.bin", b"no hash yet")
-    if not any_store.store.is_local:
-        write(root, "extra.bin", b"brand new")
-
-    def expected_hashes(data: bytes) -> dict[str, str]:
-        if any_store.provider == "onedrive":
-            return {"quickxor": QuickXorHash(data).hexdigest()}
-        return {"sha256": hashlib.sha256(data).hexdigest()}
-
-    cat.upsert_file(store_id, "ok.bin", len(ok_data), None, hashes=expected_hashes(ok_data))
-    cat.upsert_file(
-        store_id, "corrupt.bin", len(corrupt_data), None, hashes=expected_hashes(corrupt_data)
-    )
-    cat.upsert_file(
-        store_id, "missing.bin", len(missing_data), None, hashes=expected_hashes(missing_data)
-    )
-    cat.upsert_file(store_id, "unhashed.bin", 11, None)
-    cat.commit()
-
-    # Replace corrupt.bin with same-length modified bytes
-    (root / "corrupt.bin").write_bytes(b"corrupted!!!!!")
-
-    res = any_store.store.verify(cat)
-    assert res.ok == 1
-    assert res.not_hashed == 1
-    if any_store.store.is_local:
-        assert res.corrupted == [str(root.resolve() / "corrupt.bin")]
-        assert res.missing == [str(root.resolve() / "missing.bin")]
-    else:
-        assert res.corrupted == ["corrupt.bin"]
-        assert res.missing == ["missing.bin"]
-        assert res.new == 1
-
-    root.rename(root.with_name(root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.verify(cat)
+    check_verify(any_store)
 
 
 def test_contract_read_text(any_store: StoreFixture) -> None:
-    root = any_store.root
-    write(root, "docs/hello.txt", b"hello world")
-    write(root, "docs/utf8.txt", "ééé".encode())
-    (root / "docs/empty_dir").mkdir(parents=True)
-
-    assert any_store.store.read_text("docs/hello.txt") == "hello world"
-    assert any_store.store.read_text("docs/hello.txt", max_bytes=5) == "hello"
-    assert any_store.store.read_text("docs/utf8.txt", max_bytes=3) == "é\ufffd"
-    assert any_store.store.read_text("docs/hello.txt", max_bytes=0) == ""
-
-    with pytest.raises(ValueError):
-        any_store.store.read_text("docs/hello.txt", max_bytes=-1)
-
-    with pytest.raises(FileNotFoundError):
-        any_store.store.read_text("docs/missing.txt")
-    with pytest.raises(FileNotFoundError):
-        any_store.store.read_text("docs/missing.txt", max_bytes=0)
-    with pytest.raises(FileNotFoundError):
-        any_store.store.read_text("docs/empty_dir")
-
-    for bad_path in ("../escape.txt", "/abs/path.txt"):
-        with pytest.raises(ValueError):
-            any_store.store.read_text(bad_path)
-    if not any_store.store.is_local:
-        for bad_path in ("docs/../docs/hello.txt", "C:/win.txt"):
-            with pytest.raises(ValueError):
-                any_store.store.read_text(bad_path)
-
-    root.rename(root.with_name(root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.read_text("docs/hello.txt")
+    check_read_text(any_store)
 
 
 def test_local_read_text_rejects_symlinks(local_store: StoreFixture, tmp_path: Path) -> None:
@@ -646,33 +501,7 @@ def test_local_read_text_rejects_symlinks(local_store: StoreFixture, tmp_path: P
 
 
 def test_contract_prune_empty_dirs(any_store: StoreFixture) -> None:
-    root = any_store.root
-    (root / "moved/deep/leaf").mkdir(parents=True)
-    (root / "moved2").mkdir(parents=True)
-    (root / "untouched/by-this-run").mkdir(parents=True)
-    (root / ".keepone/meta").mkdir(parents=True)
-    (root / QUARANTINE_DIR / "run-1").mkdir(parents=True)
-    write(root, "keep/sub/file.txt", b"stay")
-
-    vacated = ["moved/deep/leaf", "moved2", "keep/sub", ".keepone/meta", "", "gone/already"]
-    assert any_store.store.prune_empty_dirs(vacated) == 4
-
-    assert root.is_dir()
-    assert not (root / "moved").exists()
-    assert not (root / "moved2").exists()
-    # Empty folders this run did not vacate belong to the user.
-    assert (root / "untouched/by-this-run").is_dir()
-    assert (root / "keep/sub/file.txt").read_bytes() == b"stay"
-    assert (root / ".keepone/meta").is_dir()
-    assert (root / QUARANTINE_DIR / "run-1").is_dir()
-
-    # Pruning again removes nothing and leaves root intact.
-    assert any_store.store.prune_empty_dirs(vacated) == 0
-    assert root.is_dir()
-
-    root.rename(root.with_name(root.name + "-gone"))
-    with pytest.raises(FileNotFoundError):
-        any_store.store.prune_empty_dirs(vacated)
+    check_prune_empty_dirs(any_store)
 
 
 def test_local_prune_empty_dirs_readonly_and_symlinks(tmp_path: Path) -> None:
@@ -764,7 +593,7 @@ def test_cloud_move_fails_closed_on_probe_error(monkeypatch) -> None:
         calls.append(list(args))
         if args[-1].endswith("src.txt"):
             return subprocess.CompletedProcess(
-                args, 0, stdout='[{"Path":"src.txt","Size":1}]', stderr=""
+                args, 0, stdout='{"Path":"src.txt","Size":1,"IsDir":false}', stderr=""
             )
         return subprocess.CompletedProcess(args, 7, stdout="", stderr="transient error")
 
@@ -775,3 +604,144 @@ def test_cloud_move_fails_closed_on_probe_error(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match=r"rclone lsjson failed \(7\): transient error"):
         store.move("src.txt", "dst.txt")
     assert all(c[0] != "moveto" for c in calls)
+
+
+def test_cloud_stat_exists_for_files_and_dirs(tmp_path: Path, fake_rclone, monkeypatch) -> None:
+    import subprocess
+
+    root = tmp_path / "cloud"
+    write(root, "file.txt", b"data")
+    (root / "empty_dir").mkdir(parents=True)
+    write(root, "nonempty_dir/child.txt", b"child")
+
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+    assert store.exists("file.txt") is True
+    assert store.exists("empty_dir") is True
+    assert store.exists("nonempty_dir") is True
+    assert store.exists("missing.txt") is False
+
+    for code in (3, 4):
+        monkeypatch.setattr(
+            "keepone.stores.cloud.run_rclone",
+            lambda args, *, capture=False, check=True, rc=code: subprocess.CompletedProcess(
+                args, rc, stdout="", stderr="not found"
+            ),
+        )
+        assert store.exists("missing.txt") is False
+
+
+def test_cloud_move_rejects_dir_source_and_dir_destination(tmp_path: Path, fake_rclone) -> None:
+    root = tmp_path / "cloud"
+    write(root, "src.txt", b"payload")
+    (root / "src_dir").mkdir(parents=True)
+    (root / "empty_dst_dir").mkdir(parents=True)
+    write(root, "nonempty_dst_dir/child.txt", b"child")
+    write(root, "occupied.txt", b"stay")
+
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+
+    with pytest.raises(FileNotFoundError):
+        store.move("src_dir", "new_dst")
+    with pytest.raises(FileNotFoundError):
+        store.move("no_such_file.txt", "new_dst")
+    with pytest.raises(FileExistsError):
+        store.move("src.txt", "occupied.txt")
+    with pytest.raises(FileExistsError):
+        store.move("src.txt", "empty_dst_dir")
+    with pytest.raises(FileExistsError):
+        store.move("src.txt", "nonempty_dst_dir")
+
+    assert (root / "src.txt").read_bytes() == b"payload"
+    assert (root / "occupied.txt").read_bytes() == b"stay"
+    assert (root / "src_dir").is_dir()
+
+
+def test_cloud_holds_rejects_dir_and_not_found(tmp_path: Path, fake_rclone, monkeypatch) -> None:
+    import subprocess
+
+    root = tmp_path / "cloud"
+    payload = b"hash me"
+    digest = hashlib.sha256(payload).hexdigest()
+    write(root, "file.txt", payload)
+    (root / "folder").mkdir(parents=True)
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    assert store.holds("file.txt", digest) is True
+    assert store.holds("file.txt", "0" * 64) is False
+    assert store.holds("folder", digest) is False
+
+    for code in (3, 4):
+        monkeypatch.setattr(
+            "keepone.stores.cloud.run_rclone",
+            lambda args, *, capture=False, check=True, rc=code: subprocess.CompletedProcess(
+                args, rc, stdout="", stderr="not found"
+            ),
+        )
+        assert store.holds("file.txt", digest) is False
+
+
+def test_cloud_read_text_dir_raises_not_found_without_cat(
+    tmp_path: Path, fake_rclone, monkeypatch
+) -> None:
+    root = tmp_path / "cloud"
+    (root / "docs/empty_dir").mkdir(parents=True)
+    write(root, "docs/nonempty_dir/child.txt", b"child")
+
+    def fail_cat(*args, **kwargs):
+        raise AssertionError("rclone cat must not be invoked for directories")
+
+    monkeypatch.setattr("keepone.stores.cloud.run_rclone_bytes", fail_cat)
+
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+    for size in (0, 4096):
+        with pytest.raises(FileNotFoundError):
+            store.read_text("docs/empty_dir", max_bytes=size)
+        with pytest.raises(FileNotFoundError):
+            store.read_text("docs/nonempty_dir", max_bytes=size)
+
+
+@pytest.mark.parametrize(
+    ("post_src", "post_dst", "should_raise"),
+    [
+        (
+            '{"Path":"src.txt","Size":1,"IsDir":false}',
+            '{"Path":"dst.txt","Size":1,"IsDir":false}',
+            True,
+        ),
+        ("null", "null", True),
+        ("null", '{"Path":"dst.txt","Size":-1,"IsDir":true}', True),
+        ("null", '{"Path":"dst.txt","Size":1,"IsDir":false}', False),
+    ],
+)
+def test_cloud_move_post_moveto_error_recovery(
+    monkeypatch, post_src: str, post_dst: str, should_raise: bool
+) -> None:
+    import subprocess
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root="gdrive:")
+    moved = False
+
+    def fake_run_rclone(args, *, capture=False, check=True):
+        nonlocal moved
+        if args[0] == "moveto":
+            moved = True
+            raise RuntimeError("rclone moveto failed (1): network blip")
+        target = args[-1]
+        if not moved:
+            if target.endswith("src.txt"):
+                return subprocess.CompletedProcess(
+                    args, 0, stdout='{"Path":"src.txt","Size":1,"IsDir":false}', stderr=""
+                )
+            return subprocess.CompletedProcess(args, 4, stdout="", stderr="not found")
+        if target.endswith("src.txt"):
+            return subprocess.CompletedProcess(args, 0, stdout=post_src, stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout=post_dst, stderr="")
+
+    monkeypatch.setattr("keepone.stores.cloud.rclone_available", lambda: True)
+    monkeypatch.setattr("keepone.stores.cloud.run_rclone", fake_run_rclone)
+
+    if should_raise:
+        with pytest.raises(RuntimeError, match="network blip"):
+            store.move("src.txt", "dst.txt")
+    else:
+        assert store.move("src.txt", "dst.txt") == "dst.txt"

@@ -64,6 +64,20 @@ def iter_lsjson(stream: IO[str]) -> Iterator[dict]:
         yield from json.loads("[" + "".join(buffered).strip().rstrip("]").rstrip().rstrip(",") + "]")
 
 
+def parse_lsjson_stat(text: str) -> dict | None:
+    """Parse ``rclone lsjson --stat`` output (a single JSON object or ``null``)."""
+    stripped = text.strip()
+    if not stripped or stripped == "null":
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid rclone lsjson --stat output: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("not rclone lsjson --stat output (expected a JSON object)")
+    return obj
+
+
 def parse_modtime(value: str | None) -> float | None:
     if not value:
         return None

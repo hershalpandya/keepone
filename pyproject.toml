@@ -28,6 +28,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "real_rclone: tests requiring a real rclone binary on PATH (run in CI)",
+]
 
 [tool.ruff]
 target-version = "py311"

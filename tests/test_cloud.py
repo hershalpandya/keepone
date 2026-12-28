@@ -5,7 +5,7 @@ import os
 
 from conftest import lsjson
 
-from keepone.cloud import import_entries, iter_lsjson, parse_modtime
+from keepone.cloud import import_entries, iter_lsjson, parse_lsjson_stat, parse_modtime
 from keepone.matching import find_groups, unresolved_candidates
 from keepone.quickxor import QuickXorHash
 from keepone.report import build_report
@@ -19,6 +19,30 @@ def test_iter_lsjson_line_and_pretty_formats():
     assert [e["Path"] for e in iter_lsjson(io.StringIO(pretty))] == ["a", "b"]
     assert list(iter_lsjson(io.StringIO("[]"))) == []
     assert list(iter_lsjson(io.StringIO("[\n]\n"))) == []
+
+
+def test_iter_lsjson_rejects_single_object():
+    import pytest
+
+    with pytest.raises(ValueError, match="expected a JSON array"):
+        list(iter_lsjson(io.StringIO('{"Path":"a","Size":1,"IsDir":false}')))
+
+
+def test_parse_lsjson_stat():
+    import pytest
+
+    file_obj = {"Path": "a.txt", "Name": "a.txt", "Size": 12, "IsDir": False}
+    dir_obj = {"Path": "folder", "Name": "folder", "Size": -1, "IsDir": True}
+    assert parse_lsjson_stat('{"Path":"a.txt","Name":"a.txt","Size":12,"IsDir":false}\n') == file_obj
+    assert parse_lsjson_stat('  {"Path":"folder","Name":"folder","Size":-1,"IsDir":true}  ') == dir_obj
+    assert parse_lsjson_stat("") is None
+    assert parse_lsjson_stat("   \n\t ") is None
+    assert parse_lsjson_stat("null") is None
+    assert parse_lsjson_stat("  null\n") is None
+
+    for bad in ("[]", '[{"Path":"a"}]', '"hello"', "42", "true", "{not valid json"):
+        with pytest.raises(ValueError):
+            parse_lsjson_stat(bad)
 
 
 def test_parse_modtime_nanoseconds():
