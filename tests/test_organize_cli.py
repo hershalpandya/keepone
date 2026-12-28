@@ -1,0 +1,372 @@
+import csv
+import hashlib
+import os
+import sqlite3
+from pathlib import Path
+
+from conftest import lsjson, write
+
+from keepone.cli import main
+from keepone.organize import ORGANIZE_PLAN_FIELDS
+
+
+def _read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        assert tuple(reader.fieldnames or ()) == ORGANIZE_PLAN_FIELDS
+        return list(reader)
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _snapshot_db_rows(db_path: Path) -> dict[str, list[tuple]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {
+            table: conn.execute(f"SELECT * FROM {table}").fetchall()
+            for table in ("meta", "stores", "files", "runs", "journal", "tags")
+        }
+    finally:
+        conn.close()
+
+
+def test_organize_plan_default_master_and_store_override(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master_high = tmp_path / "master_high"
+    master_low = tmp_path / "master_low"
+    source = tmp_path / "source"
+    out_default = tmp_path / "organize.csv"
+    out_override = tmp_path / "override.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master_low, "Photos/2020/a.jpg", b"low master photo")
+    write(master_high, "Photos/2021/b.jpg", b"high master photo")
+    write(source, "Photos/2019/c.jpg", b"source photo")
+
+    assert run("add-store", "source", str(source), "--provider", "ssd", "--priority", "50") == 0
+    assert (
+        run("add-store", "master_low", str(master_low), "--provider", "hdd", "--priority", "100")
+        == 0
+    )
+    assert (
+        run("add-store", "master_high", str(master_high), "--provider", "hdd", "--priority", "150")
+        == 0
+    )
+    for name in ("source", "master_low", "master_high"):
+        assert run("scan", name) == 0
+        assert run("hash", name, "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "master_high:Photos/2021/b.jpg", "month:07") == 0
+    capsys.readouterr()
+
+    # Default selects highest-priority Master store (master_high, priority 150)
+    assert run("organize", "plan", "--out", str(out_default)) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "master_high" in captured.out
+    assert str(out_default) in captured.out
+    assert "1 move" in captured.out
+    rows = _read_csv(out_default)
+    assert len(rows) == 1
+    assert rows[0]["store"] == "master_high"
+    assert rows[0]["src_path"] == "Photos/2021/b.jpg"
+    assert rows[0]["dst_path"] == "Photos/2021/2021-07/b.jpg"
+
+    # --store overrides Master selection
+    assert run("organize", "plan", "--store", "source", "--out", str(out_override)) == 0
+    captured = capsys.readouterr()
+    assert "source" in captured.out
+    rows = _read_csv(out_override)
+    assert len(rows) == 1
+    assert rows[0]["store"] == "source"
+    assert rows[0]["src_path"] == "Photos/2019/c.jpg"
+
+
+def test_organize_plan_strictly_read_only(tmp_path, capsys):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    master = tmp_path / "master"
+    out_csv = tmp_path / "plan.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "Photos/2022/pic.jpg", b"immutable photo bytes")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto") == 0
+    capsys.readouterr()
+
+    db_bytes_before = db_path.read_bytes()
+    db_mtime_before = db_path.stat().st_mtime_ns
+    rows_before = _snapshot_db_rows(db_path)
+    files_before = _snapshot_tree(master)
+
+    assert run("organize", "plan", "--out", str(out_csv)) == 0
+    capsys.readouterr()
+    assert out_csv.exists()
+
+    assert db_path.read_bytes() == db_bytes_before
+    assert db_path.stat().st_mtime_ns == db_mtime_before
+    assert _snapshot_db_rows(db_path) == rows_before
+    assert _snapshot_tree(master) == files_before
+
+
+def test_organize_plan_warns_when_catalog_has_no_tags(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    out_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "inbox/note.txt", b"untagged note")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    capsys.readouterr()
+
+    assert run("organize", "plan", "--out", str(out_csv)) == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert "keepone tags auto" in captured.err
+    assert "1 review" in captured.out
+
+    rows = _read_csv(out_csv)
+    assert len(rows) == 1
+    assert rows[0]["action"] == "review"
+    assert rows[0]["dst_path"] == "_Review/inbox/note.txt"
+    assert "missing tag: kind" in rows[0]["reason"]
+
+
+def test_organize_plan_builtin_defaults_and_rules_toml_precedence(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    out_builtin = tmp_path / "builtin.csv"
+    out_default_rules = tmp_path / "default_rules.csv"
+    out_explicit_rules = tmp_path / "explicit_rules.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "Code/myproj/main.py", b"print('hi')")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "add", "master:Code/myproj/main.py", "kind:code", "project:myproj") == 0
+    capsys.readouterr()
+
+    # Built-in [layout] defaults when no rules.toml exists next to catalog.db
+    assert run("organize", "plan", "--out", str(out_builtin)) == 0
+    capsys.readouterr()
+    rows = _read_csv(out_builtin)
+    assert rows[0]["action"] == "keep"
+    assert rows[0]["dst_path"] == "Code/myproj/main.py"
+    assert rows[0]["rule"] == "code"
+
+    # Default rules.toml next to catalog.db is picked up automatically
+    default_rules = tmp_path / "rules.toml"
+    default_rules.write_text('[layout]\ncode = "Repos/{project}"\n', encoding="utf-8")
+    assert run("organize", "plan", "--out", str(out_default_rules)) == 0
+    capsys.readouterr()
+    rows = _read_csv(out_default_rules)
+    assert rows[0]["action"] == "move"
+    assert rows[0]["dst_path"] == "Repos/myproj/main.py"
+
+    # Explicit --rules overrides default rules.toml
+    explicit_rules = tmp_path / "custom.toml"
+    explicit_rules.write_text('[layout]\ncode = "Src/{project}"\n', encoding="utf-8")
+    assert (
+        run("organize", "plan", "--rules", str(explicit_rules), "--out", str(out_explicit_rules))
+        == 0
+    )
+    capsys.readouterr()
+    rows = _read_csv(out_explicit_rules)
+    assert rows[0]["action"] == "move"
+    assert rows[0]["dst_path"] == "Src/myproj/main.py"
+
+
+def test_organize_plan_fail_fast_errors(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    ssd = tmp_path / "ssd"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(ssd, "a.txt", b"hello")
+    assert run("add-store", "ssd", str(ssd), "--provider", "ssd", "--priority", "20") == 0
+    assert run("scan", "ssd") == 0
+    capsys.readouterr()
+
+    # No Master store configured (only priority 20)
+    assert run("organize", "plan", "--out", str(tmp_path / "no_master.csv")) == 1
+    assert "error:" in capsys.readouterr().err
+
+    # Unknown --store
+    assert (
+        run("organize", "plan", "--store", "nonexistent", "--out", str(tmp_path / "bad_store.csv"))
+        == 1
+    )
+    assert "error:" in capsys.readouterr().err
+
+    # Missing explicit --rules file
+    assert (
+        run(
+            "organize",
+            "plan",
+            "--store",
+            "ssd",
+            "--rules",
+            str(tmp_path / "missing.toml"),
+            "--out",
+            str(tmp_path / "missing_rules.csv"),
+        )
+        == 1
+    )
+    assert "error:" in capsys.readouterr().err
+
+    # Invalid TOML syntax
+    bad_toml = tmp_path / "bad.toml"
+    bad_toml.write_text("[layout\nphoto = 'Photos/{year}'\n", encoding="utf-8")
+    assert (
+        run(
+            "organize",
+            "plan",
+            "--store",
+            "ssd",
+            "--rules",
+            str(bad_toml),
+            "--out",
+            str(tmp_path / "bad_toml.csv"),
+        )
+        == 1
+    )
+    assert "error:" in capsys.readouterr().err
+
+    # Invalid [layout] template syntax
+    bad_template = tmp_path / "bad_template.toml"
+    bad_template.write_text('[layout]\nphoto = "Photos/{year"\n', encoding="utf-8")
+    assert (
+        run(
+            "organize",
+            "plan",
+            "--store",
+            "ssd",
+            "--rules",
+            str(bad_template),
+            "--out",
+            str(tmp_path / "bad_template.csv"),
+        )
+        == 1
+    )
+    assert "error:" in capsys.readouterr().err
+
+
+def test_organize_plan_csv_actions_exclusions_collisions_and_review_rerun(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    out_csv = tmp_path / "organize.csv"
+    out_rerun = tmp_path / "rerun.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    # Local store files: keep, move, collision (2 moving files -> same target), review, .keepone/
+    write(master, "Bundles/alpha/readme.txt", b"already organized")
+    write(master, "unsorted/a/item.txt", b"first moving item")
+    write(master, "unsorted/b/item.txt", b"second moving item")
+    write(master, "loose/unknown.bin", b"needs review")
+    write(master, ".keepone/internal.db", b"should be excluded")
+
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+
+    # Cloud store to verify size == -1 cloud-native doc is skipped
+    listing = tmp_path / "gdrive.lsjson"
+    md5 = hashlib.md5(b"cloud regular").hexdigest()
+    listing.write_text(
+        lsjson(
+            [
+                {"Path": "Docs/My Google Doc.docx", "Size": -1, "Hashes": {}},
+                {"Path": "Photos/cloud.jpg", "Size": 13, "Hashes": {"md5": md5}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert run("add-store", "gdrive", "gdrive:", "--provider", "rclone", "--priority", "50") == 0
+    assert run("scan", "gdrive", "--json", str(listing)) == 0
+
+    # Tag files deterministically
+    assert (
+        run("tags", "add", "master:Bundles/alpha/readme.txt", "kind:bundle", "name:alpha") == 0
+    )
+    assert run("tags", "add", "master:unsorted/a/item.txt", "kind:bundle", "name:beta") == 0
+    assert run("tags", "add", "master:unsorted/b/item.txt", "kind:bundle", "name:beta") == 0
+    capsys.readouterr()
+
+    # Check local master plan (keep + move + collision + review + .keepone excluded)
+    assert run("organize", "plan", "--out", str(out_csv)) == 0
+    summary_out = capsys.readouterr().out
+    assert "2 move" in summary_out
+    assert "1 review" in summary_out
+    assert "1 keep" in summary_out
+    assert "0 skip" in summary_out
+
+    rows = _read_csv(out_csv)
+    by_src = {r["src_path"]: r for r in rows}
+    assert ".keepone/internal.db" not in by_src
+
+    assert by_src["Bundles/alpha/readme.txt"]["action"] == "keep"
+    assert by_src["Bundles/alpha/readme.txt"]["dst_path"] == "Bundles/alpha/readme.txt"
+    assert by_src["Bundles/alpha/readme.txt"]["rule"] == "bundle"
+
+    assert by_src["unsorted/a/item.txt"]["action"] == "move"
+    assert by_src["unsorted/a/item.txt"]["dst_path"] == "Bundles/beta/item.txt"
+    assert by_src["unsorted/a/item.txt"]["rule"] == "bundle"
+
+    assert by_src["unsorted/b/item.txt"]["action"] == "move"
+    assert by_src["unsorted/b/item.txt"]["dst_path"] == "Bundles/beta/item (2).txt"
+    assert "collision resolved" in by_src["unsorted/b/item.txt"]["reason"]
+
+    assert by_src["loose/unknown.bin"]["action"] == "review"
+    assert by_src["loose/unknown.bin"]["dst_path"] == "_Review/loose/unknown.bin"
+    assert "missing tag: kind" in by_src["loose/unknown.bin"]["reason"]
+
+    # Verify cloud-native doc (size == -1) produces action=skip
+    out_cloud = tmp_path / "cloud.csv"
+    assert run("organize", "plan", "--store", "gdrive", "--out", str(out_cloud)) == 0
+    cloud_out = capsys.readouterr().out
+    assert "1 skip" in cloud_out
+    cloud_rows = _read_csv(out_cloud)
+    cloud_by_src = {r["src_path"]: r for r in cloud_rows}
+    assert cloud_by_src["Docs/My Google Doc.docx"]["action"] == "skip"
+    assert cloud_by_src["Docs/My Google Doc.docx"]["dst_path"] == ""
+    assert cloud_by_src["Docs/My Google Doc.docx"]["reason"] == "cloud-native doc"
+
+    # Re-running organize plan after a file is already in _Review/ keeps it without nesting
+    src_file = master / "loose" / "unknown.bin"
+    dst_file = master / "_Review" / "loose" / "unknown.bin"
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src_file, dst_file)
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    capsys.readouterr()
+
+    assert run("organize", "plan", "--out", str(out_rerun)) == 0
+    capsys.readouterr()
+    rerun_by_src = {r["src_path"]: r for r in _read_csv(out_rerun)}
+    assert "_Review/loose/unknown.bin" in rerun_by_src
+    review_row = rerun_by_src["_Review/loose/unknown.bin"]
+    assert review_row["action"] == "keep"
+    assert review_row["dst_path"] == "_Review/loose/unknown.bin"
+    assert "_Review/_Review/" not in review_row["dst_path"]

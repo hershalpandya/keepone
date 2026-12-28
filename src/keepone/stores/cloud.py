@@ -18,6 +18,7 @@ from ..cloud import (
     rclone_available,
     remote_free_bytes,
     run_rclone,
+    run_rclone_bytes,
 )
 from ..quickxor import normalize_quickxor
 from .base import Store, StoreCapabilities, StoreEntry, VerifyResult
@@ -197,6 +198,53 @@ class RcloneCloudStore(Store):
             capture=True,
         )
         return dst_norm
+
+    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
+        self._require_available()
+        rel_norm = self._validate_rel_path(rel_path)
+        if max_bytes == 0:
+            if not self._entry_exists(rel_norm):
+                raise FileNotFoundError(f"file not found: {rel_path}")
+            return ""
+        proc = run_rclone_bytes(
+            ["cat", "--head", str(max_bytes), remote_join(self.root, rel_norm)],
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-2000:]
+            lower = detail.lower()
+            if (
+                proc.returncode == 3
+                or "not found" in lower
+                or "doesn't exist" in lower
+                or "no such file" in lower
+            ):
+                raise FileNotFoundError(f"file not found: {rel_path}")
+            raise RuntimeError(f"rclone cat failed ({proc.returncode}): {detail}")
+        return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
+
+    def prune_empty_dirs(self) -> int:
+        """Remove empty directories on the remote, leaving root and protected dirs intact.
+
+        Returns 0 because ``rclone rmdirs`` does not report a structured count of
+        removed directories.
+        """
+        self._require_available()
+        run_rclone(
+            [
+                "rmdirs",
+                "--leave-root",
+                "--exclude",
+                "/.keepone/**",
+                "--exclude",
+                "/.keepone-quarantine/**",
+                self.root,
+            ],
+            capture=True,
+        )
+        return 0
 
     def verify(self, catalog: Catalog) -> VerifyResult:
         live = {e.rel_path: e for e in self.list_entries()}

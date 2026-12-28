@@ -65,7 +65,16 @@ def positional(args):
             skip = False
             continue
         if a.startswith("--"):
-            if a in ("--files-from-raw", "--combined", "--stats", "--max-transfer", "--cutoff-mode", "--max-depth"):
+            if a in (
+                "--files-from-raw",
+                "--combined",
+                "--stats",
+                "--max-transfer",
+                "--cutoff-mode",
+                "--max-depth",
+                "--head",
+                "--exclude",
+            ):
                 skip = True
             continue
         if a.startswith("-"):
@@ -176,6 +185,46 @@ def main(argv):
                 bad += 1
         Path(opt(args, "--combined")).write_text("\n".join(out) + "\n")
         return 1 if bad else 0
+    elif cmd == "cat":
+        path = Path(pos[0])
+        if not path.exists() or not path.is_file():
+            print(f"object not found: {path}", file=sys.stderr)
+            return 3
+        data = path.read_bytes()
+        head = opt(args, "--head")
+        if head is not None:
+            data = data[: int(head)]
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    elif cmd == "rmdirs":
+        root = Path(pos[0])
+        if not root.exists():
+            print(f"directory not found: {root}", file=sys.stderr)
+            return 3
+        leave_root = "--leave-root" in args
+        protected: set[str] = set()
+        for i, a in enumerate(args):
+            if a == "--exclude" and i + 1 < len(args):
+                pat = args[i + 1].lstrip("/")
+                if pat.endswith("/**"):
+                    protected.add(pat[:-3])
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
+            rel = os.path.relpath(dirpath, root)
+            if rel == ".":
+                if leave_root:
+                    continue
+            else:
+                top = rel.split(os.sep, 1)[0]
+                if top in protected:
+                    continue
+            p = Path(dirpath)
+            if p.is_symlink():
+                continue
+            try:
+                if not os.listdir(p):
+                    os.rmdir(p)
+            except OSError:
+                continue
     elif cmd == "about":
         root = Path(pos[0])
         free = int(os.environ.get("FAKE_RCLONE_FREE", shutil.disk_usage(root).free))

@@ -320,6 +320,10 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
         s.move("a.txt", "b.txt")
     with pytest.raises(UnsupportedOperation):
         s.quarantine("a.txt", "run-1")
+    with pytest.raises(UnsupportedOperation):
+        s.read_text("a.txt")
+    with pytest.raises(UnsupportedOperation):
+        s.prune_empty_dirs()
 
 
 def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypatch) -> None:
@@ -618,6 +622,119 @@ def test_contract_verify(any_store: StoreFixture) -> None:
     root.rename(root.with_name(root.name + "-gone"))
     with pytest.raises(FileNotFoundError):
         any_store.store.verify(cat)
+
+
+def test_contract_read_text(any_store: StoreFixture) -> None:
+    root = any_store.root
+    write(root, "docs/hello.txt", b"hello world")
+    write(root, "docs/utf8.txt", "ééé".encode())
+    (root / "docs/empty_dir").mkdir(parents=True)
+
+    assert any_store.store.read_text("docs/hello.txt") == "hello world"
+    assert any_store.store.read_text("docs/hello.txt", max_bytes=5) == "hello"
+    assert any_store.store.read_text("docs/utf8.txt", max_bytes=3) == "é\ufffd"
+    assert any_store.store.read_text("docs/hello.txt", max_bytes=0) == ""
+
+    with pytest.raises(ValueError):
+        any_store.store.read_text("docs/hello.txt", max_bytes=-1)
+
+    with pytest.raises(FileNotFoundError):
+        any_store.store.read_text("docs/missing.txt")
+    with pytest.raises(FileNotFoundError):
+        any_store.store.read_text("docs/missing.txt", max_bytes=0)
+    with pytest.raises(FileNotFoundError):
+        any_store.store.read_text("docs/empty_dir")
+
+    for bad_path in ("../escape.txt", "/abs/path.txt"):
+        with pytest.raises(ValueError):
+            any_store.store.read_text(bad_path)
+    if not any_store.store.is_local:
+        for bad_path in ("docs/../docs/hello.txt", "C:/win.txt"):
+            with pytest.raises(ValueError):
+                any_store.store.read_text(bad_path)
+
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.read_text("docs/hello.txt")
+
+
+def test_local_read_text_rejects_symlinks(local_store: StoreFixture, tmp_path: Path) -> None:
+    root = local_store.root
+    write(root, "real/file.txt", b"inside")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+
+    os.symlink(root / "real/file.txt", root / "link.txt")
+    os.symlink(root / "real", root / "linkdir")
+    os.symlink(outside, root / "escape_link.txt")
+
+    with pytest.raises(FileNotFoundError):
+        local_store.store.read_text("link.txt")
+    with pytest.raises(FileNotFoundError):
+        local_store.store.read_text("linkdir/file.txt")
+    with pytest.raises(ValueError):
+        local_store.store.read_text("escape_link.txt")
+
+
+def test_contract_prune_empty_dirs(any_store: StoreFixture) -> None:
+    root = any_store.root
+    (root / "empty/deep/leaf").mkdir(parents=True)
+    (root / "empty2").mkdir(parents=True)
+    (root / ".keepone/meta").mkdir(parents=True)
+    (root / QUARANTINE_DIR / "run-1").mkdir(parents=True)
+    write(root, "keep/sub/file.txt", b"stay")
+
+    removed = any_store.store.prune_empty_dirs()
+    if any_store.store.is_local:
+        assert removed == 4
+    else:
+        assert removed == 0
+
+    assert root.is_dir()
+    assert not (root / "empty").exists()
+    assert not (root / "empty2").exists()
+    assert (root / "keep/sub/file.txt").read_bytes() == b"stay"
+    assert (root / ".keepone/meta").is_dir()
+    assert (root / QUARANTINE_DIR / "run-1").is_dir()
+
+    # Pruning again removes nothing and leaves root intact.
+    assert any_store.store.prune_empty_dirs() == 0
+    assert root.is_dir()
+
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        any_store.store.prune_empty_dirs()
+
+
+def test_local_prune_empty_dirs_readonly_and_symlinks(tmp_path: Path) -> None:
+    from keepone.stores.volume import VolumeInfo, VolumeInspector
+
+    class _ReadOnlyVolume(VolumeInspector):
+        def inspect(self, path: Path) -> VolumeInfo | None:
+            return VolumeInfo(filesystem="ntfs", writable=False)
+
+    ro_root = tmp_path / "ro-drive"
+    (ro_root / "empty").mkdir(parents=True)
+    ro_store = HDDStore(
+        id=1,
+        name="ro-hdd",
+        provider="hdd",
+        root=str(ro_root),
+        volume_inspector=_ReadOnlyVolume(),
+    )
+    with pytest.raises(UnsupportedOperation):
+        ro_store.prune_empty_dirs()
+    assert (ro_root / "empty").is_dir()
+
+    rw_root = tmp_path / "rw-drive"
+    target = tmp_path / "external-empty"
+    target.mkdir()
+    (rw_root / "holder").mkdir(parents=True)
+    os.symlink(target, rw_root / "holder/link")
+    rw_store = SSDStore(id=2, name="rw-ssd", provider="ssd", root=str(rw_root))
+    assert rw_store.prune_empty_dirs() == 0
+    assert target.is_dir()
+    assert (rw_root / "holder/link").is_symlink()
 
 
 def test_cloud_list_entries_json_file_and_rclone_failure(tmp_path: Path, monkeypatch) -> None:

@@ -12,6 +12,7 @@ from . import __version__
 from .catalog import Catalog, default_catalog_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
+from .organize import build_organize_plan, write_organize_plan
 from .planner import build_plan, read_plan, summarize, write_plan
 from .report import build_report, human
 from .scanner import hash_store, scan_store
@@ -155,6 +156,24 @@ def cmd_hash(args) -> int:
 def cmd_report(args) -> int:
     with _catalog(args) as c:
         print(build_report(c, top=args.top, cloud_only=args.cloud_only))
+    return 0
+
+
+def cmd_organize_plan(args) -> int:
+    with _catalog(args) as c:
+        plan = build_organize_plan(c, store_name=args.store, rules_path=args.rules)
+        write_organize_plan(plan, args.out)
+        if not plan.has_tags:
+            print(
+                "warning: catalog has no active tags yet — run 'keepone tags auto' first",
+                file=sys.stderr,
+            )
+        s = plan.summary()
+        print(
+            f"Organize plan written to {args.out} for store {plan.store.name!r}: "
+            f"{s['move']:,} move, {s['review']:,} review, "
+            f"{s['keep']:,} keep, {s['skip']:,} skip ({s['total']:,} total)"
+        )
     return 0
 
 
@@ -482,6 +501,30 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--top", type=int, default=20)
     a.add_argument("--cloud-only", action="store_true", help="list content that exists only in the cloud")
     a.set_defaults(func=cmd_report)
+
+    org = sub.add_parser("organize", help="plan or preview Library organisation from tags")
+    org_sub = org.add_subparsers(dest="organize_cmd", required=True)
+    oplan = org_sub.add_parser(
+        "plan",
+        help="write a reviewable organize.csv plan from tags and [layout] templates (read-only)",
+    )
+    oplan.add_argument(
+        "--store",
+        default=None,
+        help="Store name (default: highest-priority Master store with priority >= 100)",
+    )
+    oplan.add_argument(
+        "--rules",
+        type=Path,
+        default=None,
+        help="path to rules.toml (default: rules.toml next to catalog.db)",
+    )
+    oplan.add_argument(
+        "--out",
+        default="organize.csv",
+        help="output CSV path (default: %(default)s)",
+    )
+    oplan.set_defaults(func=cmd_organize_plan)
 
     a = sub.add_parser("plan", help="write a reviewable CSV of proposed actions (changes nothing)")
     a.add_argument("--out", default="plan.csv")

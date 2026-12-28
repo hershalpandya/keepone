@@ -113,5 +113,16 @@ class Store(ABC):
             f"store {self.name!r} ({self.provider}) does not support quarantine"
         )
 
+    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+        raise UnsupportedOperation(
+            f"store {self.name!r} ({self.provider}) does not support reading text"
+        )
+
+    def prune_empty_dirs(self) -> int:
+        """Remove empty directories under the store root; returns count (or 0 if unreported)."""
+        raise UnsupportedOperation(
+            f"store {self.name!r} ({self.provider}) does not support pruning empty directories"
+        )
+
     @abstractmethod
     def verify(self, catalog: Catalog) -> VerifyResult: ...

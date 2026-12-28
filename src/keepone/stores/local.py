@@ -261,6 +261,71 @@ class LocalDiskStore(Store):
         os.rename(src_path, dest)
         return dest
 
+    @staticmethod
+    def _has_symlink_component(root: Path, norm_raw: Path) -> bool:
+        cur = root
+        for part in norm_raw.relative_to(root).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+
+    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
+        self._require_available()
+        raw_path, resolved_path, _ = self._resolve_within_root(rel_path)
+        root = self.root_path.resolve()
+        if self._has_symlink_component(root, raw_path):
+            raise FileNotFoundError(f"file not found: {rel_path}")
+        if not resolved_path.is_file():
+            raise FileNotFoundError(f"file not found: {rel_path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(raw_path, flags)
+        except OSError as err:
+            raise FileNotFoundError(f"file not found: {rel_path}") from err
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FileNotFoundError(f"file not found: {rel_path}")
+            if max_bytes == 0:
+                return ""
+            chunks: list[bytes] = []
+            remaining = max_bytes
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
+
+    def prune_empty_dirs(self) -> int:
+        self.require_writable("prune empty directories")
+        root = self.root_path
+        removed = 0
+        protected = {".keepone", QUARANTINE_DIR}
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
+            rel = os.path.relpath(dirpath, root)
+            if rel == ".":
+                continue
+            top = rel.split(os.sep, 1)[0]
+            if top in protected:
+                continue
+            p = Path(dirpath)
+            if p.is_symlink():
+                continue
+            try:
+                if not os.listdir(p):
+                    os.rmdir(p)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
     def verify(self, catalog: Catalog) -> VerifyResult:
         self._require_available()
         res = VerifyResult()

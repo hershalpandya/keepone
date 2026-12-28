@@ -174,6 +174,22 @@ def run_rclone(args: list[str], *, capture: bool = False, check: bool = True) ->
     return proc
 
 
+def run_rclone_bytes(
+    args: list[str], *, check: bool = True
+) -> subprocess.CompletedProcess[bytes]:
+    """Run rclone capturing raw stdout/stderr bytes."""
+    if not rclone_available():
+        raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
+    proc = subprocess.run(
+        ["rclone", *args],
+        capture_output=True,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-2000:]
+        raise RuntimeError(f"rclone {args[0]} failed ({proc.returncode}): {detail}")
+    return proc
+
+
 def remote_free_bytes(root: str) -> int | None:
     """Free space reported by ``rclone about`` (None if the backend cannot say)."""
     proc = run_rclone(["about", root, "--json"], capture=True, check=False)
