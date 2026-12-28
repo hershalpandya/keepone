@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import sqlite3
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -18,11 +18,14 @@ from .organize_rules import (
     DOCUMENT_CATEGORIES,
     CompiledTemplate,
     OrganizeConfig,
+    OverrideRule,
     load_organize_rules,
     sanitize_filename,
     sanitize_segment,
 )
 from .planner import PROTECTED_PRIORITY
+from .stores.base import UnsupportedOperation
+from .stores.registry import create_store
 from .tags import ORIGIN_RANK, _build_content_index
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
 
@@ -44,6 +47,42 @@ ACTION_SKIP = "skip"
 REVIEW_FOLDER = "_Review"
 EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({".keepone", ".keepone-quarantine"})
 MASTER_PRIORITY = PROTECTED_PRIORITY
+
+BUNDLE_MARKER = ".keepone-bundle"
+CODE_EXACT_MARKERS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "pyproject.toml",
+        "setup.py",
+        "package.json",
+        "Cargo.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "Makefile",
+        "CMakeLists.txt",
+    }
+)
+CODE_SUFFIX_MARKERS: tuple[str, ...] = (".sln", ".xcodeproj")
+CODE_DIR_EXACT_MARKERS: frozenset[str] = frozenset({".git"})
+CODE_DIR_SUFFIX_MARKERS: tuple[str, ...] = (".xcodeproj",)
+
+
+@dataclass(frozen=True)
+class _AtomicFolder:
+    folder_rel: str
+    kind: str  # "code" or "bundle"
+    marker: str
+    marker_rel_path: str
+
+
+@dataclass(frozen=True)
+class _ResolvedAtomicFolder:
+    folder: _AtomicFolder
+    target_root: str
+    rule: str
+    reason: str
+    is_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +155,371 @@ def _is_excluded(rel_path: str) -> bool:
         return True
     first = norm.split("/", 1)[0]
     return first in EXCLUDED_TOP_DIRS
+
+
+def _detect_atomic_folders(rel_paths: Sequence[str]) -> dict[str, _AtomicFolder]:
+    """Detect Atomic Folders from Store-relative file paths using outermost-marker-wins."""
+    candidates: dict[str, _AtomicFolder] = {}
+
+    def record(folder_rel: str, kind: str, marker: str, marker_rel_path: str) -> None:
+        existing = candidates.get(folder_rel)
+        if existing is None:
+            candidates[folder_rel] = _AtomicFolder(
+                folder_rel=folder_rel,
+                kind=kind,
+                marker=marker,
+                marker_rel_path=marker_rel_path,
+            )
+            return
+        # Explicit .keepone-bundle beats code markers for the same directory.
+        if (kind == "bundle" and existing.kind != "bundle") or (
+            kind == existing.kind and marker < existing.marker
+        ):
+            candidates[folder_rel] = _AtomicFolder(
+                folder_rel=folder_rel,
+                kind=kind,
+                marker=marker,
+                marker_rel_path=marker_rel_path,
+            )
+
+    for raw in rel_paths:
+        norm = _normalize_rel(raw)
+        if not norm or _is_excluded(norm):
+            continue
+        parts = norm.split("/")
+        if len(parts) < 2:
+            # Files directly at Store root cannot mark a non-empty Atomic Folder.
+            continue
+
+        # Check ancestor directory segments (.git/, *.xcodeproj/) with a non-empty parent.
+        for i in range(1, len(parts) - 1):
+            seg = parts[i]
+            if seg in CODE_DIR_EXACT_MARKERS or any(
+                seg.endswith(suf) for suf in CODE_DIR_SUFFIX_MARKERS
+            ):
+                folder_rel = "/".join(parts[:i])
+                marker_rel = "/".join(parts[: i + 1])
+                record(folder_rel, "code", seg, marker_rel)
+
+        # Check file basename marker.
+        name = parts[-1]
+        parent = "/".join(parts[:-1])
+        if name == BUNDLE_MARKER:
+            record(parent, "bundle", BUNDLE_MARKER, norm)
+        elif name in CODE_EXACT_MARKERS or any(
+            name.endswith(suf) for suf in CODE_SUFFIX_MARKERS
+        ):
+            record(parent, "code", name, norm)
+
+    if not candidates:
+        return {}
+
+    # Outermost-marker-wins: absorb nested Atomic Folders into their outermost ancestor.
+    accepted: dict[str, _AtomicFolder] = {}
+    for folder_rel in sorted(candidates, key=lambda p: (p.count("/"), p)):
+        parts = folder_rel.split("/")
+        absorbed = False
+        for i in range(1, len(parts)):
+            if "/".join(parts[:i]) in accepted:
+                absorbed = True
+                break
+        if not absorbed:
+            accepted[folder_rel] = candidates[folder_rel]
+    return accepted
+
+
+def _find_owning_atomic_folder(
+    rel_path: str, atomic_folders: Mapping[str, _AtomicFolder]
+) -> _AtomicFolder | None:
+    if not atomic_folders:
+        return None
+    norm = _normalize_rel(rel_path)
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        prefix = "/".join(parts[:i])
+        folder = atomic_folders.get(prefix)
+        if folder is not None:
+            return folder
+    return None
+
+
+def _validate_bundle_destination(raw_line: str, marker_rel_path: str) -> str:
+    if "\x00" in raw_line:
+        raise ValueError(
+            f"invalid .keepone-bundle destination in {marker_rel_path!r}: contains NUL byte"
+        )
+    norm = raw_line.replace("\\", "/")
+    if norm.startswith("/"):
+        raise ValueError(
+            f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+            f"path must be relative: {raw_line!r}"
+        )
+    if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+        raise ValueError(
+            f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+            f"drive letter not allowed: {raw_line!r}"
+        )
+    cleaned: list[str] = []
+    for part in norm.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError(
+                f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+                f"path traversal not allowed: {raw_line!r}"
+            )
+        if not cleaned and part in EXCLUDED_TOP_DIRS:
+            raise ValueError(
+                f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+                f"cannot target excluded directory {part!r}"
+            )
+        seg = sanitize_segment(part)
+        if not seg:
+            raise ValueError(
+                f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+                f"invalid path segment {part!r}"
+            )
+        cleaned.append(seg)
+    if not cleaned:
+        raise ValueError(
+            f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+            f"destination cannot be empty: {raw_line!r}"
+        )
+    if cleaned[0] in EXCLUDED_TOP_DIRS:
+        raise ValueError(
+            f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
+            f"cannot target excluded directory {cleaned[0]!r}"
+        )
+    return "/".join(cleaned)
+
+
+def _read_bundle_destination(store_record: StoreRecord, marker_rel_path: str) -> str | None:
+    store = create_store(store_record)
+    try:
+        text = store.read_text(marker_rel_path, max_bytes=4096)
+    except (FileNotFoundError, UnsupportedOperation, OSError):
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return _validate_bundle_destination(stripped, marker_rel_path)
+    return None
+
+
+def _resolve_atomic_folders(
+    atomic_folders: Mapping[str, _AtomicFolder],
+    config: OrganizeConfig,
+    store_record: StoreRecord,
+) -> dict[str, _ResolvedAtomicFolder]:
+    if not atomic_folders:
+        return {}
+
+    initial: list[_ResolvedAtomicFolder] = []
+    for folder_rel in sorted(atomic_folders):
+        folder = atomic_folders[folder_rel]
+        atomic_name = sanitize_segment(PurePosixPath(folder_rel).name) or "_"
+        values: dict[str, str | None] = {
+            "atomic_name": atomic_name,
+            "project": atomic_name,
+            "name": atomic_name,
+            "subpath": "",
+        }
+
+        if folder.kind == "code":
+            template = config.templates.get("code")
+            if template is None:
+                initial.append(
+                    _ResolvedAtomicFolder(
+                        folder=folder,
+                        target_root=f"{REVIEW_FOLDER}/{folder_rel}",
+                        rule="atomic.code",
+                        reason="no layout template for kind: code",
+                        is_review=True,
+                    )
+                )
+                continue
+            rendered_dir, missing = template.render(values)
+            if rendered_dir is None:
+                initial.append(
+                    _ResolvedAtomicFolder(
+                        folder=folder,
+                        target_root=f"{REVIEW_FOLDER}/{folder_rel}",
+                        rule="atomic.code",
+                        reason=f"missing required tag(s): {', '.join(missing)}",
+                        is_review=True,
+                    )
+                )
+                continue
+            initial.append(
+                _ResolvedAtomicFolder(
+                    folder=folder,
+                    target_root=rendered_dir,
+                    rule="atomic.code",
+                    reason=f"atomic folder (code: {folder.marker})",
+                )
+            )
+            continue
+
+        # Bundle Atomic Folder (.keepone-bundle)
+        explicit_dst = _read_bundle_destination(store_record, folder.marker_rel_path)
+        if explicit_dst is not None:
+            initial.append(
+                _ResolvedAtomicFolder(
+                    folder=folder,
+                    target_root=explicit_dst,
+                    rule="atomic.bundle",
+                    reason=f"atomic folder (.keepone-bundle -> {explicit_dst})",
+                )
+            )
+            continue
+
+        # Empty .keepone-bundle: check path-based [[override]] first.
+        matched_override: OverrideRule | None = None
+        for ov in config.overrides:
+            if not ov.requires_tags and ov.matches_path(folder_rel):
+                matched_override = ov
+                break
+
+        if matched_override is not None:
+            rendered_dir, missing = matched_override.template.render(values)
+            if rendered_dir is not None:
+                refs = set(matched_override.template.required_placeholders) | set(
+                    matched_override.template.optional_placeholders
+                )
+                if refs & {"atomic_name", "project", "name"}:
+                    target_root = rendered_dir
+                else:
+                    target_root = f"{rendered_dir}/{atomic_name}" if rendered_dir else atomic_name
+                initial.append(
+                    _ResolvedAtomicFolder(
+                        folder=folder,
+                        target_root=target_root,
+                        rule=f"atomic.bundle ({matched_override.label})",
+                        reason=(
+                            f"atomic folder (empty .keepone-bundle; "
+                            f"{_override_reason(matched_override)})"
+                        ),
+                    )
+                )
+                continue
+
+        template = config.templates.get("bundle")
+        if template is None:
+            initial.append(
+                _ResolvedAtomicFolder(
+                    folder=folder,
+                    target_root=f"{REVIEW_FOLDER}/{folder_rel}",
+                    rule="atomic.bundle",
+                    reason="no layout template for kind: bundle",
+                    is_review=True,
+                )
+            )
+            continue
+        rendered_dir, missing = template.render(values)
+        if rendered_dir is None:
+            initial.append(
+                _ResolvedAtomicFolder(
+                    folder=folder,
+                    target_root=f"{REVIEW_FOLDER}/{folder_rel}",
+                    rule="atomic.bundle",
+                    reason=f"missing required tag(s): {', '.join(missing)}",
+                    is_review=True,
+                )
+            )
+            continue
+        initial.append(
+            _ResolvedAtomicFolder(
+                folder=folder,
+                target_root=rendered_dir,
+                rule="atomic.bundle",
+                reason="atomic folder (empty .keepone-bundle)",
+            )
+        )
+
+    # Non-merging root allocation: already-in-place folders reserve their root first.
+    claimed_roots: set[str] = set()
+    allocated: dict[str, _ResolvedAtomicFolder] = {}
+    for entry in initial:
+        if entry.is_review:
+            allocated[entry.folder.folder_rel] = entry
+            continue
+        if entry.target_root == entry.folder.folder_rel:
+            claimed_roots.add(entry.target_root.casefold())
+            allocated[entry.folder.folder_rel] = entry
+
+    for entry in initial:
+        if entry.folder.folder_rel in allocated:
+            continue
+        candidate = entry.target_root
+        reason = entry.reason
+        if candidate.casefold() in claimed_roots:
+            p = PurePosixPath(candidate)
+            parent = "" if str(p.parent) == "." else p.parent.as_posix()
+            base = p.name
+            n = 2
+            while True:
+                cand_name = f"{base} ({n})"
+                cand = f"{parent}/{cand_name}" if parent else cand_name
+                if cand.casefold() not in claimed_roots:
+                    candidate = cand
+                    break
+                n += 1
+            reason = f"{reason}; folder collision resolved"
+        claimed_roots.add(candidate.casefold())
+        allocated[entry.folder.folder_rel] = _ResolvedAtomicFolder(
+            folder=entry.folder,
+            target_root=candidate,
+            rule=entry.rule,
+            reason=reason,
+            is_review=entry.is_review,
+        )
+
+    return allocated
+
+
+def _plan_atomic_file(
+    *,
+    file_id: int,
+    store_name: str,
+    src_path: str,
+    size: int,
+    resolved_folder: _ResolvedAtomicFolder,
+) -> OrganizeRow:
+    if size == -1:
+        return OrganizeRow(
+            action=ACTION_SKIP,
+            file_id=file_id,
+            store=store_name,
+            src_path=src_path,
+            dst_path="",
+            rule="",
+            reason="cloud-native doc",
+        )
+
+    norm_src = _normalize_rel(src_path)
+    folder_rel = resolved_folder.folder.folder_rel
+    internal_rel = norm_src[len(folder_rel) + 1 :]
+    dst_path = f"{resolved_folder.target_root}/{internal_rel}"
+
+    if dst_path == src_path:
+        return OrganizeRow(
+            action=ACTION_KEEP,
+            file_id=file_id,
+            store=store_name,
+            src_path=src_path,
+            dst_path=src_path,
+            rule=resolved_folder.rule,
+            reason="already organized",
+        )
+    return OrganizeRow(
+        action=ACTION_REVIEW if resolved_folder.is_review else ACTION_MOVE,
+        file_id=file_id,
+        store=store_name,
+        src_path=src_path,
+        dst_path=dst_path,
+        rule=resolved_folder.rule,
+        reason=resolved_folder.reason,
+    )
 
 
 def _strip_review_prefix(rel_path: str) -> str:
@@ -322,6 +726,120 @@ def _select_rule(
     return rule_key, template, anchor_facet, anchor_value, ""
 
 
+def _match_override(
+    overrides: Sequence[OverrideRule],
+    effective_path: str,
+    resolved_facets: Mapping[str, Sequence[str]] | None,
+) -> OverrideRule | None:
+    """Return the first ``[[override]]`` matching ``effective_path`` and tags."""
+    for rule in overrides:
+        if rule.matches(effective_path, resolved_facets):
+            return rule
+    return None
+
+
+def _compute_override_subpath(
+    effective_path: str,
+    override: OverrideRule,
+    known_store_names: set[str],
+) -> str:
+    parent = PurePosixPath(effective_path).parent
+    dir_segments = [p for p in parent.parts if p not in ("", ".", "/")]
+    if not dir_segments:
+        return ""
+
+    trim_idx = override.match_anchor_trim_index(dir_segments)
+    if trim_idx is not None:
+        trimmed = dir_segments[trim_idx:]
+    elif dir_segments[0] in known_store_names:
+        trimmed = dir_segments[1:]
+    else:
+        trimmed = dir_segments
+
+    sanitized = [seg for raw in trimmed if (seg := sanitize_segment(raw))]
+    return "/".join(sanitized)
+
+
+def _override_reason(override: OverrideRule) -> str:
+    parts: list[str] = []
+    if override.match:
+        parts.append(f"match {', '.join(override.match)}")
+    if override.tags:
+        tag_desc = ", ".join(f"{f}={v}" for f, v, _ in override.tags)
+        parts.append(f"tags {tag_desc}")
+    return f"{override.label}: {'; '.join(parts)}"
+
+
+def _render_target_row(
+    *,
+    file_id: int,
+    store_name: str,
+    src_path: str,
+    effective_path: str,
+    rule_label: str,
+    move_reason: str,
+    template: CompiledTemplate,
+    resolved: Mapping[str, tuple[str, ...]],
+    subpath: str,
+) -> OrganizeRow:
+    values: dict[str, str | None] = {}
+    referenced = (*template.required_placeholders, *template.optional_placeholders)
+    for name in referenced:
+        if name == "subpath":
+            values[name] = subpath
+            continue
+        vals = resolved.get(name)
+        if not vals and name == "atomic_name":
+            if rule_label == "code":
+                vals = resolved.get("project")
+            elif rule_label == "bundle":
+                vals = resolved.get("name")
+        if vals and len(vals) > 1:
+            return _review_row(
+                file_id,
+                store_name,
+                src_path,
+                effective_path,
+                rule_label,
+                f"ambiguous tag: {name} ({', '.join(vals)})",
+            )
+        values[name] = vals[0] if vals else None
+
+    rendered_dir, missing = template.render(values)
+    if rendered_dir is None:
+        return _review_row(
+            file_id,
+            store_name,
+            src_path,
+            effective_path,
+            rule_label,
+            f"missing required tag(s): {', '.join(missing)}",
+        )
+
+    filename = sanitize_filename(PurePosixPath(effective_path).name)
+    target = f"{rendered_dir}/{filename}" if rendered_dir else filename
+
+    if target == src_path:
+        return OrganizeRow(
+            action=ACTION_KEEP,
+            file_id=file_id,
+            store=store_name,
+            src_path=src_path,
+            dst_path=src_path,
+            rule=rule_label,
+            reason="already organized",
+        )
+    return OrganizeRow(
+        action=ACTION_MOVE,
+        file_id=file_id,
+        store=store_name,
+        src_path=src_path,
+        dst_path=target,
+        rule=rule_label,
+        reason=move_reason,
+    )
+
+
 def _plan_single_file(
     *,
     file_id: int,
@@ -353,11 +871,44 @@ def _plan_single_file(
         )
 
     if content_key is None:
+        override = _match_override(config.overrides, effective_path, None)
+        if override is not None:
+            subpath = _compute_override_subpath(
+                effective_path, override, known_store_names
+            )
+            return _render_target_row(
+                file_id=file_id,
+                store_name=store_name,
+                src_path=src_path,
+                effective_path=effective_path,
+                rule_label=override.label,
+                move_reason=_override_reason(override),
+                template=override.template,
+                resolved={},
+                subpath=subpath,
+            )
         return _review_row(
             file_id, store_name, src_path, effective_path, "", "unhashed"
         )
 
     resolved = _resolve_facets(active_tags_by_key.get(content_key, {}))
+    override = _match_override(config.overrides, effective_path, resolved)
+    if override is not None:
+        subpath = _compute_override_subpath(
+            effective_path, override, known_store_names
+        )
+        return _render_target_row(
+            file_id=file_id,
+            store_name=store_name,
+            src_path=src_path,
+            effective_path=effective_path,
+            rule_label=override.label,
+            move_reason=_override_reason(override),
+            template=override.template,
+            resolved=resolved,
+            subpath=subpath,
+        )
+
     rule_key, template, anchor_facet, anchor_value, err = _select_rule(resolved, config)
     if template is None or rule_key is None:
         return _review_row(file_id, store_name, src_path, effective_path, "", err)
@@ -365,57 +916,16 @@ def _plan_single_file(
     subpath = _compute_subpath(
         effective_path, config, known_store_names, anchor_facet, anchor_value
     )
-
-    values: dict[str, str | None] = {}
-    referenced = (*template.required_placeholders, *template.optional_placeholders)
-    for name in referenced:
-        if name == "subpath":
-            values[name] = subpath
-            continue
-        vals = resolved.get(name)
-        if vals and len(vals) > 1:
-            return _review_row(
-                file_id,
-                store_name,
-                src_path,
-                effective_path,
-                rule_key,
-                f"ambiguous tag: {name} ({', '.join(vals)})",
-            )
-        values[name] = vals[0] if vals else None
-
-    rendered_dir, missing = template.render(values)
-    if rendered_dir is None:
-        return _review_row(
-            file_id,
-            store_name,
-            src_path,
-            effective_path,
-            rule_key,
-            f"missing required tag(s): {', '.join(missing)}",
-        )
-
-    filename = sanitize_filename(PurePosixPath(effective_path).name)
-    target = f"{rendered_dir}/{filename}" if rendered_dir else filename
-
-    if target == src_path:
-        return OrganizeRow(
-            action=ACTION_KEEP,
-            file_id=file_id,
-            store=store_name,
-            src_path=src_path,
-            dst_path=src_path,
-            rule=rule_key,
-            reason="already organized",
-        )
-    return OrganizeRow(
-        action=ACTION_MOVE,
+    return _render_target_row(
         file_id=file_id,
-        store=store_name,
+        store_name=store_name,
         src_path=src_path,
-        dst_path=target,
-        rule=rule_key,
-        reason=f"layout {rule_key}",
+        effective_path=effective_path,
+        rule_label=rule_key,
+        move_reason=f"layout {rule_key}",
+        template=template,
+        resolved=resolved,
+        subpath=subpath,
     )
 
 
@@ -498,10 +1008,28 @@ def build_organize_plan(
     active_tags_by_key, has_tags = _load_active_tags_by_key(catalog, idx.alias_to_canonical)
     known_store_names = {s.name for s in catalog.stores()}
 
+    file_rows = [
+        file_row
+        for file_row in catalog.files(target_store.id, present_only=True)
+        if not _is_excluded(file_row["rel_path"])
+    ]
+    atomic_folders = _detect_atomic_folders([r["rel_path"] for r in file_rows])
+    resolved_atomic = _resolve_atomic_folders(atomic_folders, config, target_store)
+
     raw_rows: list[OrganizeRow] = []
-    for file_row in catalog.files(target_store.id, present_only=True):
+    for file_row in file_rows:
         src_path = file_row["rel_path"]
-        if _is_excluded(src_path):
+        owner = _find_owning_atomic_folder(src_path, atomic_folders)
+        if owner is not None:
+            raw_rows.append(
+                _plan_atomic_file(
+                    file_id=file_row["id"],
+                    store_name=target_store.name,
+                    src_path=src_path,
+                    size=file_row["size"],
+                    resolved_folder=resolved_atomic[owner.folder_rel],
+                )
+            )
             continue
 
         path_key = (target_store.id, src_path)

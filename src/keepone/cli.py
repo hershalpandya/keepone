@@ -12,7 +12,8 @@ from . import __version__
 from .catalog import Catalog, default_catalog_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
-from .organize import build_organize_plan, write_organize_plan
+from .organize import build_organize_plan, read_organize_plan, write_organize_plan
+from .organize_exec import apply_organize_plan, undo_organize_run
 from .planner import build_plan, read_plan, summarize, write_plan
 from .report import build_report, human
 from .scanner import hash_store, scan_store
@@ -175,6 +176,63 @@ def cmd_organize_plan(args) -> int:
             f"{s['keep']:,} keep, {s['skip']:,} skip ({s['total']:,} total)"
         )
     return 0
+
+
+def cmd_organize_apply(args) -> int:
+    with _catalog(args) as c:
+        try:
+            rows = read_organize_plan(args.plan)
+            res = apply_organize_plan(
+                c, rows, dry_run=args.dry_run, prune=not args.no_prune
+            )
+        except (ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            print(
+                f"Dry run: would move {len(res.moved):,} file(s), "
+                f"skip {len(res.skipped):,}"
+            )
+        else:
+            prune_note = (
+                f", pruned {res.pruned_dirs:,} empty dir(s)"
+                if not args.no_prune
+                else ""
+            )
+            print(
+                f"Moved {len(res.moved):,} file(s); "
+                f"skipped {len(res.skipped):,}; "
+                f"failed {len(res.failed):,}{prune_note}"
+            )
+        for label, why in res.skipped[:50]:
+            print(f"  skipped {label}: {why}")
+        for label, why in res.failed[:50]:
+            print(f"  failed {label}: {why}")
+        if res.run_id:
+            print(f"Run id: {res.run_id}   (undo with: keepone organize undo {res.run_id})")
+    return 1 if res.failed else 0
+
+
+def cmd_organize_undo(args) -> int:
+    with _catalog(args) as c:
+        try:
+            res = undo_organize_run(c, args.run_id, prune=not args.no_prune)
+        except (ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        prune_note = (
+            f", pruned {res.pruned_dirs:,} empty dir(s)" if not args.no_prune else ""
+        )
+        print(
+            f"Restored {len(res.restored):,} file(s); "
+            f"conflicts {len(res.conflicts):,}; "
+            f"failed {len(res.failed):,}{prune_note}"
+        )
+        for p, why in res.conflicts[:50]:
+            print(f"  conflict {p}: {why}")
+        for p, why in res.failed[:50]:
+            print(f"  failed {p}: {why}")
+    return 0 if not (res.failed or res.conflicts) else 1
 
 
 def cmd_plan(args) -> int:
@@ -525,6 +583,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="output CSV path (default: %(default)s)",
     )
     oplan.set_defaults(func=cmd_organize_plan)
+
+    oapply = org_sub.add_parser(
+        "apply",
+        help="execute move and review actions from a reviewed organize.csv plan",
+    )
+    oapply.add_argument("plan", help="path to organize.csv")
+    oapply.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and report planned moves without modifying files or the catalog",
+    )
+    oapply.add_argument(
+        "--no-prune",
+        action="store_true",
+        help="do not remove empty directories left behind by moves",
+    )
+    oapply.set_defaults(func=cmd_organize_apply)
+
+    oundo = org_sub.add_parser(
+        "undo",
+        help="reverse all completed moves from an organize run",
+    )
+    oundo.add_argument("run_id")
+    oundo.add_argument(
+        "--no-prune",
+        action="store_true",
+        help="do not remove empty directories left behind by undo",
+    )
+    oundo.set_defaults(func=cmd_organize_undo)
 
     a = sub.add_parser("plan", help="write a reviewable CSV of proposed actions (changes nothing)")
     a.add_argument("--out", default="plan.csv")

@@ -19,7 +19,7 @@ from .stores.registry import KNOWN_PROVIDERS, LOCAL_PROVIDERS, create_store
 if TYPE_CHECKING:
     from .stores.base import Store
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -67,10 +67,11 @@ CREATE TABLE IF NOT EXISTS journal (
     id               INTEGER PRIMARY KEY,
     run_id           TEXT NOT NULL REFERENCES runs(id),
     file_id          INTEGER REFERENCES files(id),
-    action           TEXT NOT NULL,   -- quarantine | restore | purge | copy | skip
+    action           TEXT NOT NULL,   -- quarantine | restore | purge | copy | move | skip
     original_path    TEXT NOT NULL,
     quarantine_path  TEXT,
     keeper_path      TEXT,
+    dest_path        TEXT,
     sha256           TEXT,
     status           TEXT NOT NULL,   -- done | skipped | failed | restored | purged
     detail           TEXT,
@@ -133,6 +134,13 @@ class Catalog:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
+        self._migrate_schema()
+        self.db.commit()
+
+    def _migrate_schema(self) -> None:
+        journal_cols = {r[1] for r in self.db.execute("PRAGMA table_info(journal)")}
+        if "dest_path" not in journal_cols:
+            self.db.execute("ALTER TABLE journal ADD COLUMN dest_path TEXT")
         row = self.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         if row is None:
             self.db.execute(
@@ -142,7 +150,6 @@ class Catalog:
             self.db.execute(
                 "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
             )
-        self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -266,6 +273,9 @@ class Catalog:
         )
         return cur.rowcount
 
+    def update_file_path(self, file_id: int, rel_path: str) -> None:
+        self.db.execute("UPDATE files SET rel_path = ? WHERE id = ?", (rel_path, file_id))
+
     def file(self, file_id: int) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
@@ -293,10 +303,22 @@ class Catalog:
         self.db.commit()
         return run_id
 
-    def journal(self, run_id: str, action: str, original_path: str, status: str, **kw) -> None:
+    def run(self, run_id: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+
+    def journal(
+        self,
+        run_id: str,
+        action: str,
+        original_path: str,
+        status: str,
+        *,
+        dest_path: str | None = None,
+        **kw,
+    ) -> None:
         self.db.execute(
-            "INSERT INTO journal(run_id, file_id, action, original_path, quarantine_path, keeper_path, sha256, status, detail, at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO journal(run_id, file_id, action, original_path, quarantine_path, keeper_path, dest_path, sha256, status, detail, at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 kw.get("file_id"),
@@ -304,6 +326,7 @@ class Catalog:
                 original_path,
                 kw.get("quarantine_path"),
                 kw.get("keeper_path"),
+                dest_path,
                 kw.get("sha256"),
                 status,
                 kw.get("detail"),
@@ -312,12 +335,23 @@ class Catalog:
         )
         self.db.commit()
 
-    def journal_entries(self, run_id: str, action: str | None = None) -> list[sqlite3.Row]:
+    def journal_entries(
+        self,
+        run_id: str,
+        action: str | None = None,
+        *,
+        status: str | None = None,
+        reverse: bool = False,
+    ) -> list[sqlite3.Row]:
         q, args = "SELECT * FROM journal WHERE run_id = ?", [run_id]
         if action:
             q += " AND action = ?"
             args.append(action)
-        return list(self.db.execute(q + " ORDER BY id", args))
+        if status:
+            q += " AND status = ?"
+            args.append(status)
+        order = "DESC" if reverse else "ASC"
+        return list(self.db.execute(f"{q} ORDER BY id {order}", args))
 
 
 def remote_join(root: str, rel: str) -> str:

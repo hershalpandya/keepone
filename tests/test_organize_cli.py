@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -370,3 +371,193 @@ def test_organize_plan_csv_actions_exclusions_collisions_and_review_rerun(tmp_pa
     assert review_row["action"] == "keep"
     assert review_row["dst_path"] == "_Review/loose/unknown.bin"
     assert "_Review/_Review/" not in review_row["dst_path"]
+
+
+def _extract_run_id(stdout: str) -> str:
+    match = re.search(r"Run id:\s+(\S+)", stdout)
+    assert match is not None, f"run id not found in stdout:\n{stdout}"
+    return match.group(1)
+
+
+def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=ORGANIZE_PLAN_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_organize_apply_dry_run_apply_and_undo_e2e(tmp_path, capsys):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "inbox/deep/pic.jpg", b"vacation photo")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "master:inbox/deep/pic.jpg", "year:2024", "month:05") == 0
+    assert run("organize", "plan", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    # 1. Dry run: zero filesystem and catalog changes.
+    files_before = _snapshot_tree(master)
+    rows_before = _snapshot_db_rows(db_path)
+    assert run("organize", "apply", str(plan_csv), "--dry-run") == 0
+    dry_out = capsys.readouterr()
+    assert dry_out.err == ""
+    assert "Dry run:" in dry_out.out
+    assert "would move 1 file(s)" in dry_out.out
+    assert _snapshot_tree(master) == files_before
+    assert _snapshot_db_rows(db_path) == rows_before
+
+    # 2. Live apply: moves file, prunes empty dirs, prints run id.
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr()
+    assert apply_out.err == ""
+    assert "Moved 1 file(s)" in apply_out.out
+    assert "pruned 2 empty dir(s)" in apply_out.out
+    run_id = _extract_run_id(apply_out.out)
+    assert f"keepone organize undo {run_id}" in apply_out.out
+
+    assert (master / "Photos/2024/2024-05/pic.jpg").read_bytes() == b"vacation photo"
+    assert not (master / "inbox").exists()
+
+    # 3. Undo: restores file and prunes vacated destination dirs.
+    assert run("organize", "undo", run_id) == 0
+    undo_out = capsys.readouterr()
+    assert undo_out.err == ""
+    assert "Restored 1 file(s)" in undo_out.out
+    assert "pruned 3 empty dir(s)" in undo_out.out
+    assert (master / "inbox/deep/pic.jpg").read_bytes() == b"vacation photo"
+    assert not (master / "Photos").exists()
+
+
+def test_organize_apply_and_undo_no_prune(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "old/sub/pic.jpg", b"keep empty dirs")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "master:old/sub/pic.jpg", "year:2023", "month:01") == 0
+    assert run("organize", "plan", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    assert run("organize", "apply", str(plan_csv), "--no-prune") == 0
+    apply_out = capsys.readouterr()
+    assert "pruned" not in apply_out.out
+    run_id = _extract_run_id(apply_out.out)
+    assert (master / "old/sub").is_dir()
+    assert (master / "Photos/2023/2023-01/pic.jpg").read_bytes() == b"keep empty dirs"
+
+    assert run("organize", "undo", run_id, "--no-prune") == 0
+    undo_out = capsys.readouterr()
+    assert "pruned" not in undo_out.out
+    assert (master / "Photos/2023/2023-01").is_dir()
+    assert (master / "old/sub/pic.jpg").read_bytes() == b"keep empty dirs"
+
+
+def test_organize_apply_honors_user_edited_csv_and_skips_live_collision(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "inbox/a.jpg", b"photo a")
+    write(master, "inbox/b.jpg", b"photo b")
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "master:inbox/a.jpg", "year:2024", "month:02") == 0
+    assert run("tags", "add", "master:inbox/b.jpg", "year:2024", "month:03") == 0
+    assert run("organize", "plan", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    # User edits a.jpg destination; b.jpg encounters a live collision created after planning.
+    rows = _read_csv(plan_csv)
+    for row in rows:
+        if row["src_path"] == "inbox/a.jpg":
+            row["dst_path"] = "Custom/Trips/a.jpg"
+    _write_csv(plan_csv, rows)
+    write(master, "Photos/2024/2024-03/b.jpg", b"existing intruder")
+
+    assert run("organize", "apply", str(plan_csv)) == 0
+    out = capsys.readouterr().out
+    assert "Moved 1 file(s)" in out
+    assert "skipped 1" in out
+    assert "inbox/b.jpg" in out
+    assert "destination already exists" in out
+
+    assert (master / "Custom/Trips/a.jpg").read_bytes() == b"photo a"
+    assert not (master / "inbox/a.jpg").exists()
+    assert (master / "inbox/b.jpg").read_bytes() == b"photo b"
+    assert (master / "Photos/2024/2024-03/b.jpg").read_bytes() == b"existing intruder"
+
+
+def test_organize_cloud_store_plan_apply_undo_e2e(tmp_path, capsys, fake_rclone):
+    db = str(tmp_path / "cat.db")
+    cloud_root = tmp_path / "gdrive-root"
+    plan_csv = tmp_path / "cloud_organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    payload = b"cloud photo bytes"
+    write(cloud_root, "unsorted/deep/sky.jpg", payload)
+    assert run("add-store", "gd", str(cloud_root), "--provider", "gdrive", "--priority", "100") == 0
+    assert run("scan", "gd") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "gd:unsorted/deep/sky.jpg", "year:2025", "month:08") == 0
+    assert run("organize", "plan", "--store", "gd", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr().out
+    assert "Moved 1 file(s)" in apply_out
+    run_id = _extract_run_id(apply_out)
+    assert (cloud_root / "Photos/2025/2025-08/sky.jpg").read_bytes() == payload
+    assert not (cloud_root / "unsorted").exists()
+
+    assert run("organize", "undo", run_id) == 0
+    undo_out = capsys.readouterr().out
+    assert "Restored 1 file(s)" in undo_out
+    assert (cloud_root / "unsorted/deep/sky.jpg").read_bytes() == payload
+    assert not (cloud_root / "Photos").exists()
+
+
+def test_organize_apply_and_undo_error_handling(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    assert run("init") == 0
+    capsys.readouterr()
+
+    # Missing CSV on organize apply
+    assert run("organize", "apply", str(tmp_path / "does-not-exist.csv")) == 1
+    assert "error:" in capsys.readouterr().err
+
+    # Invalid CSV (missing required columns)
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text("col1,col2\na,b\n", encoding="utf-8")
+    assert run("organize", "apply", str(bad_csv)) == 1
+    assert "error:" in capsys.readouterr().err
+
+    # Unknown run_id on organize undo
+    assert run("organize", "undo", "unknown-run-id") == 1
+    assert "error:" in capsys.readouterr().err

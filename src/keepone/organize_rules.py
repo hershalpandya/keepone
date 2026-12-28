@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .tags_rules import TagRuleSet, parse_rules_toml
+from .tags_rules import (
+    TagRuleSet,
+    _compile_pattern,
+    _contains_token_sequence,
+    _match_compiled_pattern,
+    _path_segments_tokens,
+    parse_rules_toml,
+    tokenize,
+)
 
 DOCUMENT_CATEGORIES: tuple[str, ...] = ("school", "job", "topic")
 
@@ -25,8 +33,8 @@ DEFAULT_LAYOUT: dict[str, str] = {
     "document.job": "Documents/Work/{job}/{subpath?}",
     "document.topic": "Documents/Personal/{topic}/{year}/{subpath?}",
     "software": "Software/{subpath?}",
-    "code": "Code/{project}",
-    "bundle": "Bundles/{name}",
+    "code": "Code/{atomic_name}",
+    "bundle": "Bundles/{atomic_name}",
 }
 
 _ILLEGAL_CHARS_RE = re.compile(r'[/\\:*?"<>|]')
@@ -248,6 +256,85 @@ def parse_template(raw: str, *, label: str = "") -> CompiledTemplate:
     return CompiledTemplate(raw=raw, tokens=tuple(tokens))
 
 
+_ALLOWED_OVERRIDE_KEYS: frozenset[str] = frozenset({"match", "tags", "to"})
+
+
+@dataclass(frozen=True)
+class OverrideRule:
+    """A single ``[[override]]`` placement rule loaded from ``rules.toml``."""
+
+    index: int
+    match: tuple[str, ...]
+    tags: tuple[tuple[str, str, str], ...]
+    to: str
+    template: CompiledTemplate
+    _compiled_match: tuple[tuple[tuple[str, ...], ...], ...]
+
+    @property
+    def label(self) -> str:
+        return f"override[{self.index}]"
+
+    @property
+    def requires_tags(self) -> bool:
+        return bool(self.tags)
+
+    def matches_path(self, rel_path: str) -> bool:
+        """Return ``True`` when ``match`` matches ``rel_path`` (or is omitted)."""
+        if not self._compiled_match:
+            return True
+        path_tokens = _path_segments_tokens(rel_path)
+        return any(
+            _match_compiled_pattern(compiled, path_tokens)
+            for compiled in self._compiled_match
+        )
+
+    def match_anchor_trim_index(self, dir_segments: Sequence[str]) -> int | None:
+        """Return the index after the matched anchor directory segment, or ``None``."""
+        if not dir_segments or not self._compiled_match:
+            return None
+        seg_tokens = [tokenize(seg) for seg in dir_segments]
+        n = len(seg_tokens)
+        best_end: int | None = None
+        for compiled in self._compiled_match:
+            m = len(compiled)
+            if m == 0 or m > n:
+                continue
+            for i in range(n - m + 1):
+                if all(
+                    _contains_token_sequence(seg_tokens[i + j], compiled[j])
+                    for j in range(m)
+                ):
+                    end = i + m
+                    if best_end is None or end < best_end:
+                        best_end = end
+                    break
+        return best_end
+
+    def matches_tags(self, resolved_facets: Mapping[str, Sequence[str]]) -> bool:
+        """Return ``True`` when all ``tags`` conditions match ``resolved_facets``."""
+        if not self.tags:
+            return True
+        for facet, _value, value_norm in self.tags:
+            vals = resolved_facets.get(facet)
+            if not vals or not any(v.casefold() == value_norm for v in vals):
+                return False
+        return True
+
+    def matches(
+        self,
+        rel_path: str,
+        resolved_facets: Mapping[str, Sequence[str]] | None = None,
+    ) -> bool:
+        """Return ``True`` when both ``match`` and ``tags`` conditions are satisfied."""
+        if not self.matches_path(rel_path):
+            return False
+        if self.tags:
+            if resolved_facets is None:
+                return False
+            return self.matches_tags(resolved_facets)
+        return True
+
+
 @dataclass(frozen=True)
 class OrganizeConfig:
     """Unified organiser configuration loaded from ``rules.toml``."""
@@ -255,6 +342,7 @@ class OrganizeConfig:
     layout: dict[str, str]
     templates: dict[str, CompiledTemplate]
     tag_rules: TagRuleSet
+    overrides: tuple[OverrideRule, ...] = ()
     source_path: Path | None = None
 
 
@@ -304,10 +392,94 @@ def _extract_layout_overrides(raw_layout: object, where: str) -> dict[str, str]:
     return overrides
 
 
+def _extract_overrides(raw_overrides: object, where: str) -> tuple[OverrideRule, ...]:
+    if raw_overrides is None:
+        return ()
+    if not isinstance(raw_overrides, list):
+        raise ValueError(
+            f"invalid [[override]] section{where}: expected an array of tables"
+        )
+
+    rules: list[OverrideRule] = []
+    for idx, entry in enumerate(raw_overrides, start=1):
+        label = f"[[override]] #{idx}{where}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid {label}: expected a table")
+
+        unknown = sorted(set(entry.keys()) - _ALLOWED_OVERRIDE_KEYS)
+        if unknown:
+            raise ValueError(
+                f"invalid {label}: unknown key(s): {', '.join(unknown)}"
+            )
+
+        raw_to = entry.get("to")
+        if not isinstance(raw_to, str) or not raw_to.strip():
+            raise ValueError(f"invalid {label}: 'to' must be a non-empty string")
+        template = parse_template(raw_to, label=f"{label} 'to'")
+
+        match_patterns: list[str] = []
+        compiled_match: list[tuple[tuple[str, ...], ...]] = []
+        raw_match = entry.get("match")
+        if raw_match is not None:
+            if not isinstance(raw_match, list) or not raw_match:
+                raise ValueError(
+                    f"invalid {label}: 'match' must be a non-empty list of strings"
+                )
+            for item in raw_match:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"invalid {label}: all 'match' entries must be non-empty strings"
+                    )
+                pat = item.strip()
+                try:
+                    compiled = _compile_pattern(pat)
+                except ValueError as exc:
+                    raise ValueError(f"invalid {label}: {exc}") from exc
+                match_patterns.append(pat)
+                compiled_match.append(compiled)
+
+        tag_conditions: list[tuple[str, str, str]] = []
+        raw_tags = entry.get("tags")
+        if raw_tags is not None:
+            if not isinstance(raw_tags, dict) or not raw_tags:
+                raise ValueError(
+                    f"invalid {label}: 'tags' must be a non-empty table"
+                )
+            for facet_raw, val_raw in raw_tags.items():
+                if not isinstance(facet_raw, str) or not facet_raw.strip():
+                    raise ValueError(
+                        f"invalid {label}: 'tags' facet names must be non-empty strings"
+                    )
+                if not isinstance(val_raw, str) or not val_raw.strip():
+                    raise ValueError(
+                        f"invalid {label}: 'tags' value for {facet_raw!r} must be a non-empty string"
+                    )
+                facet = facet_raw.strip().lower()
+                value = val_raw.strip()
+                tag_conditions.append((facet, value, value.casefold()))
+
+        if not match_patterns and not tag_conditions:
+            raise ValueError(
+                f"invalid {label}: must specify at least one of 'match' or 'tags'"
+            )
+
+        rules.append(
+            OverrideRule(
+                index=idx,
+                match=tuple(match_patterns),
+                tags=tuple(tag_conditions),
+                to=raw_to,
+                template=template,
+                _compiled_match=tuple(compiled_match),
+            )
+        )
+    return tuple(rules)
+
+
 def parse_organize_rules_toml(
     text: str, *, source_path: Path | None = None
 ) -> OrganizeConfig:
-    """Parse ``[layout]`` overrides and ``[tags.<facet>]`` rules from TOML text."""
+    """Parse ``[layout]``, ``[[override]]``, and ``[tags.<facet>]`` from TOML text."""
     where = f" in {source_path}" if source_path is not None else ""
     try:
         data = tomllib.loads(text)
@@ -315,10 +487,11 @@ def parse_organize_rules_toml(
         raise ValueError(f"invalid TOML{where}: {exc}") from exc
 
     tag_rules = parse_rules_toml(text, source_path=source_path)
-    overrides = _extract_layout_overrides(data.get("layout"), where)
+    layout_overrides = _extract_layout_overrides(data.get("layout"), where)
+    override_rules = _extract_overrides(data.get("override"), where)
 
     layout = dict(DEFAULT_LAYOUT)
-    layout.update(overrides)
+    layout.update(layout_overrides)
     templates = {
         k: parse_template(v, label=f"[layout] {k!r}{where}") for k, v in layout.items()
     }
@@ -326,6 +499,7 @@ def parse_organize_rules_toml(
         layout=layout,
         templates=templates,
         tag_rules=tag_rules,
+        overrides=override_rules,
         source_path=source_path,
     )
 
