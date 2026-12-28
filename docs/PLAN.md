@@ -55,7 +55,11 @@ Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). C
 * `consolidate` accepts a QuickXorHash match as "already in the Master". It is a checksum, not proof
   against a deliberately forged file.
 * Between checking that a destination is free and moving there, another program could create it. A
-  rename that refuses to replace needs a platform-specific call.
+  rename that refuses to replace needs a platform-specific call. During live cloud `organize apply`
+  and `organize undo` runs, the run-scoped `lsjson -R` listing snapshot (Slice 2.3,
+  [ADR-0005](adr/0005-file-granular-organize-moves.md)) widens this window from per-file to
+  per-run: another client creating, deleting, or replacing a file on the remote mid-run is not seen
+  before `rclone moveto` (which overwrites an existing destination by default).
 * **After an interrupted `organize` run, run `organize undo` before you move files by hand.** To settle the
   file it stopped at, KeepOne checks only that a file exists at one of the two paths, not that it is the same file. If
   you put another file there first, `undo` moves that one. A size and date check would close this.

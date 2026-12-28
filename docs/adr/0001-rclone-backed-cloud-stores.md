@@ -9,4 +9,7 @@ Cloud **Store** implementations (`GoogleDriveStore`, `OneDriveStore`, `GenericRc
 ## Consequences
 
 - `rclone` remains a required external binary for cloud operations.
-- Automated tests continue to use `tests/fake_rclone.py` as a stand-in, supplemented by a manual smoke test against a throwaway Google Drive folder.
+- Automated tests continue to use `tests/fake_rclone.py` as a stand-in, supplemented by `@pytest.mark.real_rclone` contract and probe tests against a temp local-folder remote (auto-skipped locally when `rclone` is absent, run in CI with a SHA-256-pinned binary) and a manual smoke test against a throwaway Google Drive folder (see `docs/USAGE.md`).
+- KeepOne stays on **Catalog** schema v5 rather than storing provider object IDs: duplicate Drive filenames sharing one `rel_path` are detected during full listings (`scan`, `verify`, `consolidate` destination re-listing, and batch `organize` snapshots), suppress `mark_missing` on ambiguous scans, warn advising `rclone dedupe`, return `False` from `holds()`, and refuse ambiguous moves.
+- Single-path probes use `lsjson --stat` (which returns only one object on duplicate Drive names), so duplicate-filename detection relies on full listings rather than extra parent-folder queries per file.
+- `StoreCapabilities.supports_empty_dirs` captures whether a backend preserves empty directories (`True` for local, Google Drive, and OneDrive; `False` for `GenericRcloneStore`, where empty-directory creation errors warn instead of failing consolidation).
