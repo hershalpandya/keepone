@@ -173,7 +173,7 @@ src/keepone/
   organize_rules.py  [layout] templates and [[override]]
   organize.py        organise plan: Atomic Folders, Sidecars, _Review → organize.csv
   organize_exec.py   apply and undo an organise plan
-tests/               pytest suite (temp folders + fake rclone, never real data)
+tests/               pytest suite (temp folders, fake rclone, and CI real-rclone local-folder remote; never real data)
 ```
 
 KeepOne needs Python 3.11 or newer and only the standard library, plus the external rclone

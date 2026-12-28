@@ -106,8 +106,8 @@ are counted, but do not change the exit code. Neither does anything in a `--dry-
 
 **Atomic Folders** and **Sidecar** pairs are copied as whole units, even if their bytes already
 exist elsewhere in the Master. Empty directories inside **Atomic Folders** are also carried on
-both local and cloud consolidation (on cloud Stores via `rclone mkdir`; failures fail
-consolidation on `gdrive`/`onedrive` and warn on generic `rclone` backends). Inside a
+both local and cloud consolidation (on cloud **Stores** via `rclone mkdir`; `rclone mkdir`
+failures fail consolidation on `gdrive`/`onedrive` and warn on generic `rclone` **Stores**). Inside a
 whole unit, a destination collision is never renamed to `name (2).ext`: the entire colliding
 unit is skipped and reported as failed until resolved
 ([ADR-0007](adr/0007-whole-unit-protection.md)).
@@ -294,7 +294,7 @@ keepone verify ssd        # reads every hashed file again
 keepone verify master     # lists the cloud again, downloads nothing
 ```
 
-The exit code is 2 when a file is corrupted, missing or unreadable.
+The exit code is 2 when a file is corrupted, missing, unreadable, or has warnings (e.g. duplicate cloud filenames).
 
 ## 10. Real Google Drive smoke-test checklist
 
@@ -312,8 +312,8 @@ before pointing KeepOne at real data.
 ### 1. Seed tiny test fixtures
 
 * Local folder `/tmp/keepone-smoke-src` containing:
-  * an **Atomic Folder** (e.g. a `.git/` directory with an empty `.git/refs/heads/`),
-  * a **Sidecar** pair (e.g. `photo.jpg` and `photo.jpg.xmp`),
+  * an **Atomic Folder** containing a file inside `.git/` alongside an empty subfolder (e.g. `repo/.git/HEAD` and empty `repo/.git/refs/heads/`),
+  * a **Sidecar** pair with non-empty files (e.g. `photo.jpg` and `photo.jpg.xmp`),
   * a 0-byte file (e.g. `empty.txt`).
 * Inside `"gdrive:KeepOne SmokeTest"`:
   * one Google Doc (`Size: -1`),
@@ -334,23 +334,23 @@ keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smok
 keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smoke-drive
 keepone --catalog /tmp/keepone-smoke.db verify smoke-drive   # exit 0 when clean; 2 on duplicate/corrupt/missing/warning
 
-keepone --catalog /tmp/keepone-smoke.db tags auto --rules /tmp/keepone-smoke-rules.toml
-keepone --catalog /tmp/keepone-smoke.db organize plan --store smoke-drive --rules /tmp/keepone-smoke-rules.toml --out /tmp/keepone-smoke-organize.csv
+keepone --catalog /tmp/keepone-smoke.db tags auto
+keepone --catalog /tmp/keepone-smoke.db organize plan --store smoke-drive --out /tmp/keepone-smoke-organize.csv
 keepone --catalog /tmp/keepone-smoke.db organize apply /tmp/keepone-smoke-organize.csv --dry-run
 keepone --catalog /tmp/keepone-smoke.db organize apply /tmp/keepone-smoke-organize.csv   # note printed "Run id: ..."
 keepone --catalog /tmp/keepone-smoke.db organize undo RUN_ID
 ```
 
-(`--rules` is accepted only on `tags auto`, `tags suggest`, and `organize plan`.)
+(`--rules /tmp/keepone-smoke-rules.toml` is optional on `tags auto`, `tags suggest`, and `organize plan` if you create that file first.)
 
 ### 3. Drive-only quirks to verify
 
-* [ ] **Google Docs (`Size: -1`, no hash):** counted under `without hash` during `scan` and under `no content (e.g. Google Docs)` during `consolidate` (does not fail the exit code). `--drive-skip-gdocs` is passed only when the source is `gdrive`.
-* [ ] **Duplicate filenames sharing one Drive path** (if seeded): `scan` prints `duplicate cloud filename ...; run 'rclone dedupe' before trusting or modifying it` and skips `mark_missing`; `verify` lists them under `UNREADABLE` with exit code `2`; `consolidate` refuses to count them as copied; batch `organize apply`/`undo` refuses moves touching them. Resolve on the throwaway folder with `rclone dedupe --dry-run` first, then `rclone dedupe`.
+* [ ] **Google Docs (`Size: -1`, no hash):** counted under `without hash` during `scan` and under `no content (e.g. Google Docs)` when `gdrive` is the `--from` source during `consolidate` (does not fail the exit code; e.g. run `consolidate --from smoke-drive --to smoke-local --dry-run`). `--drive-skip-gdocs` is passed only when the source is `gdrive` (in both `consolidate` and `restore`).
+* [ ] **Duplicate filenames sharing one Drive path** (if seeded): `scan` prints `  error: duplicate cloud filename ...; run 'rclone dedupe' before trusting or modifying it` (first 20; exit `0`) and skips `mark_missing`; `verify` lists them under `UNREADABLE` with exit code `2`; `consolidate` refuses to count them as copied on the destination (and `restore` / populated `consolidate` skip known source duplicates); live (non-`--dry-run`) batch `organize apply`/`undo` refuses moves touching them (`organize apply --dry-run` uses `lsjson --stat` and will not detect Drive duplicates). Resolve on the throwaway folder with `rclone dedupe --dry-run` first, then `rclone dedupe`.
 * [ ] **Provider hashes:** confirm `MD5`, `SHA-1`, and `SHA-256` appear in `rclone lsjson --hash` without downloading file contents, and `verify` matches them.
 * [ ] **0-byte file hashes:** check whether Drive returns hashes or empty `{}` for `empty.txt`, and confirm `keepone verify smoke-drive` counts it as `OK` (not `not hashed`).
-* [ ] **Server-side `moveto` & empty dirs:** confirm `organize apply` moves server-side (no re-upload) using the upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file), preserves `.git/refs/heads` via `rclone mkdir`, and `organize undo RUN_ID` restores cleanly.
-* [ ] **Transfer limit behavior** (optional): `--max-transfer` uses `--cutoff-mode soft`; `rclone` exit code `8` prints `reached --max-transfer limit ...; rerun to transfer remaining files`.
+* [ ] **Server-side `moveto` & empty dirs:** confirm `organize apply` moves server-side (no re-upload) using the upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file; swaps take 2 `moveto` steps and `carry_empty_dirs()`/`prune_empty_dirs()` issue extra `lsjson --max-depth 1`, `lsjson -R`, and `rmdir` calls outside the snapshot), preserves `.git/refs/heads` via `rclone mkdir`, and `organize undo RUN_ID` restores cleanly.
+* [ ] **Transfer limit behavior** (optional): `--max-transfer` uses `--cutoff-mode soft`; `rclone` exit code `8` prints `  warning: reached --max-transfer limit ...; rerun to transfer remaining files` (exit `1` on `consolidate`; `restore` prints `restore` instead of `transfer`).
 
 ### 4. Cleanup
 

@@ -390,28 +390,37 @@ class LocalDiskStore(Store):
         finally:
             os.close(fd)
 
-    def carry_empty_dirs(
-        self, src_dir: str, dst_dir: str, *, src_store: Store | None = None
-    ) -> None:
-        self.require_writable("write")
-        origin = self if src_store is None else src_store
-        if not isinstance(origin, LocalDiskStore):
-            return
-        src = origin.contained_path(src_dir)
-        if dst_dir:
-            self.contained_path(dst_dir)
+    def _empty_dirs(self, src_dir: str) -> list[str]:
+        import posixpath
+
+        from .base import ancestors
+
+        src = self.contained_path(src_dir) if src_dir else self._require_available()
+        all_dirs: set[str] = set()
+        file_ancestors: set[str] = set()
 
         def _onerror(err: OSError) -> None:
             raise err
 
-        for dirpath, dirnames, _files in os.walk(src, onerror=_onerror, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(src, onerror=_onerror, followlinks=False):
             dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
-            for name in dirnames:
-                p = Path(dirpath) / name
-                rel = p.relative_to(src).as_posix()
-                target_rel = f"{dst_dir}/{rel}" if dst_dir else rel
-                target = self.contained_path(target_rel)
-                target.mkdir(parents=True, exist_ok=True)
+            rel_dir = Path(dirpath).relative_to(src).as_posix()
+            if rel_dir == ".":
+                rel_dir = ""
+            if rel_dir:
+                all_dirs.add(rel_dir)
+                if filenames:
+                    file_ancestors.update(ancestors(rel_dir))
+        empty = all_dirs - file_ancestors
+        return sorted(empty - {posixpath.dirname(d) for d in empty if "/" in d})
+
+    def _ensure_dirs(self, dst_dir: str, rel_dirs: Sequence[str]) -> None:
+        if dst_dir:
+            self.contained_path(dst_dir)
+        for rel in rel_dirs:
+            target_rel = f"{dst_dir}/{rel}" if dst_dir else rel
+            target = self.contained_path(target_rel)
+            target.mkdir(parents=True, exist_ok=True)
 
     def _remove_empty_tree(self, rel_dir: str) -> int:
         """Remove ``rel_dir`` when it holds nothing but directories."""

@@ -86,7 +86,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Requirement | Status |
 |----|-------------|--------|
 | P1 | **Python** based. | ✅ Python ≥ 3.11; the core uses only the standard library |
-| P2 | A **proper repository with proper tests**. | ✅ pytest suite; fake drives and a fake rclone, never real data |
+| P2 | A **proper repository with proper tests**. | ✅ pytest suite; fake drives, fake `rclone`, and CI `@pytest.mark.real_rclone` tests against a pinned `rclone` local-folder remote (never real data) |
 | P3 | **Private** Git repository. | ✅ github.com/hershalpandya/keepone (private); GitHub Actions runs the checks |
 | P4 | **Reuse existing tools and libraries**; build only what is missing. | ✅ rclone for every cloud operation; research recorded in PLAN.md §7 |
 | P5 | Eventually usable by **family members**. | 📐 simple CLI now; local web page / GUI later (v0.4) |

@@ -22,11 +22,13 @@ TEMP_MARKER = ".__keepone_tmp_"
 
 
 def is_protected_path(rel_path: str) -> bool:
-    """True for paths inside KeepOne's own folders.
+    """True for paths inside KeepOne's own folders or containing ``..``.
 
     Compared case-insensitively: on macOS and exFAT ``.KEEPONE`` *is* ``.keepone``.
     """
-    parts = [p.casefold() for p in rel_path.replace("\\", "/").split("/") if p]
+    parts = [p.casefold() for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
+    if ".." in parts:
+        return True
     return bool(parts) and (parts[0] in PROTECTED_TOP_DIRS or QUARANTINE_DIR in parts)
 
 
@@ -41,10 +43,13 @@ def prune_candidates(vacated: Iterable[str]) -> list[str]:
     """Vacated directories and their ancestors, deepest first.
 
     Nothing inside a ``.git`` directory is offered: git needs its empty folders.
+    Protected or traversal inputs (e.g. ``a/../b``) are skipped whole so their
+    prefix ancestors are never emitted.
     """
     found = {
         a
         for d in vacated
+        if not is_protected_path(d)
         for a in ancestors(d)
         if not is_protected_path(a) and ".git" not in a.split("/")
     }
@@ -57,6 +62,10 @@ class UnsupportedOperation(Exception):
 
 class DuplicateCloudPathError(RuntimeError):
     """Raised when a cloud move touches an ambiguous duplicate path."""
+
+
+class EmptyDirError(RuntimeError):
+    """Raised when recreating empty directories fails in ``carry_empty_dirs()``."""
 
 
 @dataclass(frozen=True)
@@ -163,6 +172,11 @@ class Store(ABC):
         """Whether an entry exists at ``rel_path`` right now, bypassing any snapshot."""
         return self.exists(rel_path)
 
+    def is_duplicate(self, rel_path: str) -> bool:
+        """Whether ``rel_path`` is known to be an ambiguous duplicate cloud path."""
+        del rel_path
+        return False
+
     def holds(self, rel_path: str, sha256: str) -> bool:
         """Whether ``rel_path`` holds this content right now, read or listed afresh."""
         del rel_path, sha256
@@ -188,7 +202,15 @@ class Store(ABC):
             f"store {self.name!r} ({self.provider}) does not support reading text"
         )
 
-    def carry_empty_dirs(  # noqa: B027
+    def _empty_dirs(self, src_dir: str) -> list[str]:
+        """Return leaf empty directories relative to ``src_dir`` (none by default)."""
+        del src_dir
+        return []
+
+    def _ensure_dirs(self, dst_dir: str, rel_dirs: Sequence[str]) -> None:  # noqa: B027
+        """Create ``rel_dirs`` under ``dst_dir`` (no-op for Stores without directories)."""
+
+    def carry_empty_dirs(
         self, src_dir: str, dst_dir: str, *, src_store: Store | None = None
     ) -> None:
         """Recreate the empty directories of ``src_dir`` under ``dst_dir``.
@@ -198,6 +220,12 @@ class Store(ABC):
         when ``src_dir`` lives on a different Store than ``self``. Stores without
         real directories do nothing.
         """
+        self.require_writable("write")
+        origin = self if src_store is None else src_store
+        leaves = origin._empty_dirs(src_dir)
+        if not leaves:
+            return
+        self._ensure_dirs(dst_dir, leaves)
 
     def prune_empty_dirs(
         self, vacated: Iterable[str], *, moved_trees: Iterable[str] = ()

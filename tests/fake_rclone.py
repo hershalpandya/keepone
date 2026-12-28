@@ -19,7 +19,8 @@ Behaviour switches (environment variables):
                                   (not `--stat`) sharing the same Path
   FAKE_RCLONE_CHECK_ERROR=a,b     comma-separated substrings producing `! <rel>` in `check`
 
-Marker files (in a remote folder or any parent; all `.fake-rclone-*` files are hidden from listings):
+Marker files (in a remote folder or any parent; all `.fake-rclone-*` files are hidden from
+listings):
   .fake-rclone-hashes             comma-separated hash types that "provider" reports, e.g.
                                   "quickxor" for OneDrive. Default: md5,sha1,sha256 (Google Drive).
   .fake-rclone-gdocs              one relative path per line treated as Google Docs
@@ -583,6 +584,9 @@ def run_main(
         root = Path(pos[0])
         if not root.exists():
             _write_text(err_stream, f"no such file or directory: {root}\n")
+            return 1
+        if not root.is_dir():
+            _write_text(err_stream, f"not a directory: {root}\n")
             return 1
         if active_env.get("FAKE_RCLONE_RMDIR_FAIL") or any(root.iterdir()):
             _write_text(err_stream, f"directory not empty: {root}\n")

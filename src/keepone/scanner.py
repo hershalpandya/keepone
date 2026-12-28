@@ -41,6 +41,7 @@ class ScanStats:
     bytes: int = 0
     skipped: int = 0
     errors: list[str] = field(default_factory=list)
+    duplicate_paths: frozenset[str] = field(default_factory=frozenset)
     missing: int = 0
     unhashable: int = 0
 
@@ -97,6 +98,8 @@ def scan_store(
             catalog.commit()
             if progress:
                 progress(stats.files)
+    if isinstance(s, RcloneCloudStore):
+        stats.duplicate_paths = s.duplicate_paths
     # A folder that could not be read says nothing about the files in it.
     if not stats.errors:
         stats.missing = catalog.mark_missing(s.id, started)

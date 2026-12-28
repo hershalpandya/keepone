@@ -157,8 +157,13 @@ class _FakePopen:
         universal_newlines: bool | None = None,
         encoding: str | None = None,
         errors: str | None = None,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> None:
+        if kwargs:
+            unsupported = ", ".join(sorted(kwargs))
+            raise NotImplementedError(
+                f"in-process fake_rclone Popen does not support kwargs: {unsupported}"
+            )
         self.args = args
         self.pid = os.getpid()
         text_mode = bool(text or universal_newlines or encoding is not None or errors is not None)
@@ -240,6 +245,55 @@ def write(root: Path, rel: str, data: bytes, mtime: float | None = None) -> Path
     if mtime is not None:
         os.utime(p, (mtime, mtime))
     return p
+
+
+def record_rclone_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Wrap subprocess.run and subprocess.Popen after fake_rclone initializes."""
+    calls: list[list[str]] = []
+    prev_run = subprocess.run
+    prev_popen = subprocess.Popen
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_run(args, *pos, **kw)
+
+    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    return calls
+
+
+class FailingPopen:
+    """Minimal Popen double returning a failed rclone invocation."""
+
+    def __init__(
+        self,
+        args: Any = (),
+        *,
+        returncode: int = 7,
+        stdout: str = "",
+        stderr_msg: str = "",
+        stderr: Any = None,
+        **_kw: Any,
+    ) -> None:
+        del args
+        self.returncode = returncode
+        self.stdout = io.StringIO(stdout)
+        if stderr is not None and stderr_msg:
+            stderr.write(stderr_msg)
+            stderr.flush()
+        self.stderr = io.StringIO(stderr_msg)
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def wait(self) -> int:
+        return self.returncode
 
 
 @pytest.fixture

@@ -23,18 +23,24 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
 from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
-from .cloud import duplicate_path_message, has_line_break, run_rclone, write_files_from
+from .cloud import (
+    duplicate_path_message,
+    has_line_break,
+    path_key,
+    run_rclone,
+    write_files_from,
+)
 from .hashing import hash_file
 from .matching import Member, link_all
 from .scanner import hash_store, scan_store
-from .stores.base import Store, UnsupportedOperation
-from .stores.cloud import EmptyDirError, RcloneCloudStore
+from .stores.base import EmptyDirError, Store, UnsupportedOperation
+from .stores.cloud import RcloneCloudStore
 from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
 from .units import (
@@ -175,6 +181,23 @@ def _require_available(store: Store) -> None:
         raise FileNotFoundError(f"{store.root} is not available")
 
 
+def _limit_warning(max_bytes: int, verb: str) -> str:
+    return f"reached --max-transfer limit ({max_bytes:,} bytes); rerun to {verb} remaining files"
+
+
+def _record_duplicate_warnings(
+    warnings: list[str],
+    store: Store,
+    dups: Iterable[str],
+    *,
+    suffix: str = "it does not count as copied",
+) -> None:
+    for dup in sorted(dups):
+        msg = f"{duplicate_path_message(dup)} on {store.name!r}; {suffix}"
+        if msg not in warnings:
+            warnings.append(msg)
+
+
 def _rclone_transfer_warning(
     cmd: str,
     returncode: int,
@@ -185,10 +208,7 @@ def _rclone_transfer_warning(
 ) -> str:
     if returncode == 8:
         if max_bytes is not None:
-            return (
-                f"reached --max-transfer limit ({max_bytes:,} bytes); "
-                f"rerun to {verb} remaining files"
-            )
+            return _limit_warning(max_bytes, verb)
         return (
             f"rclone {cmd} stopped at transfer limit (exit code 8); "
             f"rerun to {verb} remaining files"
@@ -269,7 +289,7 @@ def _check_unit_member(
     *,
     dst_case_insensitive: bool,
     taken_ci: set[str],
-    dst_duplicates: frozenset[str] = frozenset(),
+    dst_is_duplicate: Callable[[str], bool] | None = None,
 ) -> str:
     """Return ``'verified'``, ``'todo'``, or a collision reason for one whole-unit member."""
     if dest in dst_dirs:
@@ -279,7 +299,7 @@ def _check_unit_member(
         anc = "/".join(parts[:i])
         if anc in dst_by_path:
             return f"{label} skipped: ancestor path {anc!r} is a file on destination"
-    if dest in dst_duplicates:
+    if dst_is_duplicate is not None and dst_is_duplicate(dest):
         return f"{label} skipped: {duplicate_path_message(dest)}"
 
     target: Path | None = None
@@ -365,15 +385,12 @@ class Transfer:
             parts = p.split("/")
             for i in range(1, len(parts)):
                 dst_dirs.add("/".join(parts[:i]))
-        dst_duplicates = (
-            dst_store.duplicate_paths if isinstance(dst_store, RcloneCloudStore) else frozenset()
-        )
         taken = set(dst_by_path)
         taken_ci = {_fold_path(p) for p in taken} if dst_case_insensitive else set()
         seen = {
             r["id"]
             for r in dst_rows
-            if r["rel_path"] not in dst_duplicates
+            if not dst_store.is_duplicate(r["rel_path"])
             and (seen_since is None or r["seen_at"] >= seen_since)
         }
         seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
@@ -457,10 +474,20 @@ class Transfer:
                 if size < 0:
                     res.no_content += 1
                     continue
+                dest = _default_dest(base, rel)
+                if src_store.is_duplicate(rel):
+                    unit_dests.append(dest)
+                    collisions.append(
+                        (
+                            dest,
+                            f"{label} skipped: ambiguous duplicate path on source "
+                            f"{src_store.name!r}; run 'rclone dedupe'",
+                        )
+                    )
+                    continue
                 if size > 0 and not any(row[c] for c in HASH_COLUMNS):
                     res.not_hashed += 1
                     continue
-                dest = _default_dest(base, rel)
                 unit_dests.append(dest)
                 if dst_case_insensitive:
                     folded = _fold_path(dest)
@@ -495,7 +522,7 @@ class Transfer:
                     dst_local,
                     dst_case_insensitive=dst_case_insensitive,
                     taken_ci=taken_ci,
-                    dst_duplicates=dst_duplicates,
+                    dst_is_duplicate=dst_store.is_duplicate,
                 )
                 if outcome == "verified":
                     unit_verified.append(row)
@@ -548,6 +575,15 @@ class Transfer:
             rel, size = row["rel_path"], row["size"]
             if size < 0:
                 res.no_content += 1
+                continue
+            if src_store.is_duplicate(rel):
+                res.failed.append(
+                    (
+                        _default_dest(base, rel),
+                        f"ambiguous duplicate path on source {src_store.name!r}; "
+                        "run 'rclone dedupe'",
+                    )
+                )
                 continue
             if size == 0:
                 default_dest = _default_dest(base, rel)
@@ -638,11 +674,7 @@ class Transfer:
                 if isinstance(dst_store, RcloneCloudStore)
                 else frozenset()
             )
-            for dup in sorted(dst_dups):
-                warnings.append(
-                    f"{duplicate_path_message(dup)} on {dst_store.name!r}; "
-                    "it does not count as copied"
-                )
+            _record_duplicate_warnings(warnings, dst_store, dst_dups)
             dup_msgs = {duplicate_path_message(dup) for dup in dst_dups}
             other_unread = [e for e in unread if e not in dup_msgs]
             if other_unread:
@@ -665,6 +697,15 @@ class Transfer:
         )
         res.warnings.extend(warnings)
         res.source_unread = source_unread
+        if isinstance(dst_store, RcloneCloudStore) and dst_store.duplicate_paths:
+            _record_duplicate_warnings(res.warnings, dst_store, dst_store.duplicate_paths)
+        if isinstance(src_store, RcloneCloudStore) and src_store.duplicate_paths:
+            _record_duplicate_warnings(
+                res.warnings,
+                src_store,
+                src_store.duplicate_paths,
+                suffix="it will not be copied",
+            )
         if dry_run:
             return res
 
@@ -743,10 +784,7 @@ class Transfer:
         for row, dest_rel in todo:
             if max_bytes is not None and transferred_bytes >= max_bytes:
                 if not limit_hit:
-                    res.warnings.append(
-                        f"reached --max-transfer limit ({max_bytes:,} bytes); "
-                        "rerun to transfer remaining files"
-                    )
+                    res.warnings.append(_limit_warning(max_bytes, "transfer"))
                     limit_hit = True
                 res.failed.append((dest_rel, "skipped: reached --max-transfer limit"))
                 continue
@@ -913,17 +951,11 @@ class Transfer:
                 if isinstance(dst_store, RcloneCloudStore)
                 else frozenset()
             )
-            for dup in sorted(dst_dups):
-                msg = (
-                    f"{duplicate_path_message(dup)} on {dst_store.name!r}; "
-                    "it does not count as copied"
-                )
-                if msg not in res.warnings:
-                    res.warnings.append(msg)
+            _record_duplicate_warnings(res.warnings, dst_store, dst_dups)
 
             need_download_check: list[tuple[sqlite3.Row, str, sqlite3.Row]] = []
             for row, dest in todo:
-                if dest in dst_dups:
+                if dst_store.is_duplicate(dest):
                     res.failed.append(
                         (
                             dest,
@@ -1034,24 +1066,60 @@ class Transfer:
         dst_store.require_writable("restore")
         max_bytes = parse_byte_size(max_transfer) if max_transfer is not None else None
 
-        if refresh and not src_store.is_local:
-            scan_store(self.catalog, src_store)
         only_norm = (only or "").strip("/")
-        rows = [
+        src_dups: frozenset[str] = (
+            src_store.duplicate_paths if isinstance(src_store, RcloneCloudStore) else frozenset()
+        )
+        restore_warnings: list[str] = []
+        if refresh and not src_store.is_local:
+            scan_res = scan_store(self.catalog, src_store)
+            src_dups = scan_res.duplicate_paths
+            dup_msg_set = {duplicate_path_message(d) for d in src_dups}
+            for err in scan_res.errors:
+                if err not in dup_msg_set and err not in restore_warnings:
+                    restore_warnings.append(err)
+
+        src_case_sensitive = (
+            src_store.CASE_SENSITIVE if isinstance(src_store, RcloneCloudStore) else True
+        )
+        only_key = path_key(only_norm, case_sensitive=src_case_sensitive) if only_norm else ""
+
+        def _in_only(rel: str) -> bool:
+            if not only_key:
+                return True
+            rk = path_key(rel, case_sensitive=src_case_sensitive)
+            return rk == only_key or rk.startswith(only_key + "/")
+
+        for dup in sorted(src_dups):
+            if _in_only(dup):
+                msg = (
+                    f"{duplicate_path_message(dup)} on {src_store.name!r}; "
+                    "it will not be restored"
+                )
+                if msg not in restore_warnings:
+                    restore_warnings.append(msg)
+
+        all_rows = [
             r
             for r in self.catalog.files(src_store.id)
-            if r["size"] >= 0
-            and (
-                not only_norm
-                or r["rel_path"] == only_norm
-                or r["rel_path"].startswith(only_norm + "/")
-            )
+            if r["size"] >= 0 and _in_only(r["rel_path"])
         ]
-        res = RestoreResult(files=len(rows), bytes=sum(r["size"] for r in rows))
-        if dry_run or not rows:
+        dup_rows: list[sqlite3.Row] = []
+        rows: list[sqlite3.Row] = []
+        for r in all_rows:
+            if src_dups and src_store.is_duplicate(r["rel_path"]):
+                dup_rows.append(r)
+            else:
+                rows.append(r)
+        res = RestoreResult(
+            files=len(all_rows),
+            bytes=sum(r["size"] for r in rows),
+            warnings=restore_warnings,
+        )
+        if dry_run or not all_rows:
             return res
 
-        if not force:
+        if rows and not force:
             free = dst_store.free_bytes()
             if free is not None and res.bytes > free:
                 raise RuntimeError(
@@ -1065,7 +1133,7 @@ class Transfer:
 
         if isinstance(src_store, LocalDiskStore):
             self._restore_local(src_store, dst_store, prefix, rows, res, max_bytes=max_bytes)
-        else:
+        elif rows:
             if not src_store.capabilities.rclone_spec:
                 raise UnsupportedOperation(
                     f"cannot restore from {src_store.name!r} without rclone"
@@ -1082,24 +1150,89 @@ class Transfer:
                 if src_store.capabilities.supports_unhashable_docs
                 else []
             )
-            p = run_rclone(
-                [
-                    "copy",
-                    src_spec,
-                    str(dst_path),
-                    "--ignore-existing",
-                    *gdocs,
-                    *STATS,
-                    *extra,
-                ],
-                check=False,
-            )
-            if p.returncode != 0:
-                res.warnings.append(
-                    _rclone_transfer_warning(
-                        "copy", p.returncode, max_bytes=max_bytes, verb="restore"
+            copy_args = [
+                "copy",
+                src_spec,
+                str(dst_path),
+                "--ignore-existing",
+                *gdocs,
+                *STATS,
+                *extra,
+            ]
+            if dup_rows:
+                raw_pairs = [
+                    (
+                        r,
+                        r["rel_path"][len(only_norm) + 1 :]
+                        if only_norm and r["rel_path"].startswith(only_norm + "/")
+                        else r["rel_path"],
                     )
+                    for r in rows
+                ]
+                bulk_paths = [rp for _, rp in raw_pairs if not has_line_break(rp)]
+                break_pairs = [(r, rp) for r, rp in raw_pairs if has_line_break(rp)]
+                limit_hit = False
+                if bulk_paths:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        listfile = Path(tmp) / "restore.txt"
+                        write_files_from(bulk_paths, listfile)
+                        p = run_rclone(
+                            [*copy_args, "--files-from-raw", str(listfile)],
+                            check=False,
+                        )
+                    if p.returncode != 0:
+                        res.warnings.append(
+                            _rclone_transfer_warning(
+                                "copy", p.returncode, max_bytes=max_bytes, verb="restore"
+                            )
+                        )
+                        if p.returncode == 8:
+                            limit_hit = True
+                if not limit_hit:
+                    for r, rp in break_pairs:
+                        p = run_rclone(
+                            [
+                                "copyto",
+                                _store_spec(src_store, r["rel_path"]),
+                                str(dst_store.contained_path(prefix + r["rel_path"])),
+                                "--ignore-existing",
+                                *gdocs,
+                                *STATS,
+                                *extra,
+                            ],
+                            check=False,
+                        )
+                        if p.returncode != 0:
+                            res.warnings.append(
+                                _rclone_transfer_warning(
+                                    "copyto",
+                                    p.returncode,
+                                    max_bytes=max_bytes,
+                                    verb="restore",
+                                    path=rp,
+                                )
+                            )
+                            if p.returncode == 8:
+                                break
+            else:
+                p = run_rclone(copy_args, check=False)
+                if p.returncode != 0:
+                    res.warnings.append(
+                        _rclone_transfer_warning(
+                            "copy", p.returncode, max_bytes=max_bytes, verb="restore"
+                        )
+                    )
+
+        for r in dup_rows:
+            res.failed.append(
+                (
+                    r["rel_path"],
+                    f"ambiguous duplicate path on source {src_store.name!r}; "
+                    "run 'rclone dedupe'",
                 )
+            )
+        if not rows:
+            return res
 
         scan_store(self.catalog, dst_store)
         hash_store(self.catalog, dst_store, all_files=True)
@@ -1138,10 +1271,7 @@ class Transfer:
         for r in rows:
             if max_bytes is not None and transferred_bytes >= max_bytes:
                 if not limit_hit:
-                    res.warnings.append(
-                        f"reached --max-transfer limit ({max_bytes:,} bytes); "
-                        "rerun to restore remaining files"
-                    )
+                    res.warnings.append(_limit_warning(max_bytes, "restore"))
                     limit_hit = True
                 break
             tmp: Path | None = None

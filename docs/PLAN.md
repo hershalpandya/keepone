@@ -37,17 +37,17 @@ and OneDrive OAuth smoke testing remains for the owner before any real data.
 | Slice | Status | What it delivers |
 |-------|--------|------------------|
 | **Slice 0: Store & Transfer foundation** | ✅ Shipped (#8, #9, #10) | `Store` classes, `Transfer` coordinator, `add-store`, one `scan` for drives and clouds ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)) |
-| **Slice 1: Core Tags** | ✅ Shipped (#19, #20, #21) | Content Keys, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
-| **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
+| **Slice 1: Core Tags** | ✅ Shipped (#19, #20, #21) | **Content Keys**, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
+| **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, **Atomic Folders**, `_Review/`, **Sidecars** that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
 | **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
 | **Slice 2.2: Whole projects everywhere** | ✅ Shipped (#49, #50, #51, #52, #53) | Copies **Atomic Folders** and **Sidecar** pairs whole in `consolidate`, refuses colliding `name (2).ext` renames inside them, carries empty directories on `local -> local`, and protects them (plus hard-link aliases) in `plan`, `apply`, and cloud delete lists via shared `units.py` ([ADR-0007](adr/0007-whole-unit-protection.md)) |
 | **Slice 2.3: Real rclone** | 🟡 Code & local-remote CI shipped (#62–#67); Drive/OneDrive smoke test pending | Runs Store contract tests against a real `rclone` local-folder remote in CI; carries empty dirs inside **Atomic Folders** on cloud consolidation (`rclone mkdir`); uses a run-scoped `lsjson -R` snapshot for live cloud `organize apply`/`undo` (~1 `moveto` per file); guards duplicate cloud paths in `scan`/`verify`/`consolidate`/`organize`; handles 0-byte files and `--max-transfer` exit 8. Live Drive/OneDrive OAuth smoke test still pending ([USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist)) |
 | **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
 | **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason`, and extract a shared `partition_store_units` helper in `units.py` |
-| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, extract a shared `content_index` module, and move `transfer.py`'s content-group lookup / `ConsolidatePlan` into `matching.py` |
+| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, extract a shared `content_index` module, move `transfer.py`'s content-group lookup / `ConsolidatePlan` into `matching.py`, unify `validate_rel_path`, avoid `RcloneCloudStore` imports outside `stores/`, and add a provider-owned `rclone` copy flags hook if another unhashable-doc provider is added |
 
 Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). Change lists:
-[Slices 0–2](audits/2026-12-hardening.md), [Slice 2.1](audits/2026-12-slice-2-1.md), [Slice 2.2](audits/2026-12-slice-2-2.md).
+[Slices 0–2](audits/2026-12-hardening.md), [Slice 2.1](audits/2026-12-slice-2-1.md), [Slice 2.2](audits/2026-12-slice-2-2.md), [Slice 2.3](audits/2026-12-slice-2-3.md).
 
 ### Known gaps, not in a slice yet
 * **Photos with only a folder year go to `_Review/`**, because the default `photo` template
@@ -61,8 +61,12 @@ Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). C
   rename that refuses to replace needs a platform-specific call. During live cloud `organize apply`
   and `organize undo` runs, the run-scoped `lsjson -R` listing snapshot (Slice 2.3,
   [ADR-0005](adr/0005-file-granular-organize-moves.md)) widens this window from per-file to
-  per-run: another client creating, deleting, or replacing a file on the remote mid-run is not seen
+  per-run: another client creating, deleting, or replacing a file on the **Store** mid-run is not seen
   before `rclone moveto` (which overwrites an existing destination by default).
+* `consolidate --from <cloud>` does not automatically re-scan a cloud source **Store** for
+  duplicate filenames before copying (already-populated `src_store.duplicate_paths` and `restore()`
+  cloud sources are refused; run `keepone verify <source>` before cloud-to-cloud consolidation off
+  Google Drive). Planned as a follow-up before trusting unattended cloud-to-cloud consolidation.
 * **After an interrupted `organize` run, run `organize undo` before you move files by hand.** To settle the
   file it stopped at, KeepOne checks only that a file exists at one of the two paths, not that it is the same file. If
   you put another file there first, `undo` moves that one. A size and date check would close this.
@@ -255,7 +259,7 @@ keepone add-store gdrive gdrive: --provider gdrive --priority 5
 keepone add-store onedrive onedrive: --provider onedrive --priority 5
 keepone scan ssd                              # fast: names + sizes only
 keepone scan hdd
-keepone scan gdrive                           # runs `rclone lsjson -R --hash`
+keepone scan gdrive                           # runs `rclone lsjson -R --files-only --hash --no-mimetype`
 keepone scan onedrive
 keepone hash ssd                              # hashes files whose size collides
 keepone hash hdd
@@ -304,7 +308,7 @@ What `consolidate` does to a cloud Master:
    from the SSD is skipped when it is found again on the HDD under another
    name). **Atomic Folders** and **Sidecar** pairs are copied whole even when
    member bytes exist elsewhere in the Master ([ADR-0007](adr/0007-whole-unit-protection.md);
-   details in [USAGE.md §3](USAGE.md#3-consolidate-into-the-master-and-verify)). The upload keeps the folder layout as
+   details in [USAGE.md §3](USAGE.md#3-consolidate-into-the-master)). The upload keeps the folder layout as
    `<Master>/<Store name>/<original path>`.
 3. It **never overwrites**. For loose files, if a different file already has that name, the
    new file is uploaded as `name (2).ext`. Inside an **Atomic Folder** or **Sidecar** pair,
@@ -468,8 +472,7 @@ school or job, and code by project.
    `<Store name>/<original path>`, then are *moved inside* the Master.
    On Google Drive a move inside the same Drive happens on Google's side
    (`rclone moveto`): nothing is re-uploaded, and it does not count
-   against the 750 GB/day limit. Each file takes several rclone calls, so a large Library takes hours. So we can refine the rules and re-run as
-   often as we like.
+   against the 750 GB/day limit. Live cloud `organize apply`/`undo` uses one upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file; see [USAGE.md §7](USAGE.md#7-organise-the-master) and [ADR-0005](adr/0005-file-granular-organize-moves.md)), so we can refine the rules and re-run as often as we like.
 2. **Same safety pattern as cleanup.** `keepone organize plan` writes
    `organize.csv` (current path → proposed path → rule and reason). You
    review and edit it, `apply` performs the moves, and `organize undo RUN_ID` moves

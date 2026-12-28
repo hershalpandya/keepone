@@ -224,14 +224,18 @@ def test_probe_lsjson_stat_shapes(tmp_path: Path, real_rclone_config: Path) -> N
             )
             print(
                 f"PROBE lsjson_stat [hash={use_hash} path={rel}]: "
-                f"rc={proc.returncode} stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}"
+                f"rc={proc.returncode} stdout={proc.stdout.strip()!r} "
+                f"stderr={proc.stderr.strip()!r}"
             )
             assert proc.returncode == 0
             entry = json.loads(proc.stdout)
             assert isinstance(entry, dict)
             assert entry["IsDir"] is expected_is_dir
+            assert "Path" in entry and "Name" in entry and "ModTime" in entry
             if not expected_is_dir:
                 assert entry["Size"] == len(data)
+                if use_hash:
+                    assert entry.get("Hashes")
 
         missing = run_rclone(
             ["lsjson", "--stat", *hash_flags, _remote(root, "does_not_exist")],
@@ -263,6 +267,9 @@ def test_probe_moveto_overwrite_and_dir_source(tmp_path: Path, real_rclone_confi
         f"dst_content={dst1.read_bytes() if dst1.exists() else None!r} "
         f"stderr={p1.stderr.strip()!r}"
     )
+    assert p1.returncode == 0
+    assert not src1.exists()
+    assert dst1.read_bytes() == b"new-content"
 
     # Case 2: moveto when source is a directory
     dir_src = root / "c2/src_dir"
@@ -277,6 +284,8 @@ def test_probe_moveto_overwrite_and_dir_source(tmp_path: Path, real_rclone_confi
         f"PROBE moveto [dir_source]: rc={p2.returncode} src_exists={dir_src.exists()} "
         f"dst_exists={dir_dst.exists()} stderr={p2.stderr.strip()!r}"
     )
+    assert p2.returncode == 0
+    assert not dir_src.exists() and (dir_dst / "a.txt").read_bytes() == b"inside"
 
     # Case 3: moveto --ignore-existing onto an existing file
     src3 = write(root, "c3/src.txt", b"src-bytes")
@@ -292,6 +301,24 @@ def test_probe_moveto_overwrite_and_dir_source(tmp_path: Path, real_rclone_confi
         f"dst_content={dst3.read_bytes() if dst3.exists() else None!r} "
         f"stderr={p3.stderr.strip()!r}"
     )
+    assert dst3.read_bytes() == b"dst-bytes"
+
+    # Case 4: moveto file onto an existing directory (relevant to B2 / #61 US9).
+    src4 = write(root, "c4/src.txt", b"file-bytes")
+    dst4 = root / "c4/existing_dir"
+    dst4.mkdir(parents=True)
+    p4 = run_rclone(
+        ["moveto", _remote(root, "c4/src.txt"), _remote(root, "c4/existing_dir")],
+        capture=True,
+        check=False,
+    )
+    print(
+        f"PROBE moveto [file_onto_dir]: rc={p4.returncode} src_exists={src4.exists()} "
+        f"dst_is_dir={dst4.is_dir()} inside={sorted(p.name for p in dst4.iterdir())} "
+        f"stderr={p4.stderr.strip()!r}"
+    )
+    # Never silently overwrite the directory with a regular file.
+    assert dst4.is_dir()
 
 
 def test_probe_max_transfer_soft_cutoff(tmp_path: Path, real_rclone_config: Path) -> None:
@@ -323,6 +350,7 @@ def test_probe_max_transfer_soft_cutoff(tmp_path: Path, real_rclone_config: Path
         f"stderr={proc.stderr.strip()!r}"
     )
     assert proc.returncode == 8
+    assert 1 <= len(copied) < 3
 
 
 def test_probe_zero_byte_file_listing_and_hashes(tmp_path: Path, real_rclone_config: Path) -> None:
@@ -347,6 +375,9 @@ def test_probe_zero_byte_file_listing_and_hashes(tmp_path: Path, real_rclone_con
     assert len(list_entries) == 1
     assert list_entries[0]["Size"] == 0
     assert stat_entry["Size"] == 0
+    # Local backend emits hashes for 0-byte files.
+    assert list_entries[0].get("Hashes")
+    assert stat_entry.get("Hashes")
 
 
 def test_probe_check_download_combined_and_one_way(
@@ -397,6 +428,34 @@ def test_probe_check_download_combined_and_one_way(
     one_lines = combined_one_way.read_text(encoding="utf-8").splitlines()
     print(f"PROBE check_combined [one-way]: rc={p_one.returncode} lines={one_lines!r}")
     assert set(one_lines) == {"+ only_src.txt", "* diff.txt", "= same.txt"}
+    assert p_two.returncode == 1
+    assert p_one.returncode == 1
+
+    # Also verify --files-from-raw with --one-way when dst has extra files.
+    listfile = tmp_path / "list.txt"
+    listfile.write_text("same.txt\ndiff.txt\nonly_src.txt\n", encoding="utf-8")
+    combined_ff = tmp_path / "combined_ff.txt"
+    p_ff = run_rclone(
+        [
+            "check",
+            "--download",
+            "--one-way",
+            "--files-from-raw",
+            str(listfile),
+            "--combined",
+            str(combined_ff),
+            _remote(src),
+            _remote(dst),
+        ],
+        capture=True,
+        check=False,
+    )
+    assert p_ff.returncode == 1
+    assert set(combined_ff.read_text(encoding="utf-8").splitlines()) == {
+        "+ only_src.txt",
+        "* diff.txt",
+        "= same.txt",
+    }
 
 
 def test_probe_timestamp_truncation(tmp_path: Path, real_rclone_config: Path) -> None:
@@ -406,7 +465,9 @@ def test_probe_timestamp_truncation(tmp_path: Path, real_rclone_config: Path) ->
     ns = 1_700_000_000_123_456_789
     os.utime(src, ns=(ns, ns))
 
-    src_stat = run_rclone(["lsjson", "--stat", _remote(root, "ts_src.txt")], capture=True, check=True)
+    src_stat = run_rclone(
+        ["lsjson", "--stat", _remote(root, "ts_src.txt")], capture=True, check=True
+    )
     src_modtime = json.loads(src_stat.stdout)["ModTime"]
 
     run_rclone(
@@ -414,13 +475,19 @@ def test_probe_timestamp_truncation(tmp_path: Path, real_rclone_config: Path) ->
         capture=True,
         check=True,
     )
-    dst_stat = run_rclone(["lsjson", "--stat", _remote(root, "ts_dst.txt")], capture=True, check=True)
+    dst_stat = run_rclone(
+        ["lsjson", "--stat", _remote(root, "ts_dst.txt")], capture=True, check=True
+    )
     dst_modtime = json.loads(dst_stat.stdout)["ModTime"]
 
     print(
         f"PROBE timestamp: src_modtime={src_modtime!r} parsed_src={parse_modtime(src_modtime)!r} "
         f"dst_modtime={dst_modtime!r} parsed_dst={parse_modtime(dst_modtime)!r}"
     )
+    parsed_src = parse_modtime(src_modtime)
+    parsed_dst = parse_modtime(dst_modtime)
+    assert parsed_src is not None and parsed_dst is not None
+    assert abs(parsed_src - parsed_dst) <= 1.0
 
 
 def test_probe_mkdir_empty_dir(tmp_path: Path, real_rclone_config: Path) -> None:
@@ -480,7 +547,7 @@ def test_real_rclone_carry_empty_dirs_local_and_cloud(
     assert store.prune_empty_dirs(["empty_parent/missing_child"]) == 1
     assert not (real_store.root / "empty_parent").exists()
 
-    # moved_trees removes empty .git/ directory skeletons recursively, while keeping trees with files.
+    # moved_trees removes empty .git/ directory skeletons, keeping trees with files.
     (dst_root / "old_repo/.git/refs/heads").mkdir(parents=True)
     assert dst_store.prune_empty_dirs(["old_repo"], moved_trees=["old_repo"]) == 4
     assert not (dst_root / "old_repo").exists()
@@ -509,7 +576,7 @@ def test_real_rclone_lsjson_recursive_includes_empty_dirs(
     assert by_path["repo/file.txt"]["IsDir"] is False
 
 
-def test_real_rclone_verify_zero_byte_empty_hashes(real_store: StoreFixture) -> None:
+def test_real_rclone_verify_zero_byte_local_hashed_file(real_store: StoreFixture) -> None:
     write(real_store.root, "empty.txt", b"")
     real_store.catalog.upsert_file(
         real_store.record.id,
@@ -552,10 +619,34 @@ def test_real_rclone_organize_batch_listing_apply_and_undo(
     id_y = seed("swap/y.txt", b"from-y")
 
     rows = [
-        {"action": "move", "file_id": id_a, "store": store_name, "src_path": "chain/a.txt", "dst_path": "chain/b.txt"},
-        {"action": "move", "file_id": id_b, "store": store_name, "src_path": "chain/b.txt", "dst_path": "chain/c.txt"},
-        {"action": "move", "file_id": id_x, "store": store_name, "src_path": "swap/x.txt", "dst_path": "swap/y.txt"},
-        {"action": "move", "file_id": id_y, "store": store_name, "src_path": "swap/y.txt", "dst_path": "swap/x.txt"},
+        {
+            "action": "move",
+            "file_id": id_a,
+            "store": store_name,
+            "src_path": "chain/a.txt",
+            "dst_path": "chain/b.txt",
+        },
+        {
+            "action": "move",
+            "file_id": id_b,
+            "store": store_name,
+            "src_path": "chain/b.txt",
+            "dst_path": "chain/c.txt",
+        },
+        {
+            "action": "move",
+            "file_id": id_x,
+            "store": store_name,
+            "src_path": "swap/x.txt",
+            "dst_path": "swap/y.txt",
+        },
+        {
+            "action": "move",
+            "file_id": id_y,
+            "store": store_name,
+            "src_path": "swap/y.txt",
+            "dst_path": "swap/x.txt",
+        },
     ]
 
     calls: list[list[str]] = []
@@ -581,7 +672,9 @@ def test_real_rclone_organize_batch_listing_apply_and_undo(
     assert (root / "swap/x.txt").read_bytes() == b"from-y"
     assert (root / "swap/y.txt").read_bytes() == b"from-x"
 
-    assert len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    assert (
+        len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    )
     assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
     assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == []
     apply_moveto = [c for c in calls if c and c[0] == "moveto"]
@@ -599,7 +692,9 @@ def test_real_rclone_organize_batch_listing_apply_and_undo(
     assert (root / "swap/x.txt").read_bytes() == b"from-x"
     assert (root / "swap/y.txt").read_bytes() == b"from-y"
 
-    assert len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    assert (
+        len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    )
     assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
     assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == []
     undo_moveto = [c for c in calls if c and c[0] == "moveto"]

@@ -391,27 +391,17 @@ def cmd_verify(args) -> int:
     with _catalog(args) as c:
         s = c.store(args.store)
         res = c.open_store(args.store).verify(c)
-        if not s.is_local:
-            echo(
-                f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
-                f"not hashed {res.not_hashed:,}; new {res.new:,}"
-            )
-            for p in res.corrupted[:50]:
-                echo(f"  CORRUPTED {p}")
-            for p in res.unreadable[:50]:
-                echo(f"  UNREADABLE {p}")
-            for p in res.missing[:50]:
-                echo(f"  missing {p}")
-            for w in res.warnings[:50]:
-                echo(f"  warning: {w}")
-            return 0 if not (res.corrupted or res.unreadable or res.missing or res.warnings) else 2
-        echo(
+        summary = (
             f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
             f"not hashed {res.not_hashed:,}"
         )
-        for p in res.corrupted:
+        if not s.is_local:
+            summary += f"; new {res.new:,}"
+        echo(summary)
+        limit = 50 if not s.is_local else None
+        for p in res.corrupted[:limit]:
             echo(f"  CORRUPTED {p}")
-        for p in res.unreadable:
+        for p in res.unreadable[:limit]:
             echo(f"  UNREADABLE {p}")
         for p in res.missing[:50]:
             echo(f"  missing {p}")

@@ -22,6 +22,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .catalog import Catalog
+from .cloud import duplicate_path_message
 from .organize import (
     ACTION_MOVE,
     ACTION_REVIEW,
@@ -1002,8 +1003,12 @@ class _UndoCheck:
                 for p in (e["original_path"], e["dest_path"])
             ):
                 problem = (origin, _WAITS_FOR_UNKNOWN)
+            elif store.is_duplicate(now_at):
+                problem = (now_at, duplicate_path_message(now_at))
             elif not store.exists(now_at):
                 problem = (now_at, f"moved file not found at {now_at}")
+            elif store.is_duplicate(origin):
+                problem = (origin, duplicate_path_message(origin))
             elif store.exists(origin):
                 key = self._key(file_id, origin)
                 if self._freed[key] <= 0:

@@ -2,14 +2,17 @@ import base64
 import hashlib
 import io
 import os
+import subprocess
 
-from conftest import lsjson
+import pytest
+from conftest import FailingPopen, lsjson, write
 
 from keepone.cloud import import_entries, iter_lsjson, parse_lsjson_stat, parse_modtime
 from keepone.matching import find_groups, unresolved_candidates
 from keepone.quickxor import QuickXorHash
 from keepone.report import build_report
 from keepone.scanner import hash_store, scan_store
+from keepone.stores.cloud import RcloneCloudStore
 
 
 def test_iter_lsjson_line_and_pretty_formats():
@@ -22,19 +25,21 @@ def test_iter_lsjson_line_and_pretty_formats():
 
 
 def test_iter_lsjson_rejects_single_object():
-    import pytest
-
     with pytest.raises(ValueError, match="expected a JSON array"):
         list(iter_lsjson(io.StringIO('{"Path":"a","Size":1,"IsDir":false}')))
 
 
 def test_parse_lsjson_stat():
-    import pytest
-
     file_obj = {"Path": "a.txt", "Name": "a.txt", "Size": 12, "IsDir": False}
     dir_obj = {"Path": "folder", "Name": "folder", "Size": -1, "IsDir": True}
-    assert parse_lsjson_stat('{"Path":"a.txt","Name":"a.txt","Size":12,"IsDir":false}\n') == file_obj
-    assert parse_lsjson_stat('  {"Path":"folder","Name":"folder","Size":-1,"IsDir":true}  ') == dir_obj
+    assert (
+        parse_lsjson_stat('{"Path":"a.txt","Name":"a.txt","Size":12,"IsDir":false}\n')
+        == file_obj
+    )
+    assert (
+        parse_lsjson_stat('  {"Path":"folder","Name":"folder","Size":-1,"IsDir":true}  ')
+        == dir_obj
+    )
     assert parse_lsjson_stat("") is None
     assert parse_lsjson_stat("   \n\t ") is None
     assert parse_lsjson_stat("null") is None
@@ -182,8 +187,6 @@ def test_import_entries_duplicate_paths_keep_first_and_suppress_mark_missing(cat
 def test_scan_store_duplicate_paths_json_and_remote_suppress_mark_missing(
     catalog, tmp_path, fake_rclone, monkeypatch
 ):
-    from conftest import write
-
     # Part A: --json dump with duplicate path keeps first and suppresses mark_missing
     g_json = catalog.add_store("gdrive-json", "gdrive:", provider="gdrive")
     catalog.upsert_file(g_json.id, "gone.txt", 5, 1.0, hashes={"md5": "0" * 32}, seen_at=1.0)
@@ -194,13 +197,18 @@ def test_scan_store_duplicate_paths_json_and_remote_suppress_mark_missing(
             [
                 {"Path": "dup.txt", "Size": 10, "Hashes": {"md5": "a" * 32}},
                 {"Path": "dup.txt", "Size": 20, "Hashes": {"md5": "b" * 32}},
+                {"Path": "dup.txt", "Size": 30, "Hashes": {"md5": "c" * 32}},
                 {"Path": "ok.txt", "Size": 4, "Hashes": {"md5": "d" * 32}},
             ]
         )
     )
-    st = scan_store(catalog, g_json, json_file=dump)
+    store_json = catalog.open_store(g_json.name)
+    assert isinstance(store_json, RcloneCloudStore)
+    st = scan_store(catalog, store_json, json_file=dump)
     assert st.files == 2
     assert st.missing == 0
+    assert st.duplicate_paths == frozenset({"dup.txt"})
+    assert store_json.duplicate_paths == frozenset({"dup.txt"})
     assert len(st.errors) == 1
     assert "dup.txt" in st.errors[0] and "rclone dedupe" in st.errors[0]
     by_path = {r["rel_path"]: r for r in catalog.files(g_json.id)}
@@ -219,6 +227,7 @@ def test_scan_store_duplicate_paths_json_and_remote_suppress_mark_missing(
     catalog.commit()
 
     store = catalog.open_store(rec.name)
+    assert isinstance(store, RcloneCloudStore)
     st = scan_store(catalog, store)
     assert st.missing == 0
     assert "gone.txt" in {r["rel_path"] for r in catalog.files(rec.id)}
@@ -227,26 +236,16 @@ def test_scan_store_duplicate_paths_json_and_remote_suppress_mark_missing(
     assert "dup.txt" in st.errors[0] and "rclone dedupe" in st.errors[0]
 
     # Failed subsequent list_entries preserves previously observed duplicate_paths
-    import subprocess
-
-    import pytest
-
     dup_marker.unlink()
 
-    class _FailingPopen:
-        def __init__(self, args, *, stderr=None, **_kwargs):
-            del args
-            self.stdout = io.StringIO("[]\n")
-            if stderr is not None:
-                stderr.write("auth expired\n")
-                stderr.flush()
-            self.returncode = 3
-
-        def wait(self):
-            return self.returncode
-
     with monkeypatch.context() as mp:
-        mp.setattr(subprocess, "Popen", _FailingPopen)
+        mp.setattr(
+            subprocess,
+            "Popen",
+            lambda args, *, stderr=None, **_kw: FailingPopen(
+                args, returncode=3, stdout="[]\n", stderr_msg="auth expired\n", stderr=stderr
+            ),
+        )
         with pytest.raises(RuntimeError, match="auth expired"):
             list(store.list_entries())
     assert store.duplicate_paths == frozenset({"dup.txt"})

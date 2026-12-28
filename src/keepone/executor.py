@@ -32,7 +32,7 @@ from .cloud import has_line_break, write_files_from
 from .hashing import CHUNK_SIZE, hash_file
 from .planner import CLOUD_DELETE, PROTECTED_PRIORITY, QUARANTINE, STRONG_HASHES
 from .stores import UnsupportedOperation, create_store
-from .stores.base import is_protected_path
+from .stores.base import Store, is_protected_path
 from .stores.local import QUARANTINE_DIR, LocalDiskStore
 from .units import UnitProtection, build_unit_protection
 
@@ -265,28 +265,53 @@ class PurgeResult:
     problems: list[tuple[str, str]] = field(default_factory=list)
 
 
-def _other_copy_exists(catalog: Catalog, entry) -> bool:
+def _other_copy_exists(
+    catalog: Catalog,
+    entry,
+    *,
+    cloud_stores: dict[int, Store] | None = None,
+    cloud_failed: set[int] | None = None,
+    stack: contextlib.ExitStack | None = None,
+) -> bool:
     """Is the content of a quarantined file really held somewhere outside a Quarantine?
 
     The catalog only says where to look: a kept copy may since be gone or damaged, so a
-    local copy is read again and a cloud copy is listed again.
+    local copy is read again and a cloud copy is listed again. Cloud Stores enter
+    ``batch_listing()`` once per purge run so duplicate Drive filenames are refused by
+    ``holds()`` instead of falling back to single-object ``lsjson --stat``.
     """
-    for r in catalog.db.execute(
-        "SELECT f.* FROM files f JOIN stores s ON s.id = f.store_id"
-        " WHERE f.sha256 = ? AND f.present = 1 AND f.id != ?"
-        " ORDER BY s.provider NOT IN ('ssd', 'hdd'), f.id",
-        (entry["sha256"], entry["file_id"]),
-    ):
-        if is_protected_path(r["rel_path"]):
-            continue
-        store = create_store(catalog.store_by_id(r["store_id"]))
-        if isinstance(store, LocalDiskStore):
-            # A Quarantine folder may itself have been added as a Store.
-            where = store.abspath(r["rel_path"]).resolve()
-            if QUARANTINE_DIR in (part.casefold() for part in where.parts):
+    with contextlib.ExitStack() as local_stack:
+        active_stack = local_stack if stack is None else stack
+        cached = {} if cloud_stores is None else cloud_stores
+        failed = set() if cloud_failed is None else cloud_failed
+        for r in catalog.db.execute(
+            "SELECT f.* FROM files f JOIN stores s ON s.id = f.store_id"
+            " WHERE f.sha256 = ? AND f.present = 1 AND f.id != ?"
+            " ORDER BY s.provider NOT IN ('ssd', 'hdd'), f.id",
+            (entry["sha256"], entry["file_id"]),
+        ):
+            if is_protected_path(r["rel_path"]):
                 continue
-        if store.holds(r["rel_path"], entry["sha256"]):
-            return True
+            store_id = int(r["store_id"])
+            if store_id in failed:
+                continue
+            store = cached.get(store_id)
+            if store is None:
+                store = create_store(catalog.store_by_id(store_id))
+                if not isinstance(store, LocalDiskStore):
+                    try:
+                        active_stack.enter_context(store.batch_listing())
+                    except (OSError, RuntimeError, ValueError):
+                        failed.add(store_id)
+                        continue
+                    cached[store_id] = store
+            if isinstance(store, LocalDiskStore):
+                # A Quarantine folder may itself have been added as a Store.
+                where = store.abspath(r["rel_path"]).resolve()
+                if QUARANTINE_DIR in (part.casefold() for part in where.parts):
+                    continue
+            if store.holds(r["rel_path"], entry["sha256"]):
+                return True
     return False
 
 
@@ -301,40 +326,49 @@ def purge_run(catalog: Catalog, run_id: str) -> PurgeResult:
     _require_run(catalog, run_id)
     res = PurgeResult()
     stores: dict[int, LocalDiskStore] = {}
+    cloud_stores: dict[int, Store] = {}
+    cloud_failed: set[int] = set()
     confirmed: set[str] = set()  # content already found elsewhere during this purge
-    for e in catalog.journal_entries(run_id, "quarantine"):
-        if e["status"] in ("pending", "undoing"):
-            why = "this run stopped halfway here; undo it, or apply a new plan"
-            res.problems.append((str(e["original_path"]), why))
-        if e["status"] != "done":
-            continue
-        q = Path(e["quarantine_path"])
-        try:
-            store = _local_store(catalog, e["file_id"])
-            rel = _rel_to_store(store, e["quarantine_path"])
-            if not rel.startswith(f"{QUARANTINE_DIR}/{run_id}/"):
-                raise Skip("not inside this run's quarantine folder; refusing")
+    with contextlib.ExitStack() as stack:
+        for e in catalog.journal_entries(run_id, "quarantine"):
+            if e["status"] in ("pending", "undoing"):
+                why = "this run stopped halfway here; undo it, or apply a new plan"
+                res.problems.append((str(e["original_path"]), why))
+            if e["status"] != "done":
+                continue
+            q = Path(e["quarantine_path"])
             try:
-                st = os.lstat(q)
-            except FileNotFoundError:
-                raise Skip("already gone (or the drive is not plugged in)") from None
-            if not stat.S_ISREG(st.st_mode):
-                raise Skip("not a regular file; refusing")
-            if e["sha256"] not in confirmed:
-                if not _other_copy_exists(catalog, e):
-                    raise Skip("no other copy found on a connected Store; keeping this one")
-                confirmed.add(e["sha256"])
-            try:
-                q.unlink()
-            except OSError as err:
-                raise Skip(f"could not delete: {err.strerror or err}") from err
-        except Skip as err:
-            res.problems.append((str(q), str(err)))
-            continue
-        catalog.set_journal_status(e["id"], "purged")
-        res.deleted.append(str(q))
-        res.bytes += st.st_size
-        stores[store.id] = store
+                store = _local_store(catalog, e["file_id"])
+                rel = _rel_to_store(store, e["quarantine_path"])
+                if not rel.startswith(f"{QUARANTINE_DIR}/{run_id}/"):
+                    raise Skip("not inside this run's quarantine folder; refusing")
+                try:
+                    st = os.lstat(q)
+                except FileNotFoundError:
+                    raise Skip("already gone (or the drive is not plugged in)") from None
+                if not stat.S_ISREG(st.st_mode):
+                    raise Skip("not a regular file; refusing")
+                if e["sha256"] not in confirmed:
+                    if not _other_copy_exists(
+                        catalog,
+                        e,
+                        cloud_stores=cloud_stores,
+                        cloud_failed=cloud_failed,
+                        stack=stack,
+                    ):
+                        raise Skip("no other copy found on a connected Store; keeping this one")
+                    confirmed.add(e["sha256"])
+                try:
+                    q.unlink()
+                except OSError as err:
+                    raise Skip(f"could not delete: {err.strerror or err}") from err
+            except Skip as err:
+                res.problems.append((str(q), str(err)))
+                continue
+            catalog.set_journal_status(e["id"], "purged")
+            res.deleted.append(str(q))
+            res.bytes += st.st_size
+            stores[store.id] = store
     for store in stores.values():  # remove now-empty folders of this run
         root = store.contained_path(f"{QUARANTINE_DIR}/{run_id}")
         for dirpath, _dirs, _files in os.walk(root, topdown=False, followlinks=False):

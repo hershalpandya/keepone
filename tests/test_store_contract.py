@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import lsjson, write
+from conftest import lsjson, record_rclone_calls, write
 from store_contract_checks import (
     StoreFixture,
     check_free_bytes,
@@ -43,10 +43,9 @@ from keepone.stores import (
     registered_providers,
 )
 from keepone.stores import registry as store_registry
-from keepone.stores.base import DuplicateCloudPathError
+from keepone.stores.base import DuplicateCloudPathError, EmptyDirError
 from keepone.stores.cloud import (
     GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES,
-    EmptyDirError,
     GenericRcloneStore,
     GoogleDriveStore,
     OneDriveStore,
@@ -714,20 +713,30 @@ def test_cloud_read_text_dir_raises_not_found_without_cat(
     ("post_src", "post_dst", "should_raise"),
     [
         (
-            '{"Path":"src.txt","Size":1,"IsDir":false}',
-            '{"Path":"dst.txt","Size":1,"IsDir":false}',
+            (0, '{"Path":"src.txt","Size":1,"IsDir":false}', ""),
+            (0, '{"Path":"dst.txt","Size":1,"IsDir":false}', ""),
             True,
         ),
-        ("null", "null", True),
-        ("null", '{"Path":"dst.txt","Size":-1,"IsDir":true}', True),
-        ("null", '{"Path":"dst.txt","Size":1,"IsDir":false}', False),
+        # Absent paths return rc=4; rc=0 with "null" now fails closed (S6).
+        ((4, "", "not found"), (4, "", "not found"), True),
+        (
+            (4, "", "not found"),
+            (0, '{"Path":"dst.txt","Size":-1,"IsDir":true}', ""),
+            True,
+        ),
+        (
+            (4, "", "not found"),
+            (0, '{"Path":"dst.txt","Size":1,"IsDir":false}', ""),
+            False,
+        ),
     ],
 )
 def test_cloud_move_post_moveto_error_recovery(
-    monkeypatch, post_src: str, post_dst: str, should_raise: bool
+    monkeypatch,
+    post_src: tuple[int, str, str],
+    post_dst: tuple[int, str, str],
+    should_raise: bool,
 ) -> None:
-    import subprocess
-
     store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root="gdrive:")
     moved = False
 
@@ -743,9 +752,8 @@ def test_cloud_move_post_moveto_error_recovery(
                     args, 0, stdout='{"Path":"src.txt","Size":1,"IsDir":false}', stderr=""
                 )
             return subprocess.CompletedProcess(args, 4, stdout="", stderr="not found")
-        if target.endswith("src.txt"):
-            return subprocess.CompletedProcess(args, 0, stdout=post_src, stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout=post_dst, stderr="")
+        rc, out, err = post_src if target.endswith("src.txt") else post_dst
+        return subprocess.CompletedProcess(args, rc, stdout=out, stderr=err)
 
     monkeypatch.setattr("keepone.stores.cloud.rclone_available", lambda: True)
     monkeypatch.setattr("keepone.stores.cloud.run_rclone", fake_run_rclone)
@@ -952,7 +960,9 @@ def test_cloud_carry_empty_dirs_from_cloud(tmp_path: Path, fake_rclone, monkeypa
     # Source tree with no empty directories exits early without calling mkdir.
     no_empty_root = tmp_path / "no_empty"
     write(no_empty_root, "only/files/here.txt", b"hello")
-    no_empty_store = GoogleDriveStore(id=3, name="gd-ne", provider="gdrive", root=str(no_empty_root))
+    no_empty_store = GoogleDriveStore(
+        id=3, name="gd-ne", provider="gdrive", root=str(no_empty_root)
+    )
     mkdir_calls.clear()
     dst_store.carry_empty_dirs("only", "no_empty_dst", src_store=no_empty_store)
     assert mkdir_calls == []
@@ -1031,15 +1041,142 @@ def test_cloud_verify_zero_byte_empty_hashes(
 
     # Without OMIT_EMPTY_HASHES (remote emits hashes for 0-byte files):
     # mismatched hash on a 0-byte file counts as corrupted, and unhashed 0-byte row
-    # with non-empty remote hashes still counts as not_hashed.
+    # verified against empty-bytes remote hashes now counts as ok (B5).
     monkeypatch.delenv("FAKE_RCLONE_OMIT_EMPTY_HASHES", raising=False)
     catalog.upsert_file(rec.id, "empty_hashed.bin", 0, None, hashes={"sha256": "0" * 64})
     catalog.commit()
     res_with_hashes = store.verify(catalog)
-    assert res_with_hashes.ok == 0
-    assert res_with_hashes.not_hashed == 2
+    assert res_with_hashes.ok == 1
+    assert res_with_hashes.not_hashed == 1
     assert sorted(res_with_hashes.corrupted) == ["empty_hashed.bin", "size_mismatch.bin"]
     assert res_with_hashes.missing == []
+
+    # Non-empty file with empty Hashes: {} on remote stays not_hashed, never ok (T6 / M63).
+    catalog.upsert_file(rec.id, "nonempty_nohash.bin", 10, None)
+    catalog.commit()
+    nohash_listing = lsjson(
+        [
+            {"Path": "nonempty_nohash.bin", "Name": "nonempty_nohash.bin", "Size": 10, "Hashes": {}}
+        ]
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess,
+            "Popen",
+            lambda *_a, **_kw: type(
+                "_NoHashPopen",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": io.StringIO(nohash_listing),
+                    "stderr": io.StringIO(""),
+                    "poll": lambda self: 0,
+                    "wait": lambda self: 0,
+                },
+            )(),
+        )
+        res_nonempty = store.verify(catalog)
+    assert res_nonempty.ok == 0
+    assert res_nonempty.not_hashed == 1
+
+
+def test_cloud_prune_empty_dirs_protected_nonempty_and_missing_tree(
+    tmp_path: Path, fake_rclone
+) -> None:
+    root = tmp_path / "cloud"
+    (root / ".keepone/sub").mkdir(parents=True)
+    (root / QUARANTINE_DIR / "sub").mkdir(parents=True)
+    (root / "has_file/empty_sub").mkdir(parents=True)
+    write(root, "has_file/keep.txt", b"stay")
+    (root / "empty_repo/.git/refs/heads").mkdir(parents=True)
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    removed = store.prune_empty_dirs(
+        [],
+        moved_trees=[".keepone", QUARANTINE_DIR, "has_file", "missing_tree", "empty_repo"],
+    )
+    assert removed == 4
+    assert (root / ".keepone/sub").is_dir()
+    assert (root / QUARANTINE_DIR / "sub").is_dir()
+    assert (root / "has_file/empty_sub").is_dir()
+    assert (root / "has_file/keep.txt").is_file()
+    assert not (root / "empty_repo").exists()
+
+
+def test_cloud_remove_empty_tree_missing_child_continues_to_parent(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    child = root / "tree/a_child"
+    child.mkdir(parents=True)
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    prev_run = subprocess.run
+    rmdir_targets: list[str] = []
+
+    def fail_child_missing(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and len(args) >= 2 and args[1] == "rmdir":
+            target = str(args[-1])
+            rmdir_targets.append(target)
+            if target.endswith("/a_child"):
+                child.rmdir()
+                return subprocess.CompletedProcess(args, 3, "", "directory not found")
+        return prev_run(args, *pos, **kw)
+
+    fake_rclone.setattr(subprocess, "run", fail_child_missing)
+    assert store._remove_empty_tree("tree") == 1
+    assert not (root / "tree").exists()
+    assert any(t.endswith("/a_child") for t in rmdir_targets)
+    assert any(t.endswith("/tree") for t in rmdir_targets)
+
+
+def test_cloud_is_missing_error_branches_in_isolation(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "doc.txt", b"hello")
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    prev_run = subprocess.run
+
+    for rc, err, should_be_missing in (
+        (3, "", True),
+        (4, "", True),
+        (1, "object not found", True),
+        (1, "bucket doesn't exist", True),
+        (1, "no such file", True),
+        (7, "timeout", False),
+    ):
+        write(root, "doc.txt", b"hello")
+        seen_cat = False
+
+        def fake_cat(
+            args: Any,
+            *pos: Any,
+            _rc: int = rc,
+            _err: str = err,
+            _confirm_gone: bool = should_be_missing and rc == 1,
+            **kw: Any,
+        ) -> Any:
+            nonlocal seen_cat
+            if isinstance(args, (list, tuple)) and len(args) >= 2 and args[1] == "cat":
+                seen_cat = True
+                return subprocess.CompletedProcess(args, _rc, b"", _err.encode())
+            if (
+                _confirm_gone
+                and seen_cat
+                and isinstance(args, (list, tuple))
+                and "lsjson" in args
+                and "--stat" in args
+            ):
+                return subprocess.CompletedProcess(args, 4, "", "")
+            return prev_run(args, *pos, **kw)
+
+        fake_rclone.setattr(subprocess, "run", fake_cat)
+        if should_be_missing:
+            with pytest.raises(FileNotFoundError):
+                store.read_text("doc.txt")
+        else:
+            with pytest.raises(RuntimeError, match="timeout"):
+                store.read_text("doc.txt")
 
 
 def test_cloud_prune_empty_dirs_missing_child_does_not_block_parent(
@@ -1056,40 +1193,6 @@ def test_cloud_prune_empty_dirs_missing_child_does_not_block_parent(
     assert (root / "busy/child.txt").read_bytes() == b"keep"
 
 
-def _record_rclone_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Wrap subprocess.run and subprocess.Popen after fake_rclone initializes."""
-    calls: list[list[str]] = []
-    prev_run = subprocess.run
-    prev_popen = subprocess.Popen
-
-    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
-            calls.append([str(a) for a in args[1:]])
-        return prev_run(args, *pos, **kw)
-
-    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
-            calls.append([str(a) for a in args[1:]])
-        return prev_popen(args, *pos, **kw)
-
-    monkeypatch.setattr(subprocess, "run", spy_run)
-    monkeypatch.setattr(subprocess, "Popen", spy_popen)
-    return calls
-
-
-class _StaticLsjsonPopen:
-    def __init__(self, payload: str, returncode: int = 0) -> None:
-        self.returncode = returncode
-        self.stdout = io.StringIO(payload)
-        self.stderr = io.StringIO("")
-
-    def poll(self) -> int:
-        return self.returncode
-
-    def wait(self) -> int:
-        return self.returncode
-
-
 def test_cloud_batch_listing_duplicate_path_behavior_and_no_leak(
     tmp_path: Path, fake_rclone: pytest.MonkeyPatch
 ) -> None:
@@ -1101,7 +1204,7 @@ def test_cloud_batch_listing_duplicate_path_behavior_and_no_leak(
     (root / ".fake-rclone-duplicates").write_text("dup.txt\n")
 
     store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
 
     with store.batch_listing():
         assert store.exists("dup.txt") is True
@@ -1127,11 +1230,13 @@ def test_cloud_batch_listing_case_sensitivity_onedrive_vs_gdrive(
     write(od_root, "Photos/A.jpg", b"photo")
     write(od_root, "other.jpg", b"other")
     od_store = OneDriveStore(id=1, name="od", provider="onedrive", root=str(od_root))
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
 
     with od_store.batch_listing():
         with pytest.raises(FileExistsError):
             od_store.move("a.txt", "B.txt")
+        with pytest.raises(FileExistsError):
+            od_store.move("a.txt", "a.txt")
         assert [c for c in calls if c and c[0] == "moveto"] == []
 
         # Case-only rename succeeds without self-collision and updates snapshot cleanly.
@@ -1143,9 +1248,12 @@ def test_cloud_batch_listing_case_sensitivity_onedrive_vs_gdrive(
             od_store.move("other.jpg", "Photos/A.JPG")
         assert [c for c in calls if c and c[0] == "moveto"] == []
 
-    # Synthetic lsjson -R with dup.txt and DUP.txt (works identically on macOS and Linux).
+    # Synthetic lsjson -R with implicit parent dir, same-path file+dir, and dup/DUP.
     dup_listing = lsjson(
         [
+            {"Path": "implicit/child.txt", "Name": "child.txt", "Size": 1, "IsDir": False},
+            {"Path": "clash", "Name": "clash", "Size": 1, "IsDir": False},
+            {"Path": "clash", "Name": "clash", "Size": -1, "IsDir": True},
             {"Path": "dup.txt", "Name": "dup.txt", "Size": 3, "IsDir": False},
             {"Path": "DUP.txt", "Name": "DUP.txt", "Size": 3, "IsDir": False},
             {"Path": "a.txt", "Name": "a.txt", "Size": 3, "IsDir": False},
@@ -1157,7 +1265,17 @@ def test_cloud_batch_listing_case_sensitivity_onedrive_vs_gdrive(
     def fake_popen_dup(args: Any, *pos: Any, **kw: Any) -> Any:
         del pos, kw
         assert args[0] == "rclone" and "lsjson" in args and "-R" in args
-        return _StaticLsjsonPopen(dup_listing)
+        return type(
+            "_StaticPopen",
+            (),
+            {
+                "returncode": 0,
+                "stdout": io.StringIO(dup_listing),
+                "stderr": io.StringIO(""),
+                "poll": lambda self: 0,
+                "wait": lambda self: 0,
+            },
+        )()
 
     def fake_run_moveto(args: Any, *pos: Any, **kw: Any) -> Any:
         del pos, kw
@@ -1168,15 +1286,25 @@ def test_cloud_batch_listing_case_sensitivity_onedrive_vs_gdrive(
     fake_rclone.setattr(subprocess, "run", fake_run_moveto)
 
     with od_store.batch_listing():
+        # Implicit parent dir is tracked even without explicit IsDir entry (T4 / M24).
+        assert od_store.exists("implicit") is True
+        with pytest.raises(FileExistsError):
+            od_store.move("a.txt", "implicit")
+        # Same-path file + dir cannot be moved as a file (T5 / M39).
+        with pytest.raises(FileNotFoundError):
+            od_store.move("clash", "out_clash")
         with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
             od_store.move("dup.txt", "out1.txt")
         with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
             od_store.move("DUP.txt", "out2.txt")
         assert moveto_calls == []
 
-    # GoogleDriveStore: case-sensitive so a.txt -> B.txt and dup.txt / DUP.txt both succeed.
+    # GoogleDriveStore: case-sensitive so a.txt -> B.txt and dup.txt / DUP.txt both succeed,
+    # while dup.txt -> DUP.txt is refused as a destination collision (T3 / M40).
     gd_store = GoogleDriveStore(id=2, name="gd", provider="gdrive", root=str(tmp_path / "gdrive"))
     with gd_store.batch_listing():
+        with pytest.raises(FileExistsError):
+            gd_store.move("dup.txt", "DUP.txt")
         assert gd_store.move("a.txt", "B.txt") == "B.txt"
         assert gd_store.move("dup.txt", "out1.txt") == "out1.txt"
         assert gd_store.move("DUP.txt", "out2.txt") == "out2.txt"
@@ -1192,7 +1320,7 @@ def test_cloud_batch_listing_preflight_refusals_and_conservative_dirs(
     (root / "empty_dir").mkdir()
 
     store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
 
     with store.batch_listing():
         with pytest.raises(FileNotFoundError):
@@ -1240,6 +1368,9 @@ def test_cloud_batch_listing_moveto_missing_error_codes(
             if argv and argv[0] == "lsjson" and "--stat" in argv:
                 stat_calls.append(argv)
             if argv and argv[0] == "moveto":
+                if rc == 1:
+                    # rc=1 confirms absence via live --stat before dropping from snapshot (A2/S2).
+                    (root / "gone.txt").unlink()
                 return subprocess.CompletedProcess(args, rc, "", stderr)
         return prev_run(args, *pos, **kw)
 
@@ -1248,7 +1379,11 @@ def test_cloud_batch_listing_moveto_missing_error_codes(
     with store.batch_listing():
         with pytest.raises(FileNotFoundError):
             store.move("gone.txt", "dst.txt")
-        assert stat_calls == []
+        if rc in (3, 4):
+            assert stat_calls == []
+        else:
+            assert len(stat_calls) == 2
+        stat_calls.clear()
         assert store.exists("gone.txt") is False
         assert stat_calls == []
 
@@ -1299,6 +1434,28 @@ def test_cloud_batch_listing_unknown_move_outcome_evicts_to_uncertain(
             store.move("src.txt", "dst2.txt")
         assert len(stat_calls) >= 3
 
+        # A subsequent move targeting uncertain dst probes live and refuses overwrite (T1 / M36).
+        write(root, "dst.txt", b"created-during-ambiguous-move")
+        with pytest.raises(FileExistsError):
+            store.move("other.txt", "dst.txt")
+
+        # If uncertain src turned out to be a directory on live re-probe, refuse move (T5 / M103).
+        def src_is_dir_stat(args: Any, *pos: Any, **kw: Any) -> Any:
+            if (
+                isinstance(args, (list, tuple))
+                and "lsjson" in args
+                and "--stat" in args
+                and str(args[-1]).endswith("/src.txt")
+            ):
+                return subprocess.CompletedProcess(
+                    args, 0, '{"Path":"src.txt","Name":"src.txt","Size":-1,"IsDir":true}\n', ""
+                )
+            return prev_run(args, *pos, **kw)
+
+        fake_rclone.setattr(subprocess, "run", src_is_dir_stat)
+        with pytest.raises(FileNotFoundError):
+            store.move("src.txt", "dst3.txt")
+
 
 def test_cloud_batch_listing_exception_teardown_and_nested_reentrancy(
     tmp_path: Path, fake_rclone: pytest.MonkeyPatch
@@ -1306,7 +1463,7 @@ def test_cloud_batch_listing_exception_teardown_and_nested_reentrancy(
     root = tmp_path / "cloud"
     write(root, "a.txt", b"alpha")
     store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
 
     # Nested batch_listing() issues only 1 lsjson -R and stays active until outer exit.
     with store.batch_listing():

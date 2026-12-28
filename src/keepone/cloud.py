@@ -12,11 +12,12 @@ import json
 import shutil
 import subprocess
 import time
-from collections.abc import Iterable, Iterator
+import unicodedata
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from .catalog import Catalog, StoreRecord, under_prefix
 from .quickxor import normalize_quickxor
@@ -103,32 +104,62 @@ def duplicate_path_message(rel_path: str) -> str:
     )
 
 
+def path_key(rel_path: str, *, case_sensitive: bool = True) -> str:
+    """Canonical comparison key for a normalized cloud relative path."""
+    if case_sensitive:
+        return rel_path
+    return unicodedata.normalize("NFC", rel_path).casefold()
+
+
+def normalize_lsjson_entry(
+    entry: Mapping[str, Any], *, case_sensitive: bool = True
+) -> tuple[str, str, bool] | None:
+    """Return ``(rel_norm, key, is_dir)`` for an ``rclone lsjson`` entry, or ``None``."""
+    rel = str(entry.get("Path") or entry.get("Name") or "").strip("/")
+    if not rel:
+        return None
+    return rel, path_key(rel, case_sensitive=case_sensitive), bool(entry.get("IsDir"))
+
+
+def extract_rclone_hashes(raw_hashes: Mapping[str, Any] | None) -> dict[str, str]:
+    """Normalize ``rclone lsjson`` hashes into KeepOne catalog columns."""
+    hashes: dict[str, str] = {}
+    for name, value in (raw_hashes or {}).items():
+        col = RCLONE_HASHES.get(name.lower())
+        if col and value:
+            hashes[col] = normalize_quickxor(value) if col == "quickxor" else str(value).lower()
+    return hashes
+
+
 def import_entries(
-    catalog: Catalog, store: StoreRecord, entries: Iterable[dict], *, started: float | None = None, mark_missing: bool = True
+    catalog: Catalog,
+    store: StoreRecord,
+    entries: Iterable[dict],
+    *,
+    started: float | None = None,
+    mark_missing: bool = True,
 ) -> ImportStats:
     started = started or time.time()
     stats = ImportStats()
     nested = catalog.nested_prefixes(store)
+    case_sensitive = store.provider != "onedrive"
     seen_paths: set[str] = set()
     dup_paths: set[str] = set()
     for e in entries:
-        if e.get("IsDir"):
+        parsed = normalize_lsjson_entry(e, case_sensitive=case_sensitive)
+        if parsed is None:
             continue
-        rel = e.get("Path") or e.get("Name")
-        if not rel or under_prefix(rel, nested):
+        rel, key, is_dir = parsed
+        if is_dir or under_prefix(rel, nested):
             continue
-        if rel in seen_paths:
-            if rel not in dup_paths:
-                dup_paths.add(rel)
+        if key in seen_paths:
+            if key not in dup_paths:
+                dup_paths.add(key)
                 stats.errors.append(duplicate_path_message(rel))
             continue
-        seen_paths.add(rel)
+        seen_paths.add(key)
         size = int(e.get("Size", -1))
-        hashes: dict[str, str] = {}
-        for name, value in (e.get("Hashes") or {}).items():
-            col = RCLONE_HASHES.get(name.lower())
-            if col and value:
-                hashes[col] = normalize_quickxor(value) if col == "quickxor" else value.lower()
+        hashes = extract_rclone_hashes(e.get("Hashes"))
         if size < 0 or not hashes:
             stats.unhashable += 1
         catalog.upsert_file(

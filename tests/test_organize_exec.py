@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import write
+from conftest import FailingPopen, record_rclone_calls, write
 
 from keepone.catalog import SCHEMA_VERSION, Catalog
 from keepone.organize_exec import (
@@ -949,27 +949,6 @@ def test_sidecar_waits_for_chained_parent_and_skips_when_parent_blocked(
     assert not (root / "b/IMG_1.jpg.xmp").exists()
 
 
-def _record_rclone_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Wrap subprocess.run and subprocess.Popen after fake_rclone initializes."""
-    calls: list[list[str]] = []
-    prev_run = subprocess.run
-    prev_popen = subprocess.Popen
-
-    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
-            calls.append([str(a) for a in args[1:]])
-        return prev_run(args, *pos, **kw)
-
-    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
-            calls.append([str(a) for a in args[1:]])
-        return prev_popen(args, *pos, **kw)
-
-    monkeypatch.setattr(subprocess, "run", spy_run)
-    monkeypatch.setattr(subprocess, "Popen", spy_popen)
-    return calls
-
-
 def _assert_batch_call_counts(calls: list[list[str]], *, expected_moveto: int) -> None:
     lsjson_recursive = [
         c
@@ -1006,7 +985,7 @@ def test_cloud_organize_batch_listing_call_counts_and_dry_run(
         _plan_row("move", id_y, "gd", "swap/y.txt", "swap/x.txt"),
     ]
 
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
 
     dry = apply_organize_plan(catalog, rows, dry_run=True)
     assert dry.dry_run is True
@@ -1053,7 +1032,7 @@ def test_cloud_organize_duplicate_path_refused_without_locate_probes(
     dup_marker = root / ".fake-rclone-duplicates"
     dup_marker.write_text("dup.txt\n")
 
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
     res = apply_organize_plan(
         catalog,
         [
@@ -1071,12 +1050,15 @@ def test_cloud_organize_duplicate_path_refused_without_locate_probes(
     assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
 
     # Now mark the moved ok.txt path as a duplicate before undo.
+    # Since A6/B6, _UndoCheck._check() detects duplicate now_at up front via
+    # is_duplicate() and reports it in conflicts before moving any Sidecar.
     dup_marker.write_text("out/ok.txt\n")
     calls.clear()
     undo = undo_organize_run(catalog, res.run_id, prune=False)
-    assert len(undo.failed) == 1
-    assert undo.failed[0][0] == "out/ok.txt"
-    assert "rclone dedupe" in undo.failed[0][1]
+    assert len(undo.conflicts) == 1
+    assert undo.conflicts[0][0] == "out/ok.txt"
+    assert "rclone dedupe" in undo.conflicts[0][1]
+    assert undo.failed == []
     assert (root / "out/ok.txt").read_bytes() == b"ok-data"
     assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
 
@@ -1178,7 +1160,7 @@ def test_cloud_organize_apply_two_stores_second_batch_listing_fails(
 
     # Store 1's snapshot must be torn down so subsequent exists() probes live.
     store1 = opened[s1.id]
-    calls = _record_rclone_calls(fake_rclone)
+    calls = record_rclone_calls(fake_rclone)
     write(root1, "after.txt", b"new")
     assert store1.exists("after.txt") is True
     assert any(c and c[0] == "lsjson" and "--stat" in c for c in calls)
@@ -1214,20 +1196,24 @@ def test_cloud_organize_undo_two_stores_one_missing_or_failing(
     assert undo_missing.restored == [("moved/b.txt", "b.txt")]
     assert (root2 / "b.txt").read_bytes() == b"two"
 
-    # Case B: store 1 batch_listing() raises RuntimeError -> failed for store 1, store 2 undoes.
+    # Case B: store 1 batch_listing() raises RuntimeError -> failed once for multi-file
+    # photo+sidecar group on store 1 (M80), store 2 still undoes cleanly.
     root1.mkdir()
-    write(root1, "c.txt", b"three")
-    catalog.upsert_file(s1.id, "c.txt", 5, 1_700_000_000.0)
-    catalog.commit()
-    id3 = int(
-        catalog.db.execute(
-            "SELECT id FROM files WHERE store_id = ? AND rel_path = 'c.txt'", (s1.id,)
-        ).fetchone()["id"]
-    )
+    id3 = _seed_file(catalog, s1.id, root1, "c.jpg", b"three")
+    id3_xmp = _seed_file(catalog, s1.id, root1, "c.jpg.xmp", b"three-xmp")
     res2 = apply_organize_plan(
         catalog,
         [
-            _plan_row("move", id3, "gd1", "c.txt", "moved/c.txt"),
+            _plan_row("move", id3, "gd1", "c.jpg", "moved/c.jpg"),
+            _plan_row(
+                "move",
+                id3_xmp,
+                "gd1",
+                "c.jpg.xmp",
+                "moved/c.jpg.xmp",
+                rule="sidecar",
+                reason="sidecar of c.jpg",
+            ),
             _plan_row("move", id2, "gd2", "b.txt", "moved2/b.txt"),
         ],
         prune=False,
@@ -1235,21 +1221,6 @@ def test_cloud_organize_undo_two_stores_one_missing_or_failing(
     assert res2.run_id is not None
 
     prev_popen = subprocess.Popen
-
-    class _FailingPopen:
-        def __init__(self, stderr_msg: str) -> None:
-            self.returncode = 7
-            self.stdout = None
-            import io
-
-            self.stdout = io.StringIO("")
-            self.stderr = io.StringIO(stderr_msg)
-
-        def poll(self) -> int:
-            return self.returncode
-
-        def wait(self) -> int:
-            return self.returncode
 
     def fail_gd1_lsjson(args: Any, *pos: Any, **kw: Any) -> Any:
         if (
@@ -1260,17 +1231,51 @@ def test_cloud_organize_undo_two_stores_one_missing_or_failing(
             and "-R" in args
             and str(root1) in args
         ):
-            stderr_f = kw.get("stderr")
-            if stderr_f is not None:
-                stderr_f.write("backend timeout")
-                stderr_f.flush()
-            return _FailingPopen("backend timeout")
+            return FailingPopen(
+                args,
+                returncode=7,
+                stdout="",
+                stderr_msg="backend timeout",
+                stderr=kw.get("stderr"),
+            )
         return prev_popen(args, *pos, **kw)
 
     fake_rclone.setattr(subprocess, "Popen", fail_gd1_lsjson)
 
     undo_err = undo_organize_run(catalog, res2.run_id, prune=False)
     assert not undo_err.conflicts
-    assert any(path == "moved/c.txt" and "backend timeout" in msg for path, msg in undo_err.failed)
+    assert len([p for p, msg in undo_err.failed if "backend timeout" in msg]) == 1
     assert undo_err.restored == [("moved2/b.txt", "b.txt")]
     assert (root2 / "b.txt").read_bytes() == b"two"
+
+
+def test_cloud_organize_prune_runs_after_batch_listing_exits_and_locate_uses_exists_live(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    from keepone.organize_exec import _locate
+    from keepone.stores.cloud import GoogleDriveStore
+
+    root = tmp_path / "gd-prune"
+    root.mkdir()
+    store_rec = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+    id_file = _seed_file(catalog, store_rec.id, root, "old/a.txt", b"payload")
+    calls = record_rclone_calls(fake_rclone)
+    res = apply_organize_plan(
+        catalog,
+        [_plan_row("move", id_file, "gd", "old/a.txt", "new/a.txt")],
+        prune=True,
+    )
+    assert res.pruned_dirs == 1
+    # rmdir runs outside batch_listing(), so is_available() probes lsjson --max-depth 1 (T11 / M76).
+    assert any(c and c[:3] == ["lsjson", "--max-depth", "1"] for c in calls)
+
+    # _locate() calls exists_live(), ignoring a stale exists() implementation (T11 / M72, M73).
+    class _StaleStore(GoogleDriveStore):
+        def exists(self, rel_path: str) -> bool:
+            del rel_path
+            return False
+
+    stale = _StaleStore(id=99, name="stale", provider="gdrive", root=str(root))
+    assert _locate(stale, "missing.txt", "new/a.txt") == "new/a.txt"
+    write(root, "only_src.txt", b"s")
+    assert _locate(stale, "only_src.txt", "missing.txt") == "only_src.txt"

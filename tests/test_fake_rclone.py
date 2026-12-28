@@ -132,7 +132,9 @@ def test_lsjson_stat_directories(tmp_path: Path, fake_rclone: Any) -> None:
     _write(non_empty_dir, "a.txt", b"abc")
 
     for d in (empty_dir, non_empty_dir):
-        proc = subprocess.run(["rclone", "lsjson", "--stat", str(d)], capture_output=True, text=True)
+        proc = subprocess.run(
+            ["rclone", "lsjson", "--stat", str(d)], capture_output=True, text=True
+        )
         assert proc.returncode == 0
         obj = json.loads(proc.stdout)
         assert obj["Path"] == ""
@@ -865,8 +867,8 @@ def test_subprocess_matches_in_process_dispatch(
     for name in ("a.bin", "b.bin", "c.bin"):
         _write(cut_src, name, b"x" * 2048)
 
-    def run_suite(tag: str) -> dict[str, tuple[int, str, str]]:
-        results: dict[str, tuple[int, str, str]] = {}
+    def run_suite(tag: str) -> dict[str, tuple[int, str, str, str]]:
+        results: dict[str, tuple[int, str, str, str]] = {}
         comb_two = tmp_path / f"comb_two_{tag}.txt"
         comb_one = tmp_path / f"comb_one_{tag}.txt"
         cut_dst = tmp_path / f"cut_dst_{tag}"
@@ -917,7 +919,7 @@ def test_subprocess_matches_in_process_dispatch(
                 extra = comb_one.read_text(encoding="utf-8")
             elif key == "max_transfer":
                 extra = ",".join(sorted(p.name for p in cut_dst.iterdir()))
-            results[key] = (proc.returncode, proc.stdout, extra)
+            results[key] = (proc.returncode, proc.stdout, proc.stderr, extra)
         return results
 
     assert subprocess.run.__module__ == "subprocess"
@@ -929,3 +931,12 @@ def test_subprocess_matches_in_process_dispatch(
 
     assert inproc_results == real_results
     assert real_results["max_transfer"][0] == 8
+
+
+def test_rmdir_on_regular_file_returns_nonzero(tmp_path: Path, fake_rclone) -> None:
+    del fake_rclone
+    plain = _write(tmp_path, "plain.txt", b"data")
+    proc = subprocess.run(["rclone", "rmdir", str(plain)], capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "not a directory" in proc.stderr
+    assert plain.read_bytes() == b"data"

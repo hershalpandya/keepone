@@ -1932,3 +1932,38 @@ def test_exit_8_without_max_transfer_warning(cloud_setup, tmp_path, fake_rclone)
     r_rest = tx.restore(master, target)
     assert not r_rest.complete
     assert any("stopped at transfer limit (exit code 8)" in w for w in r_rest.warnings)
+
+
+def test_consolidate_duplicate_warning_deduped_and_copyto_non_8_warning(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    import keepone.transfer as transfer_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    write(src_root, "dup1.txt", b"new-payload")
+    write(src_root, "other.txt", b"other-new")
+    write(dst_root, "src/dup1.txt", b"old-different")
+    write(dst_root, "src/other.txt", b"other-old")
+    (dst_root / ".fake-rclone-duplicates").write_text("src/dup1.txt\n")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    real_run = transfer_mod.run_rclone
+
+    def fail_copyto_rc5(args, *, capture=False, check=True):
+        if args and args[0] == "copyto":
+            proc = real_run(args, capture=capture, check=False)
+            proc.returncode = 5
+            return proc
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(transfer_mod, "run_rclone", fail_copyto_rc5)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=True)
+    dup_warnings = [w for w in res.warnings if "duplicate cloud filename 'src/dup1.txt'" in w]
+    assert len(dup_warnings) == 1
+    assert any("rclone copyto" in w and "exited with 5" in w for w in res.warnings)
