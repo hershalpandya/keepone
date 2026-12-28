@@ -9,11 +9,11 @@ from __future__ import annotations
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from .catalog import HASH_COLUMNS, Catalog, StoreRecord
+from .catalog import HASH_COLUMNS, Catalog, KnownPath, StoreRecord
 from .csv_plan import read_rows, write_rows
 from .organize_rules import (
     DOCUMENT_CATEGORIES,
@@ -33,7 +33,7 @@ from .stores.base import (
     is_protected_path,
 )
 from .stores.registry import create_store
-from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex
+from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex, known_paths_by_key
 from .tags_auto import _EXT_TO_KIND
 from .tags_query import _load_active_tags_by_key as _load_active_records
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
@@ -338,10 +338,19 @@ def _read_bundle_destination(store_record: StoreRecord, marker_rel_path: str) ->
     return None
 
 
+def _parent_dir_prefixes(rel_path: str) -> tuple[str, ...]:
+    """Return parent directory prefixes from deepest to shallowest (e.g. a/b/c -> a/b, a)."""
+    parts = [p for p in _normalize_rel(rel_path).split("/") if p]
+    if len(parts) < 2:
+        return ()
+    return tuple("/".join(parts[:i]) for i in range(len(parts) - 1, 0, -1))
+
+
 def _resolve_atomic_folders(
     atomic_folders: Mapping[str, _AtomicFolder],
     config: OrganizeConfig,
     store_record: StoreRecord,
+    bundle_known_prefixes: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, _ResolvedAtomicFolder]:
     if not atomic_folders:
         return {}
@@ -407,10 +416,18 @@ def _resolve_atomic_folders(
 
         # Empty .keepone-bundle: check path-based [[override]] first.
         matched_override: OverrideRule | None = None
-        for ov in config.overrides:
-            if not ov.requires_tags and ov.matches_path(_strip_review_prefix(folder_rel)):
+        path_overrides = [ov for ov in config.overrides if not ov.requires_tags]
+        stripped_folder = _strip_review_prefix(folder_rel)
+        for ov in path_overrides:
+            if ov.matches_path(stripped_folder):
                 matched_override = ov
                 break
+        if matched_override is None and bundle_known_prefixes:
+            prefixes = bundle_known_prefixes.get(folder_rel, ())
+            for ov in path_overrides:
+                if any(ov.matches_path(prefix) for prefix in prefixes):
+                    matched_override = ov
+                    break
 
         if matched_override is not None:
             rendered_dir, missing = matched_override.template.render(values)
@@ -637,38 +654,58 @@ def _match_anchor_trim_index(
     return best_end
 
 
+def _compute_anchored_subpath(
+    effective_path: str,
+    known_store_names: set[str],
+    known_paths: Sequence[str],
+    trim_fn: Callable[[Sequence[str]], int | None] | None,
+) -> str:
+    parent = PurePosixPath(effective_path).parent
+    dir_segments = [p for p in parent.parts if p not in ("", ".", "/")]
+
+    trimmed: list[str] | None = None
+    if trim_fn is not None:
+        if dir_segments:
+            trim_idx = trim_fn(dir_segments)
+            if trim_idx is not None:
+                trimmed = dir_segments[trim_idx:]
+        if trimmed is None and known_paths:
+            for kp_path in known_paths:
+                kp_parent = PurePosixPath(kp_path).parent
+                kp_segments = [p for p in kp_parent.parts if p not in ("", ".", "/")]
+                if not kp_segments:
+                    continue
+                kp_trim = trim_fn(kp_segments)
+                if kp_trim is not None:
+                    trimmed = kp_segments[kp_trim:]
+                    break
+
+    if trimmed is None:
+        if not dir_segments:
+            return ""
+        trimmed = dir_segments[1:] if dir_segments[0] in known_store_names else dir_segments
+
+    sanitized = [seg for raw in trimmed if (seg := sanitize_segment(raw))]
+    return "/".join(sanitized)
+
+
 def _compute_subpath(
     effective_path: str,
     config: OrganizeConfig,
     known_store_names: set[str],
     anchor_facet: str | None,
     anchor_value: str | None,
+    known_paths: Sequence[str] = (),
 ) -> str:
-    parent = PurePosixPath(effective_path).parent
-    dir_segments = [p for p in parent.parts if p not in ("", ".", "/")]
-    if not dir_segments:
-        return ""
-
-    trimmed: list[str]
+    trim_fn: Callable[[Sequence[str]], int | None] | None = None
     if anchor_facet is not None and anchor_value is not None:
-        trim_idx = _match_anchor_trim_index(
-            dir_segments,
-            config.tag_rules.rules,
-            anchor_facet,
-            anchor_value.casefold(),
-        )
-    else:
-        trim_idx = None
+        anchor_norm = anchor_value.casefold()
 
-    if trim_idx is not None:
-        trimmed = dir_segments[trim_idx:]
-    elif dir_segments[0] in known_store_names:
-        trimmed = dir_segments[1:]
-    else:
-        trimmed = dir_segments
+        def _trim(segs: Sequence[str]) -> int | None:
+            return _match_anchor_trim_index(segs, config.tag_rules.rules, anchor_facet, anchor_norm)
 
-    sanitized = [seg for raw in trimmed if (seg := sanitize_segment(raw))]
-    return "/".join(sanitized)
+        trim_fn = _trim
+    return _compute_anchored_subpath(effective_path, known_store_names, known_paths, trim_fn)
 
 
 def _review_row(
@@ -763,10 +800,15 @@ def _match_override(
     overrides: Sequence[OverrideRule],
     effective_path: str,
     resolved_facets: Mapping[str, Sequence[str]] | None,
+    known_paths: Sequence[str] = (),
 ) -> OverrideRule | None:
-    """Return the first ``[[override]]`` matching ``effective_path`` and tags."""
+    """Return the first ``[[override]]`` matching ``effective_path`` or Known Paths and tags."""
     for rule in overrides:
         if rule.matches(effective_path, resolved_facets):
+            return rule
+        if known_paths and any(
+            rule.matches(kp_path, resolved_facets) for kp_path in known_paths
+        ):
             return rule
     return None
 
@@ -775,22 +817,11 @@ def _compute_override_subpath(
     effective_path: str,
     override: OverrideRule,
     known_store_names: set[str],
+    known_paths: Sequence[str] = (),
 ) -> str:
-    parent = PurePosixPath(effective_path).parent
-    dir_segments = [p for p in parent.parts if p not in ("", ".", "/")]
-    if not dir_segments:
-        return ""
-
-    trim_idx = override.match_anchor_trim_index(dir_segments)
-    if trim_idx is not None:
-        trimmed = dir_segments[trim_idx:]
-    elif dir_segments[0] in known_store_names:
-        trimmed = dir_segments[1:]
-    else:
-        trimmed = dir_segments
-
-    sanitized = [seg for raw in trimmed if (seg := sanitize_segment(raw))]
-    return "/".join(sanitized)
+    return _compute_anchored_subpath(
+        effective_path, known_store_names, known_paths, override.match_anchor_trim_index
+    )
 
 
 def _override_reason(override: OverrideRule) -> str:
@@ -896,6 +927,7 @@ def _plan_single_file(
     active_tags_by_key: dict[str, dict[str, list[tuple[str, str, str]]]],
     config: OrganizeConfig,
     known_store_names: set[str],
+    known_paths: Sequence[str] = (),
 ) -> OrganizeRow:
     if size == -1:
         return OrganizeRow(
@@ -937,10 +969,10 @@ def _plan_single_file(
         )
 
     resolved = _resolve_facets(active_tags_by_key.get(content_key, {}))
-    override = _match_override(config.overrides, effective_path, resolved)
+    override = _match_override(config.overrides, effective_path, resolved, known_paths)
     if override is not None:
         subpath = _compute_override_subpath(
-            effective_path, override, known_store_names
+            effective_path, override, known_store_names, known_paths
         )
         return _render_target_row(
             file_id=file_id,
@@ -959,7 +991,12 @@ def _plan_single_file(
         return _review_row(file_id, store_name, src_path, effective_path, "", err)
 
     subpath = _compute_subpath(
-        effective_path, config, known_store_names, anchor_facet, anchor_value
+        effective_path,
+        config,
+        known_store_names,
+        anchor_facet,
+        anchor_value,
+        known_paths,
     )
     return _render_target_row(
         file_id=file_id,
@@ -1215,6 +1252,15 @@ def build_organize_plan(
 
     idx = _build_content_index(catalog)
     active_tags_by_key = _load_active_tags_by_key(catalog, idx)
+
+    def _kp_order_key(kp: KnownPath) -> tuple[bool, str, str]:
+        return (kp.store_name != organize_store.name, kp.store_name, kp.rel_path)
+
+    raw_known_paths = known_paths_by_key(catalog, _index=idx)
+    known_paths_ordered: dict[str, tuple[KnownPath, ...]] = {
+        key: tuple(sorted(paths, key=_kp_order_key))
+        for key, paths in raw_known_paths.items()
+    }
     known_store_names = {s.name for s in catalog.stores()}
 
     file_rows = [
@@ -1225,7 +1271,32 @@ def build_organize_plan(
     atomic_folders = _detect_atomic_folders(
         [r["rel_path"] for r in file_rows], known_store_names
     )
-    resolved_atomic = _resolve_atomic_folders(atomic_folders, config, organize_store)
+    bundle_known_paths: dict[str, list[KnownPath]] = defaultdict(list)
+    for file_row in file_rows:
+        if file_row["size"] <= 0:
+            continue
+        owner = _find_owning_atomic_folder(file_row["rel_path"], atomic_folders)
+        if owner is None or owner.kind != "bundle":
+            continue
+        path_key = (organize_store.id, file_row["rel_path"])
+        if path_key in idx.conflict_group_by_path:
+            continue
+        content_key = idx.path_to_canonical.get(path_key) or _fallback_content_key(file_row)
+        if content_key is not None:
+            bundle_known_paths[owner.folder_rel].extend(known_paths_ordered.get(content_key, ()))
+    bundle_known_prefixes: dict[str, tuple[str, ...]] = {}
+    for folder_rel, kps in bundle_known_paths.items():
+        seen_prefixes: set[str] = set()
+        deduped: list[str] = []
+        for kp in sorted(kps, key=_kp_order_key):
+            for prefix in _parent_dir_prefixes(kp.rel_path):
+                if prefix not in seen_prefixes:
+                    seen_prefixes.add(prefix)
+                    deduped.append(prefix)
+        bundle_known_prefixes[folder_rel] = tuple(deduped)
+    resolved_atomic = _resolve_atomic_folders(
+        atomic_folders, config, organize_store, bundle_known_prefixes
+    )
     sidecar_bindings = _bind_sidecars(file_rows, atomic_folders)
     sidecars: dict[int, list[sqlite3.Row]] = defaultdict(list)
 
@@ -1256,6 +1327,12 @@ def build_organize_plan(
         if content_key is None and not has_conflict:
             content_key = _fallback_content_key(file_row)
 
+        file_known_paths: tuple[str, ...] = ()
+        if content_key is not None and file_row["size"] > 0 and not has_conflict:
+            file_known_paths = tuple(
+                kp.rel_path for kp in known_paths_ordered.get(content_key, ())
+            )
+
         raw_rows.append(
             _plan_single_file(
                 file_id=file_id,
@@ -1267,6 +1344,7 @@ def build_organize_plan(
                 active_tags_by_key=active_tags_by_key,
                 config=config,
                 known_store_names=known_store_names,
+                known_paths=file_known_paths,
             )
         )
 

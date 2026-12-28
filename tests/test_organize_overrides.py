@@ -433,3 +433,174 @@ to = "Health/{year?}"
     assert by_src["Docs/checkup.pdf"]["dst_path"] == "Health/2025/checkup.pdf"
     assert by_src["Docs/checkup.pdf"]["rule"] == "override[2]"
     assert "tags kind=document, topic=Medical" in by_src["Docs/checkup.pdf"]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Placement memory via Known Paths (#39)
+# ---------------------------------------------------------------------------
+
+
+def test_override_matches_known_path_across_stores_and_unhashed_falls_back(
+    tmp_path: Path,
+) -> None:
+    cat = _make_catalog(tmp_path)
+    try:
+        other_root = tmp_path / "other"
+        other_root.mkdir()
+        cat.add_store("other", str(other_root), provider="hdd", priority=50)
+
+        rules = tmp_path / "rules.toml"
+        rules.write_text(
+            """
+[[override]]
+match = ["Tax Returns"]
+to = "Archive/Taxes/{subpath?}"
+""",
+            encoding="utf-8",
+        )
+
+        # Hashed non-empty file currently at generic path on master,
+        # with a Known Path under "Tax Returns" on another Store.
+        _add_file(cat, "master", "Organized/Generic/w2.pdf", sha256="aa" * 32)
+        cat.record_known_path(
+            f"sha256:{'aa' * 32}", "other", "Drop/Tax Returns/2024/w2.pdf", mtime=1_700_000_000.0
+        )
+
+        # Unhashed file still matches path-only [[override]] via its current path.
+        _add_file(cat, "master", "Inbox/Tax Returns/2025/1099.pdf", sha256=None)
+
+        # Empty (size=0) file does NOT consult Known Paths even if hashed.
+        _add_file(cat, "master", "Inbox/empty.txt", size=0, sha256="bb" * 32)
+        cat.record_known_path(
+            f"sha256:{'bb' * 32}", "other", "Drop/Tax Returns/2024/empty.txt", mtime=1_700_000_000.0
+        )
+        cat.commit()
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        by_src = {r.src_path: r for r in plan.rows}
+
+        r_cross = by_src["Organized/Generic/w2.pdf"]
+        assert r_cross.action == ACTION_MOVE
+        assert r_cross.dst_path == "Archive/Taxes/2024/w2.pdf"
+        assert r_cross.rule == "override[1]"
+
+        r_unhashed = by_src["Inbox/Tax Returns/2025/1099.pdf"]
+        assert r_unhashed.action == ACTION_MOVE
+        assert r_unhashed.dst_path == "Archive/Taxes/2025/1099.pdf"
+        assert r_unhashed.rule == "override[1]"
+
+        r_empty = by_src["Inbox/empty.txt"]
+        assert r_empty.action == ACTION_REVIEW
+        assert r_empty.rule == ""
+    finally:
+        cat.close()
+
+
+def test_override_known_path_projects_stale_alias_read_only(tmp_path: Path) -> None:
+    cat = _make_catalog(tmp_path)
+    try:
+        rules = tmp_path / "rules.toml"
+        rules.write_text(
+            """
+[[override]]
+match = ["Tax Archive"]
+to = "Finance/Taxes/{subpath?}"
+""",
+            encoding="utf-8",
+        )
+
+        # File has both md5 and sha256 (so sha256 is canonical, md5 is alias).
+        _add_file(
+            cat,
+            "master",
+            "Finance/Taxes/2023/form.pdf",
+            sha256="cc" * 32,
+            md5="dd" * 16,
+        )
+        # Known Path was recorded under the stale md5 key.
+        cat.record_known_path(
+            f"md5:{'dd' * 16}", "master", "Old/Tax Archive/2023/form.pdf", mtime=1_700_000_000.0
+        )
+        cat.commit()
+
+        before = {
+            table: cat.db.execute(f"SELECT * FROM {table}").fetchall()
+            for table in ("files", "tags", "known_paths")
+        }
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        after = {
+            table: cat.db.execute(f"SELECT * FROM {table}").fetchall()
+            for table in ("files", "tags", "known_paths")
+        }
+
+        assert after == before
+        by_src = {r.src_path: r for r in plan.rows}
+        row = by_src["Finance/Taxes/2023/form.pdf"]
+        assert row.action == ACTION_KEEP
+        assert row.dst_path == "Finance/Taxes/2023/form.pdf"
+        assert row.rule == "override[1]"
+    finally:
+        cat.close()
+
+
+def test_override_subpath_uses_known_path_anchor_and_prefers_organize_store(
+    tmp_path: Path,
+) -> None:
+    cat = _make_catalog(tmp_path)
+    try:
+        other_root = tmp_path / "aaa_other"
+        other_root.mkdir()
+        cat.add_store("aaa_other", str(other_root), provider="hdd", priority=50)
+
+        # User edited [[override]] destination from Archive/Taxes/{subpath?}
+        # to Vault/TaxDocs/{subpath?}.
+        rules = tmp_path / "rules.toml"
+        rules.write_text(
+            """
+[[override]]
+match = ["Tax Returns"]
+to = "Vault/TaxDocs/{subpath?}"
+""",
+            encoding="utf-8",
+        )
+
+        # File is already under the OLD override base (no "Tax Returns" in current path).
+        _add_file(cat, "master", "Archive/Taxes/2024/w2.pdf", sha256="ee" * 32)
+        # Both "aaa_other" (alphabetically earlier) and "master" (organised store) have
+        # matching Known Paths. Organised store must win.
+        cat.record_known_path(
+            f"sha256:{'ee' * 32}",
+            "aaa_other",
+            "Backup/Tax Returns/OtherYear/w2.pdf",
+            mtime=1_700_000_000.0,
+        )
+        cat.record_known_path(
+            f"sha256:{'ee' * 32}", "master", "Drop/Tax Returns/2024/w2.pdf", mtime=1_700_000_000.0
+        )
+
+        # File with matching Known Path only on another Store ("aaa_other" < "master").
+        _add_file(cat, "master", "Archive/Taxes/2023/1099.pdf", sha256="ff" * 32)
+        cat.record_known_path(
+            f"sha256:{'ff' * 32}",
+            "aaa_other",
+            "Drop/Tax Returns/2023/1099.pdf",
+            mtime=1_700_000_000.0,
+        )
+        cat.commit()
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        by_src = {r.src_path: r for r in plan.rows}
+
+        r_tie = by_src["Archive/Taxes/2024/w2.pdf"]
+        assert r_tie.action == ACTION_MOVE
+        assert r_tie.dst_path == "Vault/TaxDocs/2024/w2.pdf"
+        assert r_tie.rule == "override[1]"
+
+        r_other = by_src["Archive/Taxes/2023/1099.pdf"]
+        assert r_other.action == ACTION_MOVE
+        assert r_other.dst_path == "Vault/TaxDocs/2023/1099.pdf"
+        assert r_other.rule == "override[1]"
+    finally:
+        cat.close()
+

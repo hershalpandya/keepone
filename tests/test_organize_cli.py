@@ -788,3 +788,48 @@ def test_organize_sidecars_cloud_plan_apply_undo_e2e(tmp_path, capsys, fake_rclo
         "unsorted/trip/IMG_0099.jpg.xmp": b"cloud-xmp",
     }
     assert not (cloud_root / "Photos").exists()
+
+
+def test_organize_twice_override_is_idempotent_via_cli(tmp_path, capsys):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    master = tmp_path / "master"
+    rules = tmp_path / "rules.toml"
+    plan1_csv = tmp_path / "plan1.csv"
+    plan2_csv = tmp_path / "plan2.csv"
+
+    rules.write_text(
+        """
+[[override]]
+match = ["Tax Returns"]
+to = "Archive/Taxes/{subpath?}"
+""",
+        encoding="utf-8",
+    )
+
+    write(master, "Drop/Tax Returns/2024/w2.pdf", b"2024 w2 bytes")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    capsys.readouterr()
+
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan1_csv)) == 0
+    rows1 = {r["src_path"]: r for r in _read_csv(plan1_csv)}
+    assert rows1["Drop/Tax Returns/2024/w2.pdf"]["action"] == "move"
+    assert rows1["Drop/Tax Returns/2024/w2.pdf"]["dst_path"] == "Archive/Taxes/2024/w2.pdf"
+    assert rows1["Drop/Tax Returns/2024/w2.pdf"]["rule"] == "override[1]"
+
+    assert run("organize", "apply", str(plan1_csv)) == 0
+    capsys.readouterr()
+
+    # Second plan must keep the file under Archive/Taxes/2024/w2.pdf via Known Path memory
+    # rather than falling back to [layout] or _Review/.
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan2_csv)) == 0
+    rows2 = {r["src_path"]: r for r in _read_csv(plan2_csv)}
+    assert rows2["Archive/Taxes/2024/w2.pdf"]["action"] == "keep"
+    assert rows2["Archive/Taxes/2024/w2.pdf"]["dst_path"] == "Archive/Taxes/2024/w2.pdf"
+    assert rows2["Archive/Taxes/2024/w2.pdf"]["rule"] == "override[1]"

@@ -444,3 +444,59 @@ def test_cli_organize_plan_atomic_folders_local_and_cloud(
         "Archives/Shoot 2025/.keepone-bundle"
     )
     assert cloud_rows["incoming/photoset/raw.dng"]["dst_path"] == "Archives/Shoot 2025/raw.dng"
+
+
+def test_cli_empty_bundle_override_is_idempotent_after_apply(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = str(tmp_path / "cat.db")
+    master = tmp_path / "master"
+    rules = tmp_path / "rules.toml"
+    plan1 = tmp_path / "plan1.csv"
+    plan2 = tmp_path / "plan2.csv"
+
+    rules.write_text(
+        """
+[[override]]
+match = ["Client Intake"]
+to = "Archive/Projects/{atomic_name}"
+""",
+        encoding="utf-8",
+    )
+
+    write(master, "Client Intake/Acme/.keepone-bundle", b"")
+    write(master, "Client Intake/Acme/docs/brief.pdf", b"acme brief contents")
+
+    def run(*args: str) -> int:
+        return main(["--catalog", db, *args])
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    capsys.readouterr()
+
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan1)) == 0
+    rows1 = {r["src_path"]: r for r in _read_csv(plan1)}
+    assert rows1["Client Intake/Acme/.keepone-bundle"]["action"] == ACTION_MOVE
+    assert rows1["Client Intake/Acme/.keepone-bundle"]["dst_path"] == (
+        "Archive/Projects/Acme/.keepone-bundle"
+    )
+    assert rows1["Client Intake/Acme/docs/brief.pdf"]["dst_path"] == (
+        "Archive/Projects/Acme/docs/brief.pdf"
+    )
+
+    assert run("organize", "apply", str(plan1)) == 0
+    capsys.readouterr()
+
+    # On the second run, "Client Intake" is gone from the current folder path, so the
+    # empty .keepone-bundle must match via its hashed file's Known Path prefixes.
+    assert run("organize", "plan", "--rules", str(rules), "--out", str(plan2)) == 0
+    rows2 = {r["src_path"]: r for r in _read_csv(plan2)}
+    assert rows2["Archive/Projects/Acme/.keepone-bundle"]["action"] == ACTION_KEEP
+    assert rows2["Archive/Projects/Acme/.keepone-bundle"]["dst_path"] == (
+        "Archive/Projects/Acme/.keepone-bundle"
+    )
+    assert rows2["Archive/Projects/Acme/docs/brief.pdf"]["action"] == ACTION_KEEP
+    assert rows2["Archive/Projects/Acme/docs/brief.pdf"]["dst_path"] == (
+        "Archive/Projects/Acme/docs/brief.pdf"
+    )

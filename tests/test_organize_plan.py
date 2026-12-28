@@ -429,3 +429,43 @@ def test_build_organize_plan_is_read_only_and_handles_alias_keys(tmp_path: Path)
         assert before_tags == after_tags
         assert plan.rows[0].action == "move"
         assert plan.rows[0].dst_path == "Music/Band/Record/song.mp3"
+
+
+def test_document_subpath_uses_known_path_anchor_on_template_edit(tmp_path: Path) -> None:
+    with _make_catalog(tmp_path) as cat:
+        other_root = tmp_path / "other"
+        other_root.mkdir()
+        cat.add_store("other", str(other_root), provider="hdd", priority=50)
+
+        rules = tmp_path / "rules.toml"
+        rules.write_text(
+            """
+[layout]
+"document.school" = "Study/{school}/{subpath?}"
+
+[tags.school]
+UCLA = ["ucla"]
+""",
+            encoding="utf-8",
+        )
+
+        # Already moved under an old template whose path no longer contains the "UCLA" anchor.
+        _add_file(cat, "master", "OldLibrary/CS 32/hw1.pdf", sha256="11" * 32)
+        _put_tag(cat, f"sha256:{'11' * 32}", "kind", "document", origin="manual")
+        _put_tag(cat, f"sha256:{'11' * 32}", "school", "UCLA", origin="manual")
+
+        # Known Path on "other" has different subpath; Known Path on "master" must win.
+        cat.record_known_path(
+            f"sha256:{'11' * 32}", "other", "Backup/UCLA/WrongDept/hw1.pdf", mtime=1_700_000_000.0
+        )
+        cat.record_known_path(
+            f"sha256:{'11' * 32}", "master", "Inbox/UCLA/CS 32/hw1.pdf", mtime=1_700_000_000.0
+        )
+        cat.commit()
+
+        plan = build_organize_plan(cat, rules_path=rules)
+        by_src = {r.src_path: r for r in plan.rows}
+        row = by_src["OldLibrary/CS 32/hw1.pdf"]
+        assert row.action == "move"
+        assert row.dst_path == "Study/UCLA/CS 32/hw1.pdf"
+        assert row.rule == "document.school"
