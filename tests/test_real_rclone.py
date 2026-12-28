@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import write
@@ -30,6 +32,7 @@ from store_contract_checks import (
 
 from keepone.catalog import Catalog, remote_join
 from keepone.cloud import parse_modtime, run_rclone
+from keepone.organize_exec import apply_organize_plan, undo_organize_run
 from keepone.stores.cloud import RcloneCloudStore
 from keepone.stores.local import SSDStore
 
@@ -518,3 +521,87 @@ def test_real_rclone_verify_zero_byte_empty_hashes(real_store: StoreFixture) -> 
     assert res.not_hashed == 0
     assert res.corrupted == []
     assert res.missing == []
+
+
+def test_real_rclone_organize_batch_listing_apply_and_undo(
+    real_store: StoreFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = real_store.catalog
+    store = real_store.store
+    root = real_store.root
+    store_id = real_store.record.id
+    store_name = real_store.record.name
+
+    def seed(rel: str, data: bytes) -> int:
+        write(root, rel, data)
+        catalog.upsert_file(store_id, rel, len(data), 1_700_000_000.0)
+        catalog.commit()
+        row = catalog.db.execute(
+            "SELECT id FROM files WHERE store_id = ? AND rel_path = ?", (store_id, rel)
+        ).fetchone()
+        assert row is not None
+        return int(row["id"])
+
+    id_a = seed("chain/a.txt", b"from-a")
+    id_b = seed("chain/b.txt", b"from-b")
+    id_x = seed("swap/x.txt", b"from-x")
+    id_y = seed("swap/y.txt", b"from-y")
+
+    rows = [
+        {"action": "move", "file_id": id_a, "store": store_name, "src_path": "chain/a.txt", "dst_path": "chain/b.txt"},
+        {"action": "move", "file_id": id_b, "store": store_name, "src_path": "chain/b.txt", "dst_path": "chain/c.txt"},
+        {"action": "move", "file_id": id_x, "store": store_name, "src_path": "swap/x.txt", "dst_path": "swap/y.txt"},
+        {"action": "move", "file_id": id_y, "store": store_name, "src_path": "swap/y.txt", "dst_path": "swap/x.txt"},
+    ]
+
+    calls: list[list[str]] = []
+    # subprocess.run() delegates to subprocess.Popen(), so spying on Popen alone
+    # records every real rclone invocation (both run_rclone and _walk_lsjson) once.
+    prev_popen = subprocess.Popen
+
+    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+
+    res = apply_organize_plan(catalog, rows, prune=False)
+    assert res.run_id is not None
+    assert not res.failed
+    assert not res.skipped
+    assert not res.warnings
+    assert not (root / "chain/a.txt").exists()
+    assert (root / "chain/b.txt").read_bytes() == b"from-a"
+    assert (root / "chain/c.txt").read_bytes() == b"from-b"
+    assert (root / "swap/x.txt").read_bytes() == b"from-y"
+    assert (root / "swap/y.txt").read_bytes() == b"from-x"
+
+    assert len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+    assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == []
+    apply_moveto = [c for c in calls if c and c[0] == "moveto"]
+    assert len(apply_moveto) == 5
+    assert all("--ignore-existing" not in c for c in apply_moveto)
+
+    calls.clear()
+    undo = undo_organize_run(catalog, res.run_id, prune=False)
+    assert not undo.conflicts
+    assert not undo.failed
+    assert not undo.warnings
+    assert (root / "chain/a.txt").read_bytes() == b"from-a"
+    assert (root / "chain/b.txt").read_bytes() == b"from-b"
+    assert not (root / "chain/c.txt").exists()
+    assert (root / "swap/x.txt").read_bytes() == b"from-x"
+    assert (root / "swap/y.txt").read_bytes() == b"from-y"
+
+    assert len([c for c in calls if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]]) == 1
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+    assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == []
+    undo_moveto = [c for c in calls if c and c[0] == "moveto"]
+    assert len(undo_moveto) == 5
+    assert all("--ignore-existing" not in c for c in undo_moveto)
+
+    # Snapshot must be torn down after apply/undo so a newly written file is visible.
+    write(root, "after.txt", b"fresh")
+    assert store.exists("after.txt") is True

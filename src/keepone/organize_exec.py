@@ -16,6 +16,7 @@ from __future__ import annotations
 import posixpath
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any
@@ -29,7 +30,7 @@ from .organize import (
     TEMP_MARKER,
     derive_sidecar_dst,
 )
-from .stores.base import Store, UnsupportedOperation, is_protected_path
+from .stores.base import DuplicateCloudPathError, Store, UnsupportedOperation, is_protected_path
 
 ACTIONABLE_ACTIONS: frozenset[str] = frozenset({ACTION_MOVE, ACTION_REVIEW})
 
@@ -501,9 +502,9 @@ def _locate(store: Store, src: str, dst: str) -> str | None:
     A provider or network drive can report an error after the move went through.
     """
     try:
-        if store.exists(src):
+        if store.exists_live(src):
             return src
-        return dst if store.exists(dst) else None
+        return dst if store.exists_live(dst) else None
     except _MOVE_ERRORS:
         return None
 
@@ -525,7 +526,7 @@ def _move_back(
     catalog.set_journal_status(entry["id"], during)
     try:
         store.move(src, dst)
-    except (FileNotFoundError, FileExistsError):
+    except (FileNotFoundError, FileExistsError, DuplicateCloudPathError):
         catalog.set_journal_status(entry["id"], before)
         raise
     except _MOVE_ERRORS as exc:
@@ -768,6 +769,9 @@ class _StoreApply:
         )
         try:
             dst = self.store.move(step.src, step.dst)
+        except DuplicateCloudPathError as exc:
+            self._refuse(step, "failed", str(exc), entry_id)
+            return
         except (FileNotFoundError, FileExistsError) as exc:
             status, reason = _move_failure(self.store, step.dst, exc)
             self._refuse(step, status, reason, entry_id)
@@ -902,21 +906,31 @@ def apply_organize_plan(
     for store in stores.values():
         store.require_writable("move")
 
-    total_planned = sum(len(ms) for ms in by_store.values())
-    run_id = catalog.new_run("organize", note=f"{total_planned} planned")
-    result.run_id = run_id
-    if on_run is not None:
-        on_run(run_id)
-    for src, reason in initial_skipped:
-        catalog.journal(run_id, "move", src, "skipped", detail=reason)
+    works: dict[int, _StoreApply] = {}
+    with ExitStack() as stack:
+        for store in stores.values():
+            stack.enter_context(store.batch_listing())
 
-    for store_id, store in stores.items():
-        work = _StoreApply(
-            catalog, store, by_store[store_id], run_id, result, open_paths[store_id]
-        )
-        work.run()
-        if prune and work.vacated:
-            result.pruned_dirs += _prune(store, work.vacated, work.trees, result.warnings)
+        total_planned = sum(len(ms) for ms in by_store.values())
+        run_id = catalog.new_run("organize", note=f"{total_planned} planned")
+        result.run_id = run_id
+        if on_run is not None:
+            on_run(run_id)
+        for src, reason in initial_skipped:
+            catalog.journal(run_id, "move", src, "skipped", detail=reason)
+
+        for store_id, store in stores.items():
+            work = _StoreApply(
+                catalog, store, by_store[store_id], run_id, result, open_paths[store_id]
+            )
+            works[store_id] = work
+            work.run()
+
+    if prune:
+        for store_id, store in stores.items():
+            work = works[store_id]
+            if work.vacated:
+                result.pruned_dirs += _prune(store, work.vacated, work.trees, result.warnings)
     return result
 
 
@@ -933,8 +947,10 @@ class _UndoCheck:
         stores: Mapping[int, Store],
         groups: Mapping[int, Sequence[Any]],
         open_paths: Mapping[int, set[str]],
+        store_errors: Mapping[int, Exception] | None = None,
     ) -> None:
         self.open_paths = open_paths
+        self.store_errors = store_errors or {}
         self.catalog = catalog
         self.stores = stores
         self.groups = groups
@@ -962,13 +978,22 @@ class _UndoCheck:
         for file_id, entries in by_file.items():
             now_at, origin = entries[0]["dest_path"], entries[-1]["original_path"]
             file_row = self.catalog.file(file_id)
-            store = self.stores[file_row["store_id"]]
+            store_id = file_row["store_id"]
+            store = self.stores[store_id]
             problem: tuple[str, str] | None = None
             if file_row["rel_path"] != now_at:
                 problem = (
                     origin,
                     "file was moved again since this run; undo the later run first",
                 )
+            elif store_id in self.store_errors:
+                exc = self.store_errors[store_id]
+                if isinstance(exc, FileNotFoundError):
+                    problem = (origin, f"{store.name} is not connected")
+                else:
+                    self.failed.append((self.groups[group_id][0]["dest_path"], str(exc)))
+                    self._block(group_id)
+                    return
             elif not store.is_available():
                 problem = (origin, f"{store.name} is not connected")
             elif any(
@@ -1053,60 +1078,68 @@ def undo_organize_run(
         if store_id not in stores:
             stores[store_id] = catalog.open_store_by_id(store_id)
     open_paths = _open_paths(catalog)
-    check = _UndoCheck(catalog, stores, groups, open_paths)
-    result.conflicts.extend(check.conflicts)
-    result.failed.extend(check.failed)
-
+    store_errors: dict[int, Exception] = {}
     trees = {sid: _GitTrees(store, result.warnings) for sid, store in stores.items()}
     vacated: dict[int, list[tuple[str, str]]] = defaultdict(list)
     restored: dict[int, tuple[str, str]] = {}  # journal id -> (from, to)
     group_done: dict[int, list[Any]] = defaultdict(list)
-    blocked = set(check.blocked)
 
-    for entry in entries:
-        group_id = group_of(entry)
-        if group_id in blocked:
-            continue
-        original_path, dest_path = entry["original_path"], entry["dest_path"]
-        store_id = catalog.file(entry["file_id"])["store_id"]
-        store = stores[store_id]
-        try:
-            if original_path.casefold() in open_paths[store_id]:
-                raise RuntimeError(_WAITS_FOR_UNKNOWN)
-            _move_back(catalog, store, entry)
-        except _MOVE_ERRORS as exc:
-            blocked.add(group_id)
-            if isinstance(exc, FileNotFoundError):
-                result.conflicts.append((dest_path, f"moved file not found at {dest_path}"))
-            elif isinstance(exc, FileExistsError):
-                result.conflicts.append((original_path, _ORIGIN_TAKEN))
-            else:
-                result.failed.append((dest_path, str(exc)))
-            if isinstance(exc, _OutcomeUnknown):
-                open_paths[store_id] |= {original_path.casefold(), dest_path.casefold()}
+    with ExitStack() as stack:
+        for store_id, store in stores.items():
+            try:
+                stack.enter_context(store.batch_listing())
+            except _MOVE_ERRORS as exc:
+                store_errors[store_id] = exc
+
+        check = _UndoCheck(catalog, stores, groups, open_paths, store_errors)
+        result.conflicts.extend(check.conflicts)
+        result.failed.extend(check.failed)
+        blocked = set(check.blocked)
+
+        for entry in entries:
+            group_id = group_of(entry)
+            if group_id in blocked:
                 continue
-            for done in reversed(group_done[group_id]):  # keep the group together
-                try:
-                    if done["dest_path"].casefold() in open_paths[store_id]:
-                        raise RuntimeError(_WAITS_FOR_UNKNOWN)
-                    _move_back(catalog, store, done, redo=True)
-                except _MOVE_ERRORS as err:
-                    if isinstance(err, _OutcomeUnknown):
-                        restored.pop(done["id"])
-                        open_paths[store_id] |= {
-                            done["original_path"].casefold(), done["dest_path"].casefold()
-                        }
-                    result.warnings.append(
-                        f"{done['original_path']} is separated from {dest_path}: {err}"
-                    )
-                    break
-                restored.pop(done["id"])
-                vacated[store_id].append((done["original_path"], done["dest_path"]))
-            continue
-        group_done[group_id].append(entry)
-        restored[entry["id"]] = (dest_path, original_path)
-        vacated[store_id].append((dest_path, original_path))
-        trees[store_id].follow(dest_path, original_path)
+            original_path, dest_path = entry["original_path"], entry["dest_path"]
+            store_id = catalog.file(entry["file_id"])["store_id"]
+            store = stores[store_id]
+            try:
+                if original_path.casefold() in open_paths[store_id]:
+                    raise RuntimeError(_WAITS_FOR_UNKNOWN)
+                _move_back(catalog, store, entry)
+            except _MOVE_ERRORS as exc:
+                blocked.add(group_id)
+                if isinstance(exc, FileNotFoundError):
+                    result.conflicts.append((dest_path, f"moved file not found at {dest_path}"))
+                elif isinstance(exc, FileExistsError):
+                    result.conflicts.append((original_path, _ORIGIN_TAKEN))
+                else:
+                    result.failed.append((dest_path, str(exc)))
+                if isinstance(exc, _OutcomeUnknown):
+                    open_paths[store_id] |= {original_path.casefold(), dest_path.casefold()}
+                    continue
+                for done in reversed(group_done[group_id]):  # keep the group together
+                    try:
+                        if done["dest_path"].casefold() in open_paths[store_id]:
+                            raise RuntimeError(_WAITS_FOR_UNKNOWN)
+                        _move_back(catalog, store, done, redo=True)
+                    except _MOVE_ERRORS as err:
+                        if isinstance(err, _OutcomeUnknown):
+                            restored.pop(done["id"])
+                            open_paths[store_id] |= {
+                                done["original_path"].casefold(), done["dest_path"].casefold()
+                            }
+                        result.warnings.append(
+                            f"{done['original_path']} is separated from {dest_path}: {err}"
+                        )
+                        break
+                    restored.pop(done["id"])
+                    vacated[store_id].append((done["original_path"], done["dest_path"]))
+                continue
+            group_done[group_id].append(entry)
+            restored[entry["id"]] = (dest_path, original_path)
+            vacated[store_id].append((dest_path, original_path))
+            trees[store_id].follow(dest_path, original_path)
 
     result.restored.extend(restored.values())
     if prune:

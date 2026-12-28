@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -52,6 +53,10 @@ def prune_candidates(vacated: Iterable[str]) -> list[str]:
 
 class UnsupportedOperation(Exception):
     """Raised when a store implementation does not support a requested operation."""
+
+
+class DuplicateCloudPathError(RuntimeError):
+    """Raised when a cloud move touches an ambiguous duplicate path."""
 
 
 @dataclass(frozen=True)
@@ -144,11 +149,19 @@ class Store(ABC):
     @abstractmethod
     def free_bytes(self) -> int | None: ...
 
+    def batch_listing(self) -> AbstractContextManager[None]:
+        """Optionally preload a run-scoped snapshot of entries for batch operations."""
+        return nullcontext()
+
     def exists(self, rel_path: str) -> bool:
         """Whether a file-system entry (or cloud object) exists at ``rel_path`` right now."""
         raise UnsupportedOperation(
             f"store {self.name!r} ({self.provider}) does not support existence checks"
         )
+
+    def exists_live(self, rel_path: str) -> bool:
+        """Whether an entry exists at ``rel_path`` right now, bypassing any snapshot."""
+        return self.exists(rel_path)
 
     def holds(self, rel_path: str, sha256: str) -> bool:
         """Whether ``rel_path`` holds this content right now, read or listed afresh."""

@@ -7,6 +7,7 @@ import posixpath
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from ..cloud import (
 )
 from ..quickxor import normalize_quickxor
 from .base import (
+    DuplicateCloudPathError,
     Store,
     StoreCapabilities,
     StoreEntry,
@@ -55,11 +57,77 @@ def _is_missing_error(returncode: int, stderr: str | None) -> bool:
     return "not found" in lower or "doesn't exist" in lower or "no such file" in lower
 
 
+class _BatchSnapshot:
+    """Run-scoped recursive listing snapshot for a cloud Store."""
+
+    def __init__(self, *, case_sensitive: bool = True) -> None:
+        self._case_sensitive = case_sensitive
+        self._files: set[str] = set()
+        self._dirs: set[str] = set()
+        self._duplicates: set[str] = set()
+        self._uncertain: set[str] = set()
+
+    def _key(self, rel: str) -> str:
+        return rel if self._case_sensitive else rel.casefold()
+
+    def _add_dir_and_ancestors(self, rel_dir: str) -> None:
+        for ancestor in ancestors(rel_dir):
+            self._dirs.add(self._key(ancestor))
+
+    def add_entry(self, entry: dict) -> None:
+        rel = (entry.get("Path") or entry.get("Name") or "").strip("/")
+        if not rel:
+            return
+        if entry.get("IsDir"):
+            self._add_dir_and_ancestors(rel)
+            return
+        key = self._key(rel)
+        if key in self._duplicates:
+            return
+        if key in self._files:
+            self._files.discard(key)
+            self._duplicates.add(key)
+        else:
+            self._files.add(key)
+        if "/" in rel:
+            self._add_dir_and_ancestors(posixpath.dirname(rel))
+
+    def is_uncertain(self, rel: str) -> bool:
+        return self._key(rel) in self._uncertain
+
+    def is_duplicate(self, rel: str) -> bool:
+        return self._key(rel) in self._duplicates
+
+    def has_file(self, rel: str) -> bool:
+        return self._key(rel) in self._files
+
+    def has_dir(self, rel: str) -> bool:
+        return self._key(rel) in self._dirs
+
+    def exists(self, rel: str) -> bool:
+        key = self._key(rel)
+        return key in self._files or key in self._dirs or key in self._duplicates
+
+    def remove_file(self, rel: str) -> None:
+        self._files.discard(self._key(rel))
+
+    def record_move(self, src_norm: str, dst_norm: str) -> None:
+        self.remove_file(src_norm)
+        self._files.add(self._key(dst_norm))
+        if "/" in dst_norm:
+            self._add_dir_and_ancestors(posixpath.dirname(dst_norm))
+
+    def mark_uncertain(self, *paths: str) -> None:
+        for p in paths:
+            self._uncertain.add(self._key(p))
+
+
 class RcloneCloudStore(Store):
     HASH_ALGORITHMS: tuple[str, ...] = ()
     DAILY_UPLOAD_LIMIT_BYTES: int | None = None
     SUPPORTS_EMPTY_DIRS: bool = True
     SUPPORTS_UNHASHABLE_DOCS: bool = False
+    CASE_SENSITIVE: bool = True
 
     def __init__(
         self,
@@ -72,6 +140,7 @@ class RcloneCloudStore(Store):
     ) -> None:
         super().__init__(id=id, name=name, provider=provider, root=root, priority=priority)
         self._duplicate_paths: frozenset[str] = frozenset()
+        self._snapshot: _BatchSnapshot | None = None
 
     @property
     def duplicate_paths(self) -> frozenset[str]:
@@ -94,6 +163,8 @@ class RcloneCloudStore(Store):
         )
 
     def is_available(self) -> bool:
+        if self._snapshot is not None:
+            return True
         if not rclone_available():
             return False
         proc = run_rclone(
@@ -244,7 +315,9 @@ class RcloneCloudStore(Store):
         """Asks the provider again; ``False`` when it reports no SHA-256 or cannot be reached."""
         try:
             rel_norm = self._validate_rel_path(rel_path)
-            if rel_norm in self._duplicate_paths:
+            if rel_norm in self._duplicate_paths or (
+                self._snapshot is not None and self._snapshot.is_duplicate(rel_norm)
+            ):
                 return False
             entry = self._stat_path(rel_norm, "--hash")
         except (OSError, RuntimeError, ValueError):
@@ -277,14 +350,99 @@ class RcloneCloudStore(Store):
             raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
         return parse_lsjson_stat(proc.stdout)
 
-    def exists(self, rel_path: str) -> bool:
+    @contextmanager
+    def batch_listing(self) -> Iterator[None]:
+        if self._snapshot is not None:
+            yield
+            return
+        snapshot = self._load_batch_snapshot()
+        self._snapshot = snapshot
+        try:
+            yield
+        finally:
+            self._snapshot = None
+
+    def _load_batch_snapshot(self) -> _BatchSnapshot:
+        if not rclone_available():
+            raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
+        cmd = ["rclone", "lsjson", "-R", "--no-mimetype", "--no-modtime", self.root]
+        snapshot = _BatchSnapshot(case_sensitive=self.CASE_SENSITIVE)
+        self._walk_lsjson(
+            cmd,
+            snapshot.add_entry,
+            not_found_error=f"{self.root} is not available",
+        )
+        return snapshot
+
+    def exists_live(self, rel_path: str) -> bool:
         return self._entry_exists(self._validate_rel_path(rel_path))
+
+    def exists(self, rel_path: str) -> bool:
+        rel_norm = self._validate_rel_path(rel_path)
+        if self._snapshot is not None and not self._snapshot.is_uncertain(rel_norm):
+            return self._snapshot.exists(rel_norm)
+        return self._entry_exists(rel_norm)
+
+    def _move_with_snapshot(
+        self,
+        snap: _BatchSnapshot,
+        src_rel: str,
+        dst_rel: str,
+        src_norm: str,
+        dst_norm: str,
+    ) -> str:
+        if snap.is_uncertain(src_norm):
+            src_entry = self._stat_path(src_norm)
+            if src_entry is None or src_entry.get("IsDir"):
+                raise FileNotFoundError(f"source file not found: {src_rel}")
+        elif snap.is_duplicate(src_norm):
+            raise DuplicateCloudPathError(duplicate_path_message(src_norm))
+        elif not snap.has_file(src_norm) or snap.has_dir(src_norm):
+            raise FileNotFoundError(f"source file not found: {src_rel}")
+
+        is_case_only_rename = (
+            not self.CASE_SENSITIVE
+            and src_norm != dst_norm
+            and src_norm.casefold() == dst_norm.casefold()
+        )
+        if snap.is_uncertain(dst_norm):
+            if self._stat_path(dst_norm) is not None:
+                raise FileExistsError(f"destination already exists: {dst_rel}")
+        elif snap.is_duplicate(dst_norm):
+            raise DuplicateCloudPathError(duplicate_path_message(dst_norm))
+        elif snap.has_dir(dst_norm) or (
+            snap.has_file(dst_norm) and not is_case_only_rename
+        ):
+            raise FileExistsError(f"destination already exists: {dst_rel}")
+
+        try:
+            proc = run_rclone(
+                ["moveto", remote_join(self.root, src_norm), remote_join(self.root, dst_norm)],
+                capture=True,
+                check=False,
+            )
+        except (RuntimeError, OSError):
+            snap.mark_uncertain(src_norm, dst_norm)
+            raise
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip()[-2000:]
+            if _is_missing_error(proc.returncode, detail):
+                snap.remove_file(src_norm)
+                raise FileNotFoundError(f"source file not found: {src_rel}")
+            snap.mark_uncertain(src_norm, dst_norm)
+            raise RuntimeError(f"rclone moveto failed ({proc.returncode}): {detail}")
+        snap.record_move(src_norm, dst_norm)
+        return dst_norm
 
     def move(self, src_rel: str, dst_rel: str) -> str:
         # No separate availability check: it would cost one more rclone call per file,
         # and the source check below already fails when the remote is unreachable.
         src_norm = self._validate_rel_path(src_rel)
         dst_norm = self._validate_rel_path(dst_rel)
+        snap = self._snapshot
+        if snap is not None:
+            return self._move_with_snapshot(snap, src_rel, dst_rel, src_norm, dst_norm)
+
         src_entry = self._stat_path(src_norm)
         if src_entry is None or src_entry.get("IsDir"):
             raise FileNotFoundError(f"source file not found: {src_rel}")
@@ -326,6 +484,36 @@ class RcloneCloudStore(Store):
             raise RuntimeError(f"rclone cat failed ({proc.returncode}): {detail}")
         return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
 
+    def _walk_lsjson(
+        self,
+        cmd: list[str],
+        on_entry: Callable[[dict], None],
+        *,
+        allow_missing: bool = False,
+        not_found_error: str | None = None,
+    ) -> bool:
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8"
+            )
+            assert proc.stdout is not None
+            try:
+                for entry in iter_lsjson(proc.stdout):
+                    on_entry(entry)
+            finally:
+                proc.stdout.close()
+                proc.wait()
+            if proc.returncode != 0:
+                errf.seek(0)
+                detail = errf.read().strip()[-2000:]
+                if _is_missing_error(proc.returncode, detail):
+                    if allow_missing:
+                        return False
+                    if not_found_error is not None:
+                        raise FileNotFoundError(not_found_error)
+                raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
+        return True
+
     def _scan_remote_tree(
         self, rel_norm: str, *, allow_missing: bool = False
     ) -> tuple[set[str], set[str], bool] | None:
@@ -339,31 +527,21 @@ class RcloneCloudStore(Store):
         all_dirs: set[str] = set()
         file_ancestors: set[str] = set()
         has_files = False
-        with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8"
-            )
-            assert proc.stdout is not None
-            try:
-                for e in iter_lsjson(proc.stdout):
-                    rel = (e.get("Path") or e.get("Name") or "").strip("/")
-                    if not rel:
-                        continue
-                    if e.get("IsDir"):
-                        all_dirs.add(rel)
-                    else:
-                        has_files = True
-                        if "/" in rel:
-                            file_ancestors.update(ancestors(posixpath.dirname(rel)))
-            finally:
-                proc.stdout.close()
-                proc.wait()
-            if proc.returncode != 0:
-                errf.seek(0)
-                detail = errf.read().strip()[-2000:]
-                if allow_missing and _is_missing_error(proc.returncode, detail):
-                    return None
-                raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
+
+        def _collect(e: dict) -> None:
+            nonlocal has_files
+            rel = (e.get("Path") or e.get("Name") or "").strip("/")
+            if not rel:
+                return
+            if e.get("IsDir"):
+                all_dirs.add(rel)
+            else:
+                has_files = True
+                if "/" in rel:
+                    file_ancestors.update(ancestors(posixpath.dirname(rel)))
+
+        if not self._walk_lsjson(cmd, _collect, allow_missing=allow_missing):
+            return None
         return all_dirs, file_ancestors, has_files
 
     def carry_empty_dirs(
@@ -520,6 +698,7 @@ class GoogleDriveStore(RcloneCloudStore):
 
 class OneDriveStore(RcloneCloudStore):
     HASH_ALGORITHMS = ("quickxor",)
+    CASE_SENSITIVE = False
 
 
 class GenericRcloneStore(RcloneCloudStore):

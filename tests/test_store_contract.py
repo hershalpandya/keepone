@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import lsjson, write
@@ -40,6 +43,7 @@ from keepone.stores import (
     registered_providers,
 )
 from keepone.stores import registry as store_registry
+from keepone.stores.base import DuplicateCloudPathError
 from keepone.stores.cloud import (
     GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES,
     EmptyDirError,
@@ -1050,3 +1054,279 @@ def test_cloud_prune_empty_dirs_missing_child_does_not_block_parent(
     assert removed == 1
     assert not (root / "parent").exists()
     assert (root / "busy/child.txt").read_bytes() == b"keep"
+
+
+def _record_rclone_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Wrap subprocess.run and subprocess.Popen after fake_rclone initializes."""
+    calls: list[list[str]] = []
+    prev_run = subprocess.run
+    prev_popen = subprocess.Popen
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_run(args, *pos, **kw)
+
+    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    return calls
+
+
+class _StaticLsjsonPopen:
+    def __init__(self, payload: str, returncode: int = 0) -> None:
+        self.returncode = returncode
+        self.stdout = io.StringIO(payload)
+        self.stderr = io.StringIO("")
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def wait(self) -> int:
+        return self.returncode
+
+
+def test_cloud_batch_listing_duplicate_path_behavior_and_no_leak(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    dup_data = b"dup bytes"
+    sha_dup = hashlib.sha256(dup_data).hexdigest()
+    write(root, "dup.txt", dup_data)
+    write(root, "ok.txt", b"ok bytes")
+    (root / ".fake-rclone-duplicates").write_text("dup.txt\n")
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    calls = _record_rclone_calls(fake_rclone)
+
+    with store.batch_listing():
+        assert store.exists("dup.txt") is True
+        assert store.holds("dup.txt", sha_dup) is False
+        with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+            store.move("dup.txt", "out.txt")
+        with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+            store.move("ok.txt", "dup.txt")
+        assert [c for c in calls if c and c[0] == "moveto"] == []
+        assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+
+    # No stale snapshot duplicate state leaks after exiting batch_listing().
+    assert store.duplicate_paths == frozenset()
+
+
+def test_cloud_batch_listing_case_sensitivity_onedrive_vs_gdrive(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    # OneDriveStore: case-insensitive destination collision and case-only rename.
+    od_root = tmp_path / "onedrive"
+    write(od_root, "a.txt", b"from-a")
+    write(od_root, "b.txt", b"from-b")
+    write(od_root, "Photos/A.jpg", b"photo")
+    write(od_root, "other.jpg", b"other")
+    od_store = OneDriveStore(id=1, name="od", provider="onedrive", root=str(od_root))
+    calls = _record_rclone_calls(fake_rclone)
+
+    with od_store.batch_listing():
+        with pytest.raises(FileExistsError):
+            od_store.move("a.txt", "B.txt")
+        assert [c for c in calls if c and c[0] == "moveto"] == []
+
+        # Case-only rename succeeds without self-collision and updates snapshot cleanly.
+        assert od_store.move("Photos/A.jpg", "Photos/a.jpg") == "Photos/a.jpg"
+        assert od_store.exists("Photos/a.jpg") is True
+        assert od_store.exists("Photos/A.jpg") is True
+        calls.clear()
+        with pytest.raises(FileExistsError):
+            od_store.move("other.jpg", "Photos/A.JPG")
+        assert [c for c in calls if c and c[0] == "moveto"] == []
+
+    # Synthetic lsjson -R with dup.txt and DUP.txt (works identically on macOS and Linux).
+    dup_listing = lsjson(
+        [
+            {"Path": "dup.txt", "Name": "dup.txt", "Size": 3, "IsDir": False},
+            {"Path": "DUP.txt", "Name": "DUP.txt", "Size": 3, "IsDir": False},
+            {"Path": "a.txt", "Name": "a.txt", "Size": 3, "IsDir": False},
+            {"Path": "b.txt", "Name": "b.txt", "Size": 3, "IsDir": False},
+        ]
+    )
+    moveto_calls: list[list[str]] = []
+
+    def fake_popen_dup(args: Any, *pos: Any, **kw: Any) -> Any:
+        del pos, kw
+        assert args[0] == "rclone" and "lsjson" in args and "-R" in args
+        return _StaticLsjsonPopen(dup_listing)
+
+    def fake_run_moveto(args: Any, *pos: Any, **kw: Any) -> Any:
+        del pos, kw
+        moveto_calls.append([str(a) for a in args[1:]])
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    fake_rclone.setattr(subprocess, "Popen", fake_popen_dup)
+    fake_rclone.setattr(subprocess, "run", fake_run_moveto)
+
+    with od_store.batch_listing():
+        with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+            od_store.move("dup.txt", "out1.txt")
+        with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+            od_store.move("DUP.txt", "out2.txt")
+        assert moveto_calls == []
+
+    # GoogleDriveStore: case-sensitive so a.txt -> B.txt and dup.txt / DUP.txt both succeed.
+    gd_store = GoogleDriveStore(id=2, name="gd", provider="gdrive", root=str(tmp_path / "gdrive"))
+    with gd_store.batch_listing():
+        assert gd_store.move("a.txt", "B.txt") == "B.txt"
+        assert gd_store.move("dup.txt", "out1.txt") == "out1.txt"
+        assert gd_store.move("DUP.txt", "out2.txt") == "out2.txt"
+    assert len([c for c in moveto_calls if c and c[0] == "moveto"]) == 3
+
+
+def test_cloud_batch_listing_preflight_refusals_and_conservative_dirs(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "dir/a.txt", b"only")
+    write(root, "taken.txt", b"taken")
+    (root / "empty_dir").mkdir()
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    calls = _record_rclone_calls(fake_rclone)
+
+    with store.batch_listing():
+        with pytest.raises(FileNotFoundError):
+            store.move("missing.txt", "out.txt")
+        with pytest.raises(FileNotFoundError):
+            store.move("dir", "out_dir")
+        with pytest.raises(FileExistsError):
+            store.move("dir/a.txt", "taken.txt")
+        with pytest.raises(FileExistsError):
+            store.move("dir/a.txt", "empty_dir")
+        assert [c for c in calls if c and c[0] == "moveto"] == []
+
+        # Move the only file out of dir/ -> other/b.txt.
+        assert store.move("dir/a.txt", "other/b.txt") == "other/b.txt"
+        calls.clear()
+        # dir stays conservatively in dirs, and other was added to dirs.
+        with pytest.raises(FileExistsError):
+            store.move("taken.txt", "dir")
+        with pytest.raises(FileExistsError):
+            store.move("taken.txt", "other")
+        assert [c for c in calls if c and c[0] == "moveto"] == []
+
+
+@pytest.mark.parametrize(
+    ("rc", "stderr"),
+    [
+        (1, "no such file or directory"),
+        (3, "directory not found"),
+        (4, "object not found"),
+    ],
+)
+def test_cloud_batch_listing_moveto_missing_error_codes(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch, rc: int, stderr: str
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "gone.txt", b"data")
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+
+    prev_run = subprocess.run
+    stat_calls: list[list[str]] = []
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            argv = [str(a) for a in args[1:]]
+            if argv and argv[0] == "lsjson" and "--stat" in argv:
+                stat_calls.append(argv)
+            if argv and argv[0] == "moveto":
+                return subprocess.CompletedProcess(args, rc, "", stderr)
+        return prev_run(args, *pos, **kw)
+
+    fake_rclone.setattr(subprocess, "run", spy_run)
+
+    with store.batch_listing():
+        with pytest.raises(FileNotFoundError):
+            store.move("gone.txt", "dst.txt")
+        assert stat_calls == []
+        assert store.exists("gone.txt") is False
+        assert stat_calls == []
+
+
+@pytest.mark.parametrize("mode", ["rc7", "runtime_error"])
+def test_cloud_batch_listing_unknown_move_outcome_evicts_to_uncertain(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch, mode: str
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "src.txt", b"data")
+    write(root, "other.txt", b"other")
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+
+    prev_run = subprocess.run
+    stat_calls: list[list[str]] = []
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            argv = [str(a) for a in args[1:]]
+            if argv and argv[0] == "lsjson" and "--stat" in argv:
+                stat_calls.append(argv)
+            if argv and argv[0] == "moveto":
+                if mode == "rc7":
+                    return subprocess.CompletedProcess(args, 7, "", "connection reset")
+                raise RuntimeError("connection reset")
+        return prev_run(args, *pos, **kw)
+
+    fake_rclone.setattr(subprocess, "run", spy_run)
+
+    with store.batch_listing():
+        with pytest.raises(RuntimeError, match="connection reset"):
+            store.move("src.txt", "dst.txt")
+        # Zero post-moveto --stat probes inside move().
+        assert stat_calls == []
+
+        # Unrelated path still answers from snapshot with 0 probes.
+        assert store.exists("other.txt") is True
+        assert stat_calls == []
+
+        # Both src and dst were evicted to uncertain and now probe live.
+        assert store.exists("src.txt") is True
+        assert len(stat_calls) == 1
+        assert store.exists("dst.txt") is False
+        assert len(stat_calls) == 2
+
+        # A subsequent move touching src probes live before attempting moveto.
+        with pytest.raises(RuntimeError, match="connection reset"):
+            store.move("src.txt", "dst2.txt")
+        assert len(stat_calls) >= 3
+
+
+def test_cloud_batch_listing_exception_teardown_and_nested_reentrancy(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "a.txt", b"alpha")
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    calls = _record_rclone_calls(fake_rclone)
+
+    # Nested batch_listing() issues only 1 lsjson -R and stays active until outer exit.
+    with store.batch_listing():
+        with store.batch_listing():
+            assert store.exists("a.txt") is True
+        assert store.exists("a.txt") is True
+        assert store.is_available() is True
+        assert len([c for c in calls if c[:2] == ["lsjson", "-R"]]) == 1
+        assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+        assert [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c] == []
+
+    # Exception inside batch_listing() tears down snapshot state cleanly.
+    calls.clear()
+    with pytest.raises(ValueError, match="boom"), store.batch_listing():
+        raise ValueError("boom")
+
+    calls.clear()
+    assert store.exists("a.txt") is True
+    assert store.is_available() is True
+    assert any(c and c[0] == "lsjson" and "--stat" in c for c in calls)
+    assert any(c and c[0] == "lsjson" and "--max-depth" in c for c in calls)
+    with pytest.raises(FileNotFoundError):
+        store.move("missing.txt", "out.txt")

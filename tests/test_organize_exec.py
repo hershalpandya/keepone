@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import write
@@ -944,3 +947,330 @@ def test_sidecar_waits_for_chained_parent_and_skips_when_parent_blocked(
     assert (root / "a/IMG_1.jpg").read_bytes() == b"parent-jpg"
     assert (root / "a/IMG_1.jpg.xmp").read_bytes() == b"sidecar-xmp"
     assert not (root / "b/IMG_1.jpg.xmp").exists()
+
+
+def _record_rclone_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Wrap subprocess.run and subprocess.Popen after fake_rclone initializes."""
+    calls: list[list[str]] = []
+    prev_run = subprocess.run
+    prev_popen = subprocess.Popen
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_run(args, *pos, **kw)
+
+    def spy_popen(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            calls.append([str(a) for a in args[1:]])
+        return prev_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    return calls
+
+
+def _assert_batch_call_counts(calls: list[list[str]], *, expected_moveto: int) -> None:
+    lsjson_recursive = [
+        c
+        for c in calls
+        if c[:4] == ["lsjson", "-R", "--no-mimetype", "--no-modtime"]
+    ]
+    lsjson_stat = [c for c in calls if c and c[0] == "lsjson" and "--stat" in c]
+    lsjson_maxdepth = [c for c in calls if c and c[0] == "lsjson" and "--max-depth" in c]
+    moveto = [c for c in calls if c and c[0] == "moveto"]
+
+    assert len(lsjson_recursive) == 1
+    assert lsjson_stat == []
+    assert lsjson_maxdepth == []
+    assert len(moveto) == expected_moveto
+    assert all("--ignore-existing" not in c for c in moveto)
+
+
+def test_cloud_organize_batch_listing_call_counts_and_dry_run(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "gd-batch"
+    root.mkdir()
+    store = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+
+    id_a = _seed_file(catalog, store.id, root, "chain/a.txt", b"from-a")
+    id_b = _seed_file(catalog, store.id, root, "chain/b.txt", b"from-b")
+    id_x = _seed_file(catalog, store.id, root, "swap/x.txt", b"from-x")
+    id_y = _seed_file(catalog, store.id, root, "swap/y.txt", b"from-y")
+
+    rows = [
+        _plan_row("move", id_a, "gd", "chain/a.txt", "chain/b.txt"),
+        _plan_row("move", id_b, "gd", "chain/b.txt", "chain/c.txt"),
+        _plan_row("move", id_x, "gd", "swap/x.txt", "swap/y.txt"),
+        _plan_row("move", id_y, "gd", "swap/y.txt", "swap/x.txt"),
+    ]
+
+    calls = _record_rclone_calls(fake_rclone)
+
+    dry = apply_organize_plan(catalog, rows, dry_run=True)
+    assert dry.dry_run is True
+    assert not dry.failed
+    assert not dry.skipped
+    assert not [c for c in calls if c and c[0] == "lsjson" and "-R" in c]
+
+    calls.clear()
+    res = apply_organize_plan(catalog, rows, prune=False)
+    assert res.run_id is not None
+    assert not res.failed
+    assert not res.skipped
+    assert not res.warnings
+    assert not (root / "chain/a.txt").exists()
+    assert (root / "chain/b.txt").read_bytes() == b"from-a"
+    assert (root / "chain/c.txt").read_bytes() == b"from-b"
+    assert (root / "swap/x.txt").read_bytes() == b"from-y"
+    assert (root / "swap/y.txt").read_bytes() == b"from-x"
+    # 2 chain steps + 3 swap steps via temp sibling
+    _assert_batch_call_counts(calls, expected_moveto=5)
+
+    calls.clear()
+    undo = undo_organize_run(catalog, res.run_id, prune=False)
+    assert not undo.conflicts
+    assert not undo.failed
+    assert not undo.warnings
+    assert (root / "chain/a.txt").read_bytes() == b"from-a"
+    assert (root / "chain/b.txt").read_bytes() == b"from-b"
+    assert not (root / "chain/c.txt").exists()
+    assert (root / "swap/x.txt").read_bytes() == b"from-x"
+    assert (root / "swap/y.txt").read_bytes() == b"from-y"
+    _assert_batch_call_counts(calls, expected_moveto=5)
+
+
+def test_cloud_organize_duplicate_path_refused_without_locate_probes(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "gd-dup"
+    root.mkdir()
+    store = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+
+    id_dup = _seed_file(catalog, store.id, root, "dup.txt", b"dup-data")
+    id_ok = _seed_file(catalog, store.id, root, "ok.txt", b"ok-data")
+    dup_marker = root / ".fake-rclone-duplicates"
+    dup_marker.write_text("dup.txt\n")
+
+    calls = _record_rclone_calls(fake_rclone)
+    res = apply_organize_plan(
+        catalog,
+        [
+            _plan_row("move", id_dup, "gd", "dup.txt", "out/dup.txt"),
+            _plan_row("move", id_ok, "gd", "ok.txt", "out/ok.txt"),
+        ],
+        prune=False,
+    )
+    assert res.run_id is not None
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == "dup.txt"
+    assert "rclone dedupe" in res.failed[0][1]
+    assert (root / "dup.txt").read_bytes() == b"dup-data"
+    assert (root / "out/ok.txt").read_bytes() == b"ok-data"
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+
+    # Now mark the moved ok.txt path as a duplicate before undo.
+    dup_marker.write_text("out/ok.txt\n")
+    calls.clear()
+    undo = undo_organize_run(catalog, res.run_id, prune=False)
+    assert len(undo.failed) == 1
+    assert undo.failed[0][0] == "out/ok.txt"
+    assert "rclone dedupe" in undo.failed[0][1]
+    assert (root / "out/ok.txt").read_bytes() == b"ok-data"
+    assert [c for c in calls if c and c[0] == "lsjson" and "--stat" in c] == []
+
+
+def test_cloud_organize_locate_bypasses_snapshot_after_ambiguous_moveto_error(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "gd-locate"
+    root.mkdir()
+    store = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+    id_file = _seed_file(catalog, store.id, root, "src.txt", b"payload")
+
+    prev_run = subprocess.run
+    stat_calls: list[list[str]] = []
+    fail_next_moveto = False
+
+    def spy_run(args: Any, *pos: Any, **kw: Any) -> Any:
+        nonlocal fail_next_moveto
+        if isinstance(args, (list, tuple)) and args and args[0] == "rclone":
+            argv = [str(a) for a in args[1:]]
+            if argv and argv[0] == "lsjson" and "--stat" in argv:
+                stat_calls.append(argv)
+            if fail_next_moveto and argv and argv[0] == "moveto":
+                fail_next_moveto = False
+                # Perform the real move first, then report a transient error.
+                real_res = prev_run(args, *pos, **kw)
+                assert real_res.returncode == 0
+                return subprocess.CompletedProcess(args, 7, "", "connection reset")
+        return prev_run(args, *pos, **kw)
+
+    fake_rclone.setattr(subprocess, "run", spy_run)
+
+    fail_next_moveto = True
+    res = apply_organize_plan(
+        catalog,
+        [_plan_row("move", id_file, "gd", "src.txt", "dst.txt")],
+        prune=False,
+    )
+    assert res.run_id is not None
+    assert not res.failed
+    assert res.moved == [("src.txt", "dst.txt")]
+    assert not (root / "src.txt").exists()
+    assert (root / "dst.txt").read_bytes() == b"payload"
+    assert catalog.file(id_file)["rel_path"] == "dst.txt"
+    assert len(stat_calls) >= 1
+
+    stat_calls.clear()
+    fail_next_moveto = True
+    undo = undo_organize_run(catalog, res.run_id, prune=False)
+    assert not undo.conflicts
+    assert not undo.failed
+    assert undo.restored == [("dst.txt", "src.txt")]
+    assert (root / "src.txt").read_bytes() == b"payload"
+    assert not (root / "dst.txt").exists()
+    assert catalog.file(id_file)["rel_path"] == "src.txt"
+    assert len(stat_calls) >= 1
+
+
+def test_cloud_organize_apply_two_stores_second_batch_listing_fails(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root1 = tmp_path / "gd1"
+    root2 = tmp_path / "gd2"
+    root1.mkdir()
+    root2.mkdir()
+    s1 = catalog.add_store("gd1", str(root1), provider="gdrive", priority=100)
+    s2 = catalog.add_store("gd2", str(root2), provider="gdrive", priority=90)
+
+    id1 = _seed_file(catalog, s1.id, root1, "a.txt", b"one")
+    id2 = _seed_file(catalog, s2.id, root2, "b.txt", b"two")
+    shutil.rmtree(root2)
+
+    opened: dict[int, Any] = {}
+    orig_open = catalog.open_store_by_id
+
+    def capture_open(store_id: int) -> Any:
+        st = orig_open(store_id)
+        opened[store_id] = st
+        return st
+
+    fake_rclone.setattr(catalog, "open_store_by_id", capture_open)
+
+    with pytest.raises(FileNotFoundError):
+        apply_organize_plan(
+            catalog,
+            [
+                _plan_row("move", id1, "gd1", "a.txt", "moved/a.txt"),
+                _plan_row("move", id2, "gd2", "b.txt", "moved/b.txt"),
+            ],
+            prune=False,
+        )
+
+    assert (root1 / "a.txt").read_bytes() == b"one"
+    assert not (root1 / "moved/a.txt").exists()
+    run_count = catalog.db.execute(
+        "SELECT COUNT(*) FROM runs WHERE kind = 'organize'"
+    ).fetchone()[0]
+    assert run_count == 0
+
+    # Store 1's snapshot must be torn down so subsequent exists() probes live.
+    store1 = opened[s1.id]
+    calls = _record_rclone_calls(fake_rclone)
+    write(root1, "after.txt", b"new")
+    assert store1.exists("after.txt") is True
+    assert any(c and c[0] == "lsjson" and "--stat" in c for c in calls)
+
+
+def test_cloud_organize_undo_two_stores_one_missing_or_failing(
+    catalog: Catalog, tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root1 = tmp_path / "gd1"
+    root2 = tmp_path / "gd2"
+    root1.mkdir()
+    root2.mkdir()
+    s1 = catalog.add_store("gd1", str(root1), provider="gdrive", priority=100)
+    s2 = catalog.add_store("gd2", str(root2), provider="gdrive", priority=90)
+
+    id1 = _seed_file(catalog, s1.id, root1, "a.txt", b"one")
+    id2 = _seed_file(catalog, s2.id, root2, "b.txt", b"two")
+    res1 = apply_organize_plan(
+        catalog,
+        [
+            _plan_row("move", id1, "gd1", "a.txt", "moved/a.txt"),
+            _plan_row("move", id2, "gd2", "b.txt", "moved/b.txt"),
+        ],
+        prune=False,
+    )
+    assert res1.run_id is not None
+
+    # Case A: store 1 root is missing -> conflict for store 1, store 2 still undoes cleanly.
+    shutil.rmtree(root1)
+    undo_missing = undo_organize_run(catalog, res1.run_id, prune=False)
+    assert not undo_missing.failed
+    assert any(src == "a.txt" and "is not connected" in msg for src, msg in undo_missing.conflicts)
+    assert undo_missing.restored == [("moved/b.txt", "b.txt")]
+    assert (root2 / "b.txt").read_bytes() == b"two"
+
+    # Case B: store 1 batch_listing() raises RuntimeError -> failed for store 1, store 2 undoes.
+    root1.mkdir()
+    write(root1, "c.txt", b"three")
+    catalog.upsert_file(s1.id, "c.txt", 5, 1_700_000_000.0)
+    catalog.commit()
+    id3 = int(
+        catalog.db.execute(
+            "SELECT id FROM files WHERE store_id = ? AND rel_path = 'c.txt'", (s1.id,)
+        ).fetchone()["id"]
+    )
+    res2 = apply_organize_plan(
+        catalog,
+        [
+            _plan_row("move", id3, "gd1", "c.txt", "moved/c.txt"),
+            _plan_row("move", id2, "gd2", "b.txt", "moved2/b.txt"),
+        ],
+        prune=False,
+    )
+    assert res2.run_id is not None
+
+    prev_popen = subprocess.Popen
+
+    class _FailingPopen:
+        def __init__(self, stderr_msg: str) -> None:
+            self.returncode = 7
+            self.stdout = None
+            import io
+
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO(stderr_msg)
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self) -> int:
+            return self.returncode
+
+    def fail_gd1_lsjson(args: Any, *pos: Any, **kw: Any) -> Any:
+        if (
+            isinstance(args, (list, tuple))
+            and args
+            and args[0] == "rclone"
+            and "lsjson" in args
+            and "-R" in args
+            and str(root1) in args
+        ):
+            stderr_f = kw.get("stderr")
+            if stderr_f is not None:
+                stderr_f.write("backend timeout")
+                stderr_f.flush()
+            return _FailingPopen("backend timeout")
+        return prev_popen(args, *pos, **kw)
+
+    fake_rclone.setattr(subprocess, "Popen", fail_gd1_lsjson)
+
+    undo_err = undo_organize_run(catalog, res2.run_id, prune=False)
+    assert not undo_err.conflicts
+    assert any(path == "moved/c.txt" and "backend timeout" in msg for path, msg in undo_err.failed)
+    assert undo_err.restored == [("moved2/b.txt", "b.txt")]
+    assert (root2 / "b.txt").read_bytes() == b"two"
