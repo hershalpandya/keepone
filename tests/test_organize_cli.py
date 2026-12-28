@@ -561,3 +561,230 @@ def test_organize_apply_and_undo_error_handling(tmp_path, capsys):
     # Unknown run_id on organize undo
     assert run("organize", "undo", "unknown-run-id") == 1
     assert "error:" in capsys.readouterr().err
+
+
+def _catalog_paths(db_path: Path) -> set[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return {r[0] for r in conn.execute("SELECT rel_path FROM files WHERE present = 1")}
+    finally:
+        conn.close()
+
+
+def test_organize_sidecars_local_plan_apply_undo_e2e(tmp_path, capsys):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    # Photo + <filename>.xmp
+    write(master, "inbox/p1/shot.jpg", b"photo-1")
+    write(master, "inbox/p1/shot.jpg.xmp", b"photo-1-xmp")
+    # Video + <stem>.xmp
+    write(master, "inbox/v1/clip.mp4", b"video-1")
+    write(master, "inbox/v1/clip.xmp", b"video-1-xmp")
+    # Photo without year/month -> _Review/ with its Sidecar
+    write(master, "inbox/rev/nodate.jpg", b"review-photo")
+    write(master, "inbox/rev/nodate.jpg.xmp", b"review-photo-xmp")
+    # Collision pair
+    write(master, "inbox/c1/IMG_1234.jpg", b"collision-1")
+    write(master, "inbox/c1/IMG_1234.jpg.xmp", b"collision-1-xmp")
+    write(master, "inbox/c2/IMG_1234.jpg", b"collision-2")
+    write(master, "inbox/c2/IMG_1234.jpg.xmp", b"collision-2-xmp")
+    # Orphaned .xmp -> _Review/
+    write(master, "inbox/orphan/lone.xmp", b"orphan-xmp")
+
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "add", "master:inbox/p1/shot.jpg", "kind:photo", "year:2024", "month:05") == 0
+    assert run("tags", "add", "master:inbox/v1/clip.mp4", "kind:video", "year:2024", "month:06") == 0
+    assert run("tags", "add", "master:inbox/rev/nodate.jpg", "kind:photo") == 0
+    assert (
+        run("tags", "add", "master:inbox/c1/IMG_1234.jpg", "kind:photo", "year:2024", "month:07")
+        == 0
+    )
+    assert (
+        run("tags", "add", "master:inbox/c2/IMG_1234.jpg", "kind:photo", "year:2024", "month:07")
+        == 0
+    )
+    capsys.readouterr()
+
+    original_tree = _snapshot_tree(master)
+    original_paths = set(original_tree)
+
+    assert run("organize", "plan", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+    by_src = {r["src_path"]: r for r in _read_csv(plan_csv)}
+
+    assert by_src["inbox/p1/shot.jpg"]["dst_path"] == "Photos/2024/2024-05/shot.jpg"
+    assert by_src["inbox/p1/shot.jpg.xmp"]["dst_path"] == "Photos/2024/2024-05/shot.jpg.xmp"
+    assert by_src["inbox/p1/shot.jpg.xmp"]["rule"] == "sidecar"
+
+    assert by_src["inbox/v1/clip.mp4"]["dst_path"] == "Videos/Home/2024/2024-06/clip.mp4"
+    assert by_src["inbox/v1/clip.xmp"]["dst_path"] == "Videos/Home/2024/2024-06/clip.xmp"
+    assert by_src["inbox/v1/clip.xmp"]["rule"] == "sidecar"
+
+    assert by_src["inbox/rev/nodate.jpg"]["action"] == "review"
+    assert by_src["inbox/rev/nodate.jpg"]["dst_path"] == "_Review/inbox/rev/nodate.jpg"
+    assert by_src["inbox/rev/nodate.jpg.xmp"]["action"] == "review"
+    assert by_src["inbox/rev/nodate.jpg.xmp"]["dst_path"] == "_Review/inbox/rev/nodate.jpg.xmp"
+
+    assert by_src["inbox/c1/IMG_1234.jpg"]["dst_path"] == "Photos/2024/2024-07/IMG_1234.jpg"
+    assert (
+        by_src["inbox/c1/IMG_1234.jpg.xmp"]["dst_path"] == "Photos/2024/2024-07/IMG_1234.jpg.xmp"
+    )
+    assert by_src["inbox/c2/IMG_1234.jpg"]["dst_path"] == "Photos/2024/2024-07/IMG_1234 (2).jpg"
+    assert (
+        by_src["inbox/c2/IMG_1234.jpg.xmp"]["dst_path"]
+        == "Photos/2024/2024-07/IMG_1234 (2).jpg.xmp"
+    )
+
+    assert by_src["inbox/orphan/lone.xmp"]["action"] == "review"
+    assert by_src["inbox/orphan/lone.xmp"]["dst_path"] == "_Review/inbox/orphan/lone.xmp"
+
+    # Apply moves every parent and Sidecar, prunes empty inbox/, updates catalog.
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr().out
+    assert "Moved 11 file(s)" in apply_out
+    run_id = _extract_run_id(apply_out)
+
+    expected_after_apply = {
+        "Photos/2024/2024-05/shot.jpg": b"photo-1",
+        "Photos/2024/2024-05/shot.jpg.xmp": b"photo-1-xmp",
+        "Videos/Home/2024/2024-06/clip.mp4": b"video-1",
+        "Videos/Home/2024/2024-06/clip.xmp": b"video-1-xmp",
+        "_Review/inbox/rev/nodate.jpg": b"review-photo",
+        "_Review/inbox/rev/nodate.jpg.xmp": b"review-photo-xmp",
+        "Photos/2024/2024-07/IMG_1234.jpg": b"collision-1",
+        "Photos/2024/2024-07/IMG_1234.jpg.xmp": b"collision-1-xmp",
+        "Photos/2024/2024-07/IMG_1234 (2).jpg": b"collision-2",
+        "Photos/2024/2024-07/IMG_1234 (2).jpg.xmp": b"collision-2-xmp",
+        "_Review/inbox/orphan/lone.xmp": b"orphan-xmp",
+    }
+    assert _snapshot_tree(master) == expected_after_apply
+    assert not (master / "inbox").exists()
+    assert _catalog_paths(db_path) == set(expected_after_apply)
+
+    # Undo restores every parent and Sidecar to its original path and prunes empty destinations.
+    assert run("organize", "undo", run_id) == 0
+    undo_out = capsys.readouterr().out
+    assert "Restored 11 file(s)" in undo_out
+    assert _snapshot_tree(master) == original_tree
+    assert _catalog_paths(db_path) == original_paths
+    assert not (master / "Photos").exists()
+    assert not (master / "Videos").exists()
+    assert not (master / "_Review").exists()
+
+
+def test_organize_sidecars_csv_veto_and_edit_e2e(tmp_path, capsys):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(master, "inbox/veto.jpg", b"veto-jpg")
+    write(master, "inbox/veto.jpg.xmp", b"veto-xmp")
+    write(master, "inbox/edit.jpg", b"edit-jpg")
+    write(master, "inbox/edit.jpg.xmp", b"edit-xmp")
+
+    assert run("add-store", "master", str(master), "--provider", "hdd", "--priority", "100") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "master:inbox/veto.jpg", "year:2024", "month:01") == 0
+    assert run("tags", "add", "master:inbox/edit.jpg", "year:2024", "month:02") == 0
+    assert run("organize", "plan", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    # Veto veto.jpg (skip) and edit edit.jpg dst_path; leave both Sidecar rows untouched.
+    rows = _read_csv(plan_csv)
+    for row in rows:
+        if row["src_path"] == "inbox/veto.jpg":
+            row["action"] = "skip"
+        elif row["src_path"] == "inbox/edit.jpg":
+            row["dst_path"] = "Albums/Summer/beach.jpg"
+    _write_csv(plan_csv, rows)
+
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr().out
+    assert "Moved 2 file(s)" in apply_out
+    assert "skipped 1" in apply_out
+    run_id = _extract_run_id(apply_out)
+
+    assert _snapshot_tree(master) == {
+        "inbox/veto.jpg": b"veto-jpg",
+        "inbox/veto.jpg.xmp": b"veto-xmp",
+        "Albums/Summer/beach.jpg": b"edit-jpg",
+        "Albums/Summer/beach.jpg.xmp": b"edit-xmp",
+    }
+    assert _catalog_paths(db_path) == {
+        "inbox/veto.jpg",
+        "inbox/veto.jpg.xmp",
+        "Albums/Summer/beach.jpg",
+        "Albums/Summer/beach.jpg.xmp",
+    }
+
+    assert run("organize", "undo", run_id) == 0
+    undo_out = capsys.readouterr().out
+    assert "Restored 2 file(s)" in undo_out
+    assert _snapshot_tree(master) == {
+        "inbox/veto.jpg": b"veto-jpg",
+        "inbox/veto.jpg.xmp": b"veto-xmp",
+        "inbox/edit.jpg": b"edit-jpg",
+        "inbox/edit.jpg.xmp": b"edit-xmp",
+    }
+    assert not (master / "Albums").exists()
+
+
+def test_organize_sidecars_cloud_plan_apply_undo_e2e(tmp_path, capsys, fake_rclone):
+    db_path = tmp_path / "cat.db"
+    db = str(db_path)
+    cloud_root = tmp_path / "gdrive-root"
+    plan_csv = tmp_path / "cloud_sidecars.csv"
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    write(cloud_root, "unsorted/trip/IMG_0099.jpg", b"cloud-photo")
+    write(cloud_root, "unsorted/trip/IMG_0099.jpg.xmp", b"cloud-xmp")
+
+    assert run("add-store", "gd", str(cloud_root), "--provider", "gdrive", "--priority", "100") == 0
+    assert run("scan", "gd") == 0
+    assert run("tags", "auto") == 0
+    assert run("tags", "add", "gd:unsorted/trip/IMG_0099.jpg", "year:2025", "month:09") == 0
+    assert run("organize", "plan", "--store", "gd", "--out", str(plan_csv)) == 0
+    capsys.readouterr()
+
+    by_src = {r["src_path"]: r for r in _read_csv(plan_csv)}
+    assert by_src["unsorted/trip/IMG_0099.jpg"]["dst_path"] == "Photos/2025/2025-09/IMG_0099.jpg"
+    assert (
+        by_src["unsorted/trip/IMG_0099.jpg.xmp"]["dst_path"]
+        == "Photos/2025/2025-09/IMG_0099.jpg.xmp"
+    )
+
+    assert run("organize", "apply", str(plan_csv)) == 0
+    apply_out = capsys.readouterr().out
+    assert "Moved 2 file(s)" in apply_out
+    run_id = _extract_run_id(apply_out)
+
+    assert _snapshot_tree(cloud_root) == {
+        "Photos/2025/2025-09/IMG_0099.jpg": b"cloud-photo",
+        "Photos/2025/2025-09/IMG_0099.jpg.xmp": b"cloud-xmp",
+    }
+    assert not (cloud_root / "unsorted").exists()
+
+    assert run("organize", "undo", run_id) == 0
+    undo_out = capsys.readouterr().out
+    assert "Restored 2 file(s)" in undo_out
+    assert _snapshot_tree(cloud_root) == {
+        "unsorted/trip/IMG_0099.jpg": b"cloud-photo",
+        "unsorted/trip/IMG_0099.jpg.xmp": b"cloud-xmp",
+    }
+    assert not (cloud_root / "Photos").exists()

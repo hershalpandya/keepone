@@ -12,10 +12,18 @@ import posixpath
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 
 from .catalog import Catalog
-from .organize import ACTION_MOVE, ACTION_REVIEW, EXCLUDED_TOP_DIRS
+from .organize import (
+    ACTION_MOVE,
+    ACTION_REVIEW,
+    EXCLUDED_TOP_DIRS,
+    SIDECAR_REASON_PREFIX,
+    SIDECAR_RULE,
+    derive_sidecar_dst,
+)
 from .stores.base import Store, UnsupportedOperation
 from .stores.cloud import RcloneCloudStore
 from .stores.local import LocalDiskStore
@@ -50,6 +58,7 @@ class _PlannedMove:
     store_name: str
     src: str
     dst: str
+    parent_file_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +67,7 @@ class _MoveStep:
     src: str
     dst: str
     is_temp: bool = False
+    parent_file_id: int | None = None
 
 
 def _validate_rel_path(raw: Any, label: str) -> str:
@@ -106,6 +116,127 @@ def _make_temp_sibling(src: str, run_token: str, counter: int, occupied: set[str
         n += 1
 
 
+_SIDECAR_REASON_SUFFIXES: tuple[str, ...] = (
+    "; collision resolved",
+    " (parent skipped)",
+)
+
+
+def _index_plan_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    index: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for row in rows:
+        store_name = str(row.get("store") or "").strip()
+        raw_src = str(row.get("src_path") or "")
+        if not store_name or not raw_src:
+            continue
+        index[(store_name, raw_src)] = row
+        try:
+            norm_src = _validate_rel_path(raw_src, "src_path")
+        except ValueError:
+            continue
+        index.setdefault((store_name, norm_src), row)
+    return index
+
+
+def _find_sidecar_parent(
+    row: Mapping[str, Any],
+    rows_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> tuple[str, Mapping[str, Any]] | None:
+    if str(row.get("rule") or "").strip() != SIDECAR_RULE:
+        return None
+    reason = str(row.get("reason") or "")
+    if not reason.startswith(SIDECAR_REASON_PREFIX):
+        return None
+    store_name = str(row.get("store") or "").strip()
+    candidate = reason[len(SIDECAR_REASON_PREFIX) :]
+    if (store_name, candidate) in rows_by_key:
+        return candidate, rows_by_key[(store_name, candidate)]
+    for suffix in _SIDECAR_REASON_SUFFIXES:
+        if candidate.endswith(suffix):
+            stripped = candidate[: -len(suffix)]
+            if (store_name, stripped) in rows_by_key:
+                return stripped, rows_by_key[(store_name, stripped)]
+    return None
+
+
+def _is_collision_variant(current_dst: str, expected_dst: str) -> bool:
+    cur = PurePosixPath(current_dst)
+    exp = PurePosixPath(expected_dst)
+    return (
+        cur.parent == exp.parent
+        and cur.suffix.casefold() == exp.suffix.casefold()
+        and cur.stem.startswith(f"{exp.stem} (")
+        and cur.stem.endswith(")")
+    )
+
+
+def _prepare_sidecar_lockstep(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[
+    list[Mapping[str, Any]],
+    dict[int, tuple[str, str]],
+    list[tuple[str, str]],
+]:
+    """Filter to actionable rows and keep bound Sidecars in lockstep with parents.
+
+    Returns ``(actionable_rows, sidecar_parent_keys_by_row_index, skipped)``.
+    """
+    rows_by_key = _index_plan_rows(rows)
+    actionable: list[Mapping[str, Any]] = []
+    sidecar_parents: dict[int, tuple[str, str]] = {}
+    skipped: list[tuple[str, str]] = []
+
+    for row in rows:
+        action = str(row.get("action") or "").strip().lower()
+        if action not in ACTIONABLE_ACTIONS:
+            continue
+
+        parent_info = _find_sidecar_parent(row, rows_by_key)
+        if parent_info is None:
+            actionable.append(row)
+            continue
+
+        parent_src, parent_row = parent_info
+        parent_action = str(parent_row.get("action") or "").strip().lower()
+        store_name = str(row.get("store") or "").strip()
+        raw_sidecar_src = str(row.get("src_path") or "")
+
+        if parent_action not in ACTIONABLE_ACTIONS:
+            label = raw_sidecar_src or f"{store_name}:<unknown>"
+            skipped.append((label, "parent skipped in plan"))
+            continue
+
+        effective_row: Mapping[str, Any] = row
+        try:
+            parent_dst_norm = _validate_rel_path(parent_row.get("dst_path"), "dst_path")
+            parent_src_norm = _validate_rel_path(parent_src, "src_path")
+            sidecar_src_norm = _validate_rel_path(raw_sidecar_src, "src_path")
+        except ValueError:
+            parent_src_norm = parent_src
+        else:
+            expected_dst = derive_sidecar_dst(
+                parent_dst_norm, sidecar_src_norm, parent_src_norm
+            )
+            raw_cur_dst = row.get("dst_path")
+            try:
+                cur_dst_norm = _validate_rel_path(raw_cur_dst, "dst_path")
+            except ValueError:
+                cur_dst_norm = ""
+            if cur_dst_norm != expected_dst and not (
+                cur_dst_norm and _is_collision_variant(cur_dst_norm, expected_dst)
+            ):
+                updated = dict(row)
+                updated["dst_path"] = expected_dst
+                effective_row = updated
+
+        sidecar_parents[len(actionable)] = (store_name, parent_src_norm)
+        actionable.append(effective_row)
+
+    return actionable, sidecar_parents, skipped
+
+
 def _order_moves(moves: Sequence[_PlannedMove], run_token: str) -> list[_MoveStep]:
     """Topologically order moves so chains execute tail-first, breaking cycles
     with a temporary sibling rename."""
@@ -114,24 +245,46 @@ def _order_moves(moves: Sequence[_PlannedMove], run_token: str) -> list[_MoveSte
     tmp_counter = 0
 
     while remaining:
+        remaining_ids = {m.file_id for m in remaining.values()}
         ready = sorted(
-            (m for m in remaining.values() if m.dst not in remaining),
-            key=lambda m: m.src,
+            (
+                m
+                for m in remaining.values()
+                if m.dst not in remaining
+                and (m.parent_file_id is None or m.parent_file_id not in remaining_ids)
+            ),
+            key=lambda m: (m.parent_file_id is not None, m.src),
         )
         if ready:
             for m in ready:
                 if m.src in remaining and m.dst not in remaining:
-                    steps.append(_MoveStep(file_id=m.file_id, src=m.src, dst=m.dst))
+                    steps.append(
+                        _MoveStep(
+                            file_id=m.file_id,
+                            src=m.src,
+                            dst=m.dst,
+                            parent_file_id=m.parent_file_id,
+                        )
+                    )
                     del remaining[m.src]
             continue
 
-        pivot_src = min(remaining)
-        pivot = remaining.pop(pivot_src)
+        pivot = min(
+            remaining.values(),
+            key=lambda m: (m.parent_file_id is not None, m.src),
+        )
+        del remaining[pivot.src]
         tmp_counter += 1
         occupied = set(remaining) | {m.dst for m in remaining.values()}
         tmp_path = _make_temp_sibling(pivot.src, run_token, tmp_counter, occupied)
         steps.append(
-            _MoveStep(file_id=pivot.file_id, src=pivot.src, dst=tmp_path, is_temp=True)
+            _MoveStep(
+                file_id=pivot.file_id,
+                src=pivot.src,
+                dst=tmp_path,
+                is_temp=True,
+                parent_file_id=pivot.parent_file_id,
+            )
         )
         remaining[tmp_path] = _PlannedMove(
             file_id=pivot.file_id,
@@ -139,6 +292,7 @@ def _order_moves(moves: Sequence[_PlannedMove], run_token: str) -> list[_MoveSte
             store_name=pivot.store_name,
             src=tmp_path,
             dst=pivot.dst,
+            parent_file_id=pivot.parent_file_id,
         )
 
     return steps
@@ -165,14 +319,21 @@ def _validate_rows(
     catalog: Catalog,
     actionable: Sequence[Mapping[str, Any]],
     store_ids: Mapping[str, int],
+    sidecar_parents: Mapping[int, tuple[str, str]] | None = None,
 ) -> tuple[dict[int, list[_PlannedMove]], list[tuple[str, str]]]:
     """Validate rows and group executable moves by store_id."""
     by_store: dict[int, list[_PlannedMove]] = defaultdict(list)
     skipped: list[tuple[str, str]] = []
     seen_file_ids: set[int] = set()
     claimed_dst: set[tuple[int, str]] = set()
+    valid_moves_by_key: dict[tuple[str, str], _PlannedMove] = {}
+    parents_map = sidecar_parents or {}
 
-    for row in actionable:
+    def _validate_one(
+        row: Mapping[str, Any],
+        *,
+        parent_file_id: int | None = None,
+    ) -> _PlannedMove | None:
         row_store = str(row.get("store") or "").strip()
         raw_src = str(row.get("src_path") or "")
         raw_dst = row.get("dst_path")
@@ -181,60 +342,81 @@ def _validate_rows(
         file_id = _parse_file_id(row.get("file_id"))
         if file_id is None:
             skipped.append((label, "missing or invalid file_id"))
-            continue
+            return None
         if file_id in seen_file_ids:
             skipped.append((label, "duplicate file_id in plan"))
-            continue
+            return None
 
         file_row = catalog.file(file_id)
         if file_row is None:
             skipped.append((label, "file not found in catalog"))
-            continue
+            return None
         if not file_row["present"]:
             skipped.append((label, "file marked missing in catalog"))
-            continue
+            return None
 
         expected_store_id = store_ids[row_store]
         if file_row["store_id"] != expected_store_id:
             skipped.append((label, "file store does not match catalog"))
-            continue
+            return None
 
         try:
             src_path = _validate_rel_path(raw_src, "src_path")
         except ValueError as exc:
             skipped.append((label, str(exc)))
-            continue
+            return None
 
         if file_row["rel_path"] != src_path:
             skipped.append((src_path, "src_path does not match catalog rel_path"))
-            continue
+            return None
 
         try:
             dst_path = _validate_rel_path(raw_dst, "dst_path")
         except ValueError as exc:
             skipped.append((src_path, str(exc)))
-            continue
+            return None
 
         if src_path == dst_path:
             skipped.append((src_path, "source and destination are identical"))
-            continue
+            return None
 
         dst_key = (expected_store_id, dst_path)
         if dst_key in claimed_dst:
             skipped.append((src_path, "duplicate destination in plan"))
-            continue
+            return None
 
         seen_file_ids.add(file_id)
         claimed_dst.add(dst_key)
-        by_store[expected_store_id].append(
-            _PlannedMove(
-                file_id=file_id,
-                store_id=expected_store_id,
-                store_name=row_store,
-                src=src_path,
-                dst=dst_path,
-            )
+        move = _PlannedMove(
+            file_id=file_id,
+            store_id=expected_store_id,
+            store_name=row_store,
+            src=src_path,
+            dst=dst_path,
+            parent_file_id=parent_file_id,
         )
+        by_store[expected_store_id].append(move)
+        valid_moves_by_key[(row_store, src_path)] = move
+        return move
+
+    # Pass 1: validate non-Sidecar rows so parent file_ids are known.
+    for idx, row in enumerate(actionable):
+        if idx not in parents_map:
+            _validate_one(row)
+
+    # Pass 2: validate Sidecar rows in lockstep with their parents.
+    for idx, row in enumerate(actionable):
+        parent_key = parents_map.get(idx)
+        if parent_key is None:
+            continue
+        parent_move = valid_moves_by_key.get(parent_key)
+        if parent_move is None:
+            row_store = str(row.get("store") or "").strip()
+            raw_src = str(row.get("src_path") or "")
+            label = raw_src or f"{row_store}:<unknown>"
+            skipped.append((label, "parent move was not executed"))
+            continue
+        _validate_one(row, parent_file_id=parent_move.file_id)
 
     return by_store, skipped
 
@@ -252,15 +434,14 @@ def apply_organize_plan(
     and live destination collision checks without creating a run or mutating
     the store or catalog.
     """
-    actionable = [
-        r
-        for r in rows
-        if str(r.get("action") or "").strip().lower() in ACTIONABLE_ACTIONS
-    ]
+    actionable, sidecar_parents, sidecar_skipped = _prepare_sidecar_lockstep(rows)
     store_ids = _resolve_store_names(catalog, actionable)
     single_store_name = next(iter(store_ids)) if len(store_ids) == 1 else None
 
-    by_store, initial_skipped = _validate_rows(catalog, actionable, store_ids)
+    by_store, validation_skipped = _validate_rows(
+        catalog, actionable, store_ids, sidecar_parents
+    )
+    initial_skipped = [*sidecar_skipped, *validation_skipped]
     result = OrganizeApplyResult(
         run_id=None,
         store_name=single_store_name,
@@ -282,9 +463,20 @@ def apply_organize_plan(
             initial_src = {m.file_id: m.src for m in moves}
             steps = _order_moves(moves, "dryrun")
             vacated: set[str] = set()
+            unmoved_parents: set[int] = set()
             for step in steps:
+                if (
+                    step.parent_file_id is not None
+                    and step.parent_file_id in unmoved_parents
+                ):
+                    result.skipped.append(
+                        (initial_src[step.file_id], "parent move was not executed")
+                    )
+                    unmoved_parents.add(step.file_id)
+                    continue
                 if not step.is_temp and step.dst not in vacated and _store_exists(store, step.dst):
                     result.skipped.append((initial_src[step.file_id], "destination already exists"))
+                    unmoved_parents.add(step.file_id)
                     continue
                 vacated.add(step.src)
                 if not step.is_temp:
@@ -303,8 +495,26 @@ def apply_organize_plan(
         moves = by_store[store_id]
         initial_src = {m.file_id: m.src for m in moves}
         steps = _order_moves(moves, run_id)
+        unmoved_parents = set()
 
         for step in steps:
+            if (
+                step.parent_file_id is not None
+                and step.parent_file_id in unmoved_parents
+            ):
+                reason = "parent move was not executed"
+                result.skipped.append((initial_src[step.file_id], reason))
+                catalog.journal(
+                    run_id,
+                    "move",
+                    step.src,
+                    "skipped",
+                    file_id=step.file_id,
+                    dest_path=step.dst,
+                    detail=reason,
+                )
+                unmoved_parents.add(step.file_id)
+                continue
             try:
                 if _store_exists(store, step.dst):
                     reason = "destination already exists"
@@ -318,6 +528,7 @@ def apply_organize_plan(
                         dest_path=step.dst,
                         detail=reason,
                     )
+                    unmoved_parents.add(step.file_id)
                     continue
                 dst_norm = store.move(step.src, step.dst)
             except FileExistsError as exc:
@@ -345,6 +556,7 @@ def apply_organize_plan(
                         dest_path=step.dst,
                         detail=reason,
                     )
+                unmoved_parents.add(step.file_id)
                 continue
             except FileNotFoundError:
                 reason = "source file not found"
@@ -358,6 +570,7 @@ def apply_organize_plan(
                     dest_path=step.dst,
                     detail=reason,
                 )
+                unmoved_parents.add(step.file_id)
                 continue
             except (OSError, UnsupportedOperation, RuntimeError, ValueError) as exc:
                 reason = str(exc)
@@ -371,6 +584,7 @@ def apply_organize_plan(
                     dest_path=step.dst,
                     detail=reason,
                 )
+                unmoved_parents.add(step.file_id)
                 continue
 
             catalog.update_file_path(step.file_id, dst_norm)

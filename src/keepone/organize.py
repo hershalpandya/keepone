@@ -10,6 +10,7 @@ import csv
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -27,6 +28,7 @@ from .planner import PROTECTED_PRIORITY
 from .stores.base import UnsupportedOperation
 from .stores.registry import create_store
 from .tags import ORIGIN_RANK, _build_content_index
+from .tags_auto import _EXT_TO_KIND
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
 
 ORGANIZE_PLAN_FIELDS: tuple[str, ...] = (
@@ -47,6 +49,12 @@ ACTION_SKIP = "skip"
 REVIEW_FOLDER = "_Review"
 EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({".keepone", ".keepone-quarantine"})
 MASTER_PRIORITY = PROTECTED_PRIORITY
+
+PRIMARY_SIDECAR_EXTS: frozenset[str] = frozenset(
+    ext for ext, kind in _EXT_TO_KIND.items() if kind in {"photo", "video"}
+)
+SIDECAR_RULE = "sidecar"
+SIDECAR_REASON_PREFIX = "sidecar of "
 
 BUNDLE_MARKER = ".keepone-bundle"
 CODE_EXACT_MARKERS: frozenset[str] = frozenset(
@@ -929,15 +937,100 @@ def _plan_single_file(
     )
 
 
+def derive_sidecar_dst(parent_dst: str, sidecar_src: str, parent_src: str) -> str:
+    """Compute a Sidecar's destination path from its parent's source and destination."""
+    sidecar_name = PurePosixPath(sidecar_src).name
+    xmp_suffix = PurePosixPath(sidecar_src).suffix
+    parent_src_name = PurePosixPath(parent_src).name
+    parent_dst_path = PurePosixPath(parent_dst)
+
+    base = sidecar_name[: -len(xmp_suffix)] if xmp_suffix else sidecar_name
+    if base.casefold() == parent_src_name.casefold():
+        dst_name = f"{parent_dst_path.name}{xmp_suffix}"
+    else:
+        dst_name = f"{parent_dst_path.stem}{xmp_suffix}"
+
+    parent_dir = "" if str(parent_dst_path.parent) == "." else parent_dst_path.parent.as_posix()
+    return f"{parent_dir}/{dst_name}" if parent_dir else dst_name
+
+
+def _bind_sidecars(
+    file_rows: Sequence[sqlite3.Row],
+    atomic_folders: Mapping[str, _AtomicFolder],
+) -> dict[int, sqlite3.Row]:
+    """Map bound ``.xmp`` Sidecar ``file_id`` to its sibling primary photo/video row."""
+    by_dir: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for row in file_rows:
+        if row["size"] == -1:
+            continue
+        src_path = row["rel_path"]
+        if _find_owning_atomic_folder(src_path, atomic_folders) is not None:
+            continue
+        parent = PurePosixPath(_normalize_rel(src_path)).parent
+        dir_key = "" if str(parent) == "." else parent.as_posix()
+        by_dir[dir_key].append(row)
+
+    bindings: dict[int, sqlite3.Row] = {}
+    for dir_rows in by_dir.values():
+        ordered = sorted(dir_rows, key=lambda r: (r["rel_path"], r["id"]))
+        by_full_name: dict[str, sqlite3.Row] = {}
+        by_stem: dict[str, sqlite3.Row] = {}
+
+        for row in ordered:
+            name = PurePosixPath(row["rel_path"]).name
+            p = PurePosixPath(name)
+            if p.suffix.casefold() in PRIMARY_SIDECAR_EXTS:
+                by_full_name.setdefault(name.casefold(), row)
+                by_stem.setdefault(p.stem.casefold(), row)
+
+        if not by_full_name:
+            continue
+
+        for row in ordered:
+            name = PurePosixPath(row["rel_path"]).name
+            suffix = PurePosixPath(name).suffix
+            if suffix.casefold() != ".xmp":
+                continue
+            base = name[: -len(suffix)]
+            parent_row = by_full_name.get(base.casefold())
+            if parent_row is None:
+                parent_row = by_stem.get(base.casefold())
+            if parent_row is not None:
+                bindings[row["id"]] = parent_row
+
+    return bindings
+
+
 def _split_for_collision(dst_path: str) -> tuple[str, str, str]:
     p = PurePosixPath(dst_path)
     parent = "" if str(p.parent) == "." else p.parent.as_posix()
     return parent, p.stem, p.suffix
 
 
-def _resolve_collisions(rows: Sequence[OrganizeRow]) -> tuple[OrganizeRow, ...]:
-    """Deterministically resolve target path collisions (case-insensitive)."""
-    claimed: set[str] = set()
+def _claim_unique_dst(candidate: str, claimed: set[str]) -> tuple[str, bool]:
+    """Claim ``candidate`` or the next free ``stem (n).ext`` variant in ``claimed``."""
+    collided = False
+    if candidate.casefold() in claimed:
+        collided = True
+        parent, stem, suffix = _split_for_collision(candidate)
+        n = 2
+        while True:
+            name = f"{stem} ({n}){suffix}"
+            cand = f"{parent}/{name}" if parent else name
+            if cand.casefold() not in claimed:
+                candidate = cand
+                break
+            n += 1
+    claimed.add(candidate.casefold())
+    return candidate, collided
+
+
+def _resolve_collisions_tracking(
+    rows: Sequence[OrganizeRow],
+    extra_reserved: AbstractSet[str] = frozenset(),
+) -> tuple[tuple[OrganizeRow, ...], set[str]]:
+    """Deterministically resolve target path collisions and return claimed keys."""
+    claimed: set[str] = set(extra_reserved)
     by_order = sorted(rows, key=lambda r: (r.src_path, r.file_id))
     updated: dict[int, OrganizeRow] = {}
 
@@ -952,17 +1045,8 @@ def _resolve_collisions(rows: Sequence[OrganizeRow]) -> tuple[OrganizeRow, ...]:
             updated.setdefault(row.file_id, row)
             continue
 
-        candidate = row.dst_path
-        if candidate.casefold() in claimed:
-            parent, stem, suffix = _split_for_collision(candidate)
-            n = 2
-            while True:
-                name = f"{stem} ({n}){suffix}"
-                cand = f"{parent}/{name}" if parent else name
-                if cand.casefold() not in claimed:
-                    candidate = cand
-                    break
-                n += 1
+        candidate, collided = _claim_unique_dst(row.dst_path, claimed)
+        if collided:
             reason = f"{row.reason}; collision resolved" if row.reason else "collision resolved"
             row = OrganizeRow(
                 action=row.action,
@@ -974,10 +1058,15 @@ def _resolve_collisions(rows: Sequence[OrganizeRow]) -> tuple[OrganizeRow, ...]:
                 reason=reason,
             )
 
-        claimed.add(candidate.casefold())
         updated[row.file_id] = row
 
-    return tuple(updated[r.file_id] for r in by_order)
+    return tuple(updated[r.file_id] for r in by_order), claimed
+
+
+def _resolve_collisions(rows: Sequence[OrganizeRow]) -> tuple[OrganizeRow, ...]:
+    """Deterministically resolve target path collisions (case-insensitive)."""
+    resolved, _ = _resolve_collisions_tracking(rows)
+    return resolved
 
 
 def _fallback_content_key(row: sqlite3.Row) -> str | None:
@@ -1015,15 +1104,22 @@ def build_organize_plan(
     ]
     atomic_folders = _detect_atomic_folders([r["rel_path"] for r in file_rows])
     resolved_atomic = _resolve_atomic_folders(atomic_folders, config, target_store)
+    sidecar_bindings = _bind_sidecars(file_rows, atomic_folders)
+    sidecar_rows_by_id: dict[int, sqlite3.Row] = {}
 
     raw_rows: list[OrganizeRow] = []
     for file_row in file_rows:
+        file_id = file_row["id"]
+        if file_id in sidecar_bindings:
+            sidecar_rows_by_id[file_id] = file_row
+            continue
+
         src_path = file_row["rel_path"]
         owner = _find_owning_atomic_folder(src_path, atomic_folders)
         if owner is not None:
             raw_rows.append(
                 _plan_atomic_file(
-                    file_id=file_row["id"],
+                    file_id=file_id,
                     store_name=target_store.name,
                     src_path=src_path,
                     size=file_row["size"],
@@ -1040,7 +1136,7 @@ def build_organize_plan(
 
         raw_rows.append(
             _plan_single_file(
-                file_id=file_row["id"],
+                file_id=file_id,
                 store_name=target_store.name,
                 src_path=src_path,
                 size=file_row["size"],
@@ -1052,7 +1148,88 @@ def build_organize_plan(
             )
         )
 
-    rows = _resolve_collisions(raw_rows)
+    raw_by_id = {r.file_id: r for r in raw_rows}
+    extra_reserved: set[str] = set()
+    for sidecar_id, parent_file_row in sidecar_bindings.items():
+        parent_raw = raw_by_id.get(parent_file_row["id"])
+        if parent_raw is not None and parent_raw.action == ACTION_KEEP:
+            sidecar_src = sidecar_rows_by_id[sidecar_id]["rel_path"]
+            candidate = derive_sidecar_dst(
+                parent_raw.dst_path,
+                sidecar_src,
+                parent_raw.src_path,
+            )
+            if candidate == sidecar_src:
+                extra_reserved.add(candidate.casefold())
+
+    non_sidecar_rows, claimed = _resolve_collisions_tracking(
+        raw_rows, extra_reserved=extra_reserved
+    )
+    parent_by_id = {r.file_id: r for r in non_sidecar_rows}
+
+    sidecar_plan_rows: list[OrganizeRow] = []
+    ordered_sidecars = sorted(
+        sidecar_rows_by_id.values(),
+        key=lambda r: (r["rel_path"], r["id"]),
+    )
+    for sidecar_file_row in ordered_sidecars:
+        sidecar_id = sidecar_file_row["id"]
+        sidecar_src = sidecar_file_row["rel_path"]
+        parent_row = parent_by_id[sidecar_bindings[sidecar_id]["id"]]
+
+        if parent_row.action == ACTION_SKIP:
+            sidecar_plan_rows.append(
+                OrganizeRow(
+                    action=ACTION_SKIP,
+                    file_id=sidecar_id,
+                    store=target_store.name,
+                    src_path=sidecar_src,
+                    dst_path="",
+                    rule=SIDECAR_RULE,
+                    reason=f"{SIDECAR_REASON_PREFIX}{parent_row.src_path} (parent skipped)",
+                )
+            )
+            continue
+
+        candidate = derive_sidecar_dst(
+            parent_row.dst_path, sidecar_src, parent_row.src_path
+        )
+        base_reason = f"{SIDECAR_REASON_PREFIX}{parent_row.src_path}"
+        if candidate == sidecar_src:
+            claimed.add(candidate.casefold())
+            sidecar_plan_rows.append(
+                OrganizeRow(
+                    action=ACTION_KEEP,
+                    file_id=sidecar_id,
+                    store=target_store.name,
+                    src_path=sidecar_src,
+                    dst_path=sidecar_src,
+                    rule=SIDECAR_RULE,
+                    reason=base_reason,
+                )
+            )
+            continue
+
+        candidate, collided = _claim_unique_dst(candidate, claimed)
+        reason = f"{base_reason}; collision resolved" if collided else base_reason
+        sidecar_plan_rows.append(
+            OrganizeRow(
+                action=ACTION_REVIEW if parent_row.action == ACTION_REVIEW else ACTION_MOVE,
+                file_id=sidecar_id,
+                store=target_store.name,
+                src_path=sidecar_src,
+                dst_path=candidate,
+                rule=SIDECAR_RULE,
+                reason=reason,
+            )
+        )
+
+    rows = tuple(
+        sorted(
+            (*non_sidecar_rows, *sidecar_plan_rows),
+            key=lambda r: (r.src_path, r.file_id),
+        )
+    )
     return OrganizePlan(
         store=target_store,
         rows=rows,

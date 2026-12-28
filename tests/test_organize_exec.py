@@ -556,3 +556,326 @@ def test_cloud_store_apply_cycle_undo_and_prune(
     assert (root / "inbox/b.txt").read_bytes() == b"cloud-B"
     assert (root / "old/sub/c.txt").read_bytes() == b"cloud-C"
     assert not (root / "Docs").exists()
+
+
+def test_sidecar_skipped_when_parent_vetoed_in_plan(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_photo = _seed_file(catalog, store.id, root, "inbox/IMG_1001.jpg", b"jpg-bytes")
+    id_xmp = _seed_file(catalog, store.id, root, "inbox/IMG_1001.jpg.xmp", b"xmp-bytes")
+
+    rows = [
+        _plan_row(
+            "skip",
+            id_photo,
+            "lib",
+            "inbox/IMG_1001.jpg",
+            "Photos/2024/2024-05/IMG_1001.jpg",
+            rule="photo",
+        ),
+        _plan_row(
+            "move",
+            id_xmp,
+            "lib",
+            "inbox/IMG_1001.jpg.xmp",
+            "Photos/2024/2024-05/IMG_1001.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of inbox/IMG_1001.jpg",
+        ),
+    ]
+
+    # Dry run skips the Sidecar in lockstep.
+    dry = apply_organize_plan(catalog, rows, dry_run=True)
+    assert dry.moved == []
+    assert dry.skipped == [("inbox/IMG_1001.jpg.xmp", "parent skipped in plan")]
+    assert (root / "inbox/IMG_1001.jpg").exists()
+    assert (root / "inbox/IMG_1001.jpg.xmp").exists()
+
+    # Real apply skips and journals the Sidecar without moving either file.
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert res.moved == []
+    assert res.skipped == [("inbox/IMG_1001.jpg.xmp", "parent skipped in plan")]
+    assert (root / "inbox/IMG_1001.jpg").read_bytes() == b"jpg-bytes"
+    assert (root / "inbox/IMG_1001.jpg.xmp").read_bytes() == b"xmp-bytes"
+    assert catalog.file(id_photo)["rel_path"] == "inbox/IMG_1001.jpg"
+    assert catalog.file(id_xmp)["rel_path"] == "inbox/IMG_1001.jpg.xmp"
+
+    entries = catalog.journal_entries(res.run_id, "move")
+    assert len(entries) == 1
+    assert entries[0]["original_path"] == "inbox/IMG_1001.jpg.xmp"
+    assert entries[0]["status"] == "skipped"
+    assert entries[0]["detail"] == "parent skipped in plan"
+
+
+def test_sidecar_follows_edited_parent_dst_and_undoes_in_lockstep(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_photo = _seed_file(catalog, store.id, root, "inbox/IMG_2001.jpg", b"jpg-2001")
+    id_xmp = _seed_file(catalog, store.id, root, "inbox/IMG_2001.jpg.xmp", b"xmp-2001")
+    id_vid = _seed_file(catalog, store.id, root, "inbox/clip.mp4", b"mp4-bytes")
+    id_vid_xmp = _seed_file(catalog, store.id, root, "inbox/clip.xmp", b"clip-xmp")
+
+    # User edited parent dst_path to custom folder + renamed filename, leaving Sidecar rows untouched.
+    rows = [
+        _plan_row(
+            "move",
+            id_photo,
+            "lib",
+            "inbox/IMG_2001.jpg",
+            "Custom/Trip/sunset.jpg",
+            rule="photo",
+        ),
+        _plan_row(
+            "move",
+            id_xmp,
+            "lib",
+            "inbox/IMG_2001.jpg.xmp",
+            "Photos/2024/IMG_2001.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of inbox/IMG_2001.jpg",
+        ),
+        _plan_row(
+            "move",
+            id_vid,
+            "lib",
+            "inbox/clip.mp4",
+            "Custom/Videos/beach.mp4",
+            rule="video",
+        ),
+        _plan_row(
+            "move",
+            id_vid_xmp,
+            "lib",
+            "inbox/clip.xmp",
+            "Videos/2024/clip.xmp",
+            rule="sidecar",
+            reason="sidecar of inbox/clip.mp4",
+        ),
+    ]
+
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert not res.skipped
+    assert not res.failed
+    assert sorted(res.moved) == [
+        ("inbox/IMG_2001.jpg", "Custom/Trip/sunset.jpg"),
+        ("inbox/IMG_2001.jpg.xmp", "Custom/Trip/sunset.jpg.xmp"),
+        ("inbox/clip.mp4", "Custom/Videos/beach.mp4"),
+        ("inbox/clip.xmp", "Custom/Videos/beach.xmp"),
+    ]
+    assert (root / "Custom/Trip/sunset.jpg").read_bytes() == b"jpg-2001"
+    assert (root / "Custom/Trip/sunset.jpg.xmp").read_bytes() == b"xmp-2001"
+    assert (root / "Custom/Videos/beach.mp4").read_bytes() == b"mp4-bytes"
+    assert (root / "Custom/Videos/beach.xmp").read_bytes() == b"clip-xmp"
+    assert not (root / "inbox").exists()
+
+    undo = undo_organize_run(catalog, res.run_id)
+    assert not undo.conflicts
+    assert not undo.failed
+    assert (root / "inbox/IMG_2001.jpg").read_bytes() == b"jpg-2001"
+    assert (root / "inbox/IMG_2001.jpg.xmp").read_bytes() == b"xmp-2001"
+    assert (root / "inbox/clip.mp4").read_bytes() == b"mp4-bytes"
+    assert (root / "inbox/clip.xmp").read_bytes() == b"clip-xmp"
+    assert not (root / "Custom").exists()
+    assert catalog.file(id_photo)["rel_path"] == "inbox/IMG_2001.jpg"
+    assert catalog.file(id_xmp)["rel_path"] == "inbox/IMG_2001.jpg.xmp"
+    assert catalog.file(id_vid)["rel_path"] == "inbox/clip.mp4"
+    assert catalog.file(id_vid_xmp)["rel_path"] == "inbox/clip.xmp"
+
+
+def test_sidecar_skipped_when_parent_hits_live_collision(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_photo = _seed_file(catalog, store.id, root, "inbox/IMG_3001.jpg", b"new-jpg")
+    id_xmp = _seed_file(catalog, store.id, root, "inbox/IMG_3001.jpg.xmp", b"new-xmp")
+    write(root, "Photos/2024/IMG_3001.jpg", b"existing-jpg")
+
+    rows = [
+        _plan_row(
+            "move",
+            id_photo,
+            "lib",
+            "inbox/IMG_3001.jpg",
+            "Photos/2024/IMG_3001.jpg",
+            rule="photo",
+        ),
+        _plan_row(
+            "move",
+            id_xmp,
+            "lib",
+            "inbox/IMG_3001.jpg.xmp",
+            "Photos/2024/IMG_3001.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of inbox/IMG_3001.jpg",
+        ),
+    ]
+
+    # Dry run skips both parent and Sidecar.
+    dry = apply_organize_plan(catalog, rows, dry_run=True)
+    assert dry.moved == []
+    assert dry.skipped == [
+        ("inbox/IMG_3001.jpg", "destination already exists"),
+        ("inbox/IMG_3001.jpg.xmp", "parent move was not executed"),
+    ]
+
+    # Real apply skips both parent and Sidecar and leaves neither moved.
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert res.moved == []
+    assert res.skipped == [
+        ("inbox/IMG_3001.jpg", "destination already exists"),
+        ("inbox/IMG_3001.jpg.xmp", "parent move was not executed"),
+    ]
+    assert (root / "inbox/IMG_3001.jpg").read_bytes() == b"new-jpg"
+    assert (root / "inbox/IMG_3001.jpg.xmp").read_bytes() == b"new-xmp"
+    assert (root / "Photos/2024/IMG_3001.jpg").read_bytes() == b"existing-jpg"
+    assert not (root / "Photos/2024/IMG_3001.jpg.xmp").exists()
+    assert catalog.file(id_photo)["rel_path"] == "inbox/IMG_3001.jpg"
+    assert catalog.file(id_xmp)["rel_path"] == "inbox/IMG_3001.jpg.xmp"
+
+
+def test_sidecar_keeps_collision_suffix_when_parent_unedited(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_p1 = _seed_file(catalog, store.id, root, "a/IMG_1234.jpg", b"p1")
+    id_s1 = _seed_file(catalog, store.id, root, "a/IMG_1234.jpg.xmp", b"s1")
+    id_p2 = _seed_file(catalog, store.id, root, "b/IMG_1234.jpg", b"p2")
+    id_s2 = _seed_file(catalog, store.id, root, "b/IMG_1234.jpg.xmp", b"s2")
+
+    rows = [
+        _plan_row("move", id_p1, "lib", "a/IMG_1234.jpg", "Photos/2024/IMG_1234.jpg"),
+        _plan_row(
+            "move",
+            id_s1,
+            "lib",
+            "a/IMG_1234.jpg.xmp",
+            "Photos/2024/IMG_1234.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of a/IMG_1234.jpg",
+        ),
+        _plan_row(
+            "move",
+            id_p2,
+            "lib",
+            "b/IMG_1234.jpg",
+            "Photos/2024/IMG_1234 (2).jpg",
+            reason="collision resolved",
+        ),
+        _plan_row(
+            "move",
+            id_s2,
+            "lib",
+            "b/IMG_1234.jpg.xmp",
+            "Photos/2024/IMG_1234 (2).jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of b/IMG_1234.jpg",
+        ),
+    ]
+
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert not res.skipped
+    assert not res.failed
+    assert (root / "Photos/2024/IMG_1234.jpg").read_bytes() == b"p1"
+    assert (root / "Photos/2024/IMG_1234.jpg.xmp").read_bytes() == b"s1"
+    assert (root / "Photos/2024/IMG_1234 (2).jpg").read_bytes() == b"p2"
+    assert (root / "Photos/2024/IMG_1234 (2).jpg.xmp").read_bytes() == b"s2"
+
+
+def test_sidecar_skipped_when_parent_fails_validation(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_photo = _seed_file(catalog, store.id, root, "inbox/bad.jpg", b"bad-jpg")
+    id_xmp = _seed_file(catalog, store.id, root, "inbox/bad.jpg.xmp", b"bad-xmp")
+
+    rows = [
+        _plan_row("move", id_photo, "lib", "inbox/bad.jpg", "../escape.jpg"),
+        _plan_row(
+            "move",
+            id_xmp,
+            "lib",
+            "inbox/bad.jpg.xmp",
+            "Photos/2024/bad.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of inbox/bad.jpg",
+        ),
+    ]
+
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert res.moved == []
+    assert any(src == "inbox/bad.jpg" for src, _ in res.skipped)
+    assert ("inbox/bad.jpg.xmp", "parent move was not executed") in res.skipped
+    assert (root / "inbox/bad.jpg").exists()
+    assert (root / "inbox/bad.jpg.xmp").exists()
+
+
+def test_sidecar_waits_for_chained_parent_and_skips_when_parent_blocked(
+    catalog: Catalog, tmp_path: Path
+) -> None:
+    """When a parent is behind a chain move that hits a live collision, the Sidecar
+    must wait for the parent and stay unmoved rather than executing early."""
+    root = tmp_path / "lib"
+    root.mkdir()
+    store = catalog.add_store("lib", str(root), provider="ssd", priority=100)
+
+    id_other = _seed_file(catalog, store.id, root, "b/IMG_1.jpg", b"other-jpg")
+    id_parent = _seed_file(catalog, store.id, root, "a/IMG_1.jpg", b"parent-jpg")
+    id_sidecar = _seed_file(catalog, store.id, root, "a/IMG_1.jpg.xmp", b"sidecar-xmp")
+
+    # Pre-create an unexpected live file blocking the head of the chain (c/IMG_1.jpg).
+    (root / "c").mkdir(parents=True, exist_ok=True)
+    (root / "c/IMG_1.jpg").write_bytes(b"live-blocker")
+
+    rows = [
+        _plan_row("move", id_other, "lib", "b/IMG_1.jpg", "c/IMG_1.jpg"),
+        _plan_row("move", id_parent, "lib", "a/IMG_1.jpg", "b/IMG_1.jpg"),
+        _plan_row(
+            "move",
+            id_sidecar,
+            "lib",
+            "a/IMG_1.jpg.xmp",
+            "b/IMG_1.jpg.xmp",
+            rule="sidecar",
+            reason="sidecar of a/IMG_1.jpg",
+        ),
+    ]
+
+    # Dry run: chain head collides -> parent collides -> sidecar stays unmoved.
+    dry = apply_organize_plan(catalog, rows, dry_run=True)
+    assert dry.moved == []
+    assert ("b/IMG_1.jpg", "destination already exists") in dry.skipped
+    assert ("a/IMG_1.jpg", "destination already exists") in dry.skipped
+    assert ("a/IMG_1.jpg.xmp", "parent move was not executed") in dry.skipped
+
+    # Real apply: neither parent nor Sidecar moves.
+    res = apply_organize_plan(catalog, rows)
+    assert res.run_id is not None
+    assert res.moved == []
+    assert ("b/IMG_1.jpg", "destination already exists") in res.skipped
+    assert ("a/IMG_1.jpg", "destination already exists") in res.skipped
+    assert ("a/IMG_1.jpg.xmp", "parent move was not executed") in res.skipped
+    assert (root / "a/IMG_1.jpg").read_bytes() == b"parent-jpg"
+    assert (root / "a/IMG_1.jpg.xmp").read_bytes() == b"sidecar-xmp"
+    assert not (root / "b/IMG_1.jpg.xmp").exists()
