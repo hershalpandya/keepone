@@ -51,10 +51,10 @@ lose files with `plan --delete-from hdd`.
 
 * **Both drives must be plugged in** when the duplicate and the kept copy are on
   different drives. Otherwise `apply` skips the row.
-* **Check rows inside code projects.** `plan` compares single files. If two projects hold the
-  same `LICENSE`, it proposes removing one. **Sidecars** of a photo or video always stay.
-  (Whole-unit protection for **Atomic Folders** and **Sidecar**-owning primaries is designed
-  for Slice 2.2; see [ADR-0007](adr/0007-whole-unit-protection.md).)
+* **Whole units are protected.** **Atomic Folders**, **Sidecars**, **Sidecar**-owning primary
+  photos/videos, and their hard-link aliases on the same Store are always kept in `plan`.
+  Editing a `plan.csv` row to remove one is refused by `apply` and `--cloud-list-dir`
+  ([ADR-0007](adr/0007-whole-unit-protection.md)).
 
 ### Undo and purge
 
@@ -104,10 +104,12 @@ not hash the source: files added or changed since the last `hash --all` are repo
 and are not copied, and the exit code is then 1. Google Docs and similar have no content to copy; they
 are counted, but do not change the exit code. Neither does anything in a `--dry-run`.
 
-> **Known limit.** Identical content is copied once, even inside code projects.
-> If two projects share a file, the second arrives in the Master without it.
-> Keep the original drives until this is solved (designed for Slice 2.2;
-> see [ADR-0007](adr/0007-whole-unit-protection.md)).
+**Atomic Folders** and **Sidecar** pairs are copied as whole units, even if their bytes already
+exist elsewhere in the Master. On `local -> local` consolidation, empty directories inside
+**Atomic Folders** are also carried over (cloud empty directories wait for Slice 2.3). Inside a
+whole unit, a destination collision is never renamed to `name (2).ext`: the entire colliding
+unit is skipped and reported as failed until resolved
+([ADR-0007](adr/0007-whole-unit-protection.md)).
 
 ## 4. Refill a drive
 

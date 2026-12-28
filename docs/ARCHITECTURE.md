@@ -60,6 +60,7 @@ flowchart TB
     EXEC["executor.py<br/>re-verify · Quarantine · undo · purge"]
     XFER["transfer.py<br/>consolidate · restore"]
     TAGS["tags*.py<br/>auto · rules · suggest · find · jsonl"]
+    UNITS["units.py<br/>Atomic Folders · Sidecar pairs"]
     ORG["organize.py + organize_rules.py<br/>→ organize.csv"]
     OEXEC["organize_exec.py<br/>move · undo"]
     RULES[/"rules.toml"/]
@@ -69,6 +70,7 @@ flowchart TB
     CLOUD --> RC
     Stores --> SCAN --> CAT --> MATCH
     MATCH --> REPORT & PLAN & XFER & TAGS
+    UNITS --> PLAN & EXEC & XFER & ORG & CLI
     PLAN --> HUMAN --> EXEC --> Stores
     RULES --> TAGS & ORG
     TAGS --> ORG --> HUMAN --> OEXEC -->|"Store.move()"| Stores
@@ -167,6 +169,7 @@ src/keepone/
   tags_suggest.py    starter rules from folder names
   tags_query.py      find, --where, summary
   tags_io.py         tags.jsonl export and import
+  units.py           Atomic Folder and Sidecar pair detection (shared)
   organize_rules.py  [layout] templates and [[override]]
   organize.py        organise plan: Atomic Folders, Sidecars, _Review → organize.csv
   organize_exec.py   apply and undo an organise plan
@@ -277,26 +280,20 @@ never leaves undone folders behind. Existing v4 **Catalogs** backfill `known_pat
 
 ```mermaid
 flowchart LR
-    subgraph Built["Built (Slices 0–2.1)"]
+    subgraph Built["Built (Slices 0–2.2)"]
         CAT[("catalog.db")]
+        UNITS["units.py<br/>Atomic Folders · Sidecar pairs"]
         TAGS["tags*.py"]
         ORG["organize*.py"]
         RULES[/"rules.toml"/]
     end
-    UNITS["Slice 2.2: units.py (designed)<br/>Atomic Folders · Sidecar pairs"]
     META["Slice 3: media metadata (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
     XMP[/"Slice 4: tags export-xmp<br/>writes Sidecars"/]
     UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
-    UNITS -.-> Built
     META -.-> TAGS
     TAGS -.-> XMP
     UI <-.-> CAT & RULES & ORG
 ```
-
-Slice 2.2 ([ADR-0007](adr/0007-whole-unit-protection.md), designed, not yet built) extracts pure
-**Atomic Folder** and **Sidecar** pair detection into a stdlib-only `src/keepone/units.py` module
-shared by `organize.py`, `transfer.py`, `planner.py`, `cli.py`, and `executor.py` so whole-unit
-protection carries no dependency on `organize.py`.
 
 Slice 3 will ship as an optional extra, `keepone[organize]`, so that the core keeps
 no Python dependencies. Slice status is in

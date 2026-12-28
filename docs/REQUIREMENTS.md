@@ -57,9 +57,9 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| M1 | Build **one consolidated Master library** containing every unique file (keeping **Atomic Folders** and **Sidecar** pairs whole even when member files share content with another copy; [ADR-0007](adr/0007-whole-unit-protection.md)). | 🟡 `consolidate` to a drive or a cloud folder currently copies every unique file once; whole-unit protection is designed in Slice 2.2, not yet built |
+| M1 | Build **one consolidated Master library** containing every unique file (keeping **Atomic Folders** and **Sidecar** pairs whole even when member files share content with another copy; [ADR-0007](adr/0007-whole-unit-protection.md)). | ✅ `consolidate` to a drive or a cloud folder copies unique loose files once and copies **Atomic Folders** and **Sidecar** pairs whole (Slice 2.2, [ADR-0007](adr/0007-whole-unit-protection.md)) |
 | M2 | Every copy into the Master is **verified** (size and fingerprint; byte comparison for cloud→cloud copies). | ✅ |
-| M3 | Never **overwrite** anything in the Master; a name clash becomes `name (2).ext` for loose files, or skips and fails the colliding **Atomic Folder** / **Sidecar** pair ([ADR-0007](adr/0007-whole-unit-protection.md)). | 🟡 `name (2).ext` built; whole-unit collision refusal is designed in Slice 2.2, not yet built |
+| M3 | Never **overwrite** anything in the Master; a name clash becomes `name (2).ext` for loose files, or skips and fails the colliding **Atomic Folder** / **Sidecar** pair ([ADR-0007](adr/0007-whole-unit-protection.md)). | ✅ `name (2).ext` for loose files; whole-unit collision refusal skips and fails colliding **Atomic Folders** and **Sidecar** pairs (Slice 2.2, [ADR-0007](adr/0007-whole-unit-protection.md)) |
 | M4 | Respect cloud limits: check free space first; cap the daily upload (Google ≈ 750 GB/day); resume by re-running. | ✅ `--max-transfer`, free-space check, idempotent |
 | M5 | **End state:** Cloud Master (`gdrive:KeepOne Library/`) is the central home for now; old SSD/HDD can be emptied and manually backed up / refilled later. | ✅ `restore` built if/when refilling |
 | M6 | **Never fewer than two verified copies** while wiping: wipe one drive at a time, verify before the next. | ✅ procedure in PLAN.md · each `restore` verifies every file |

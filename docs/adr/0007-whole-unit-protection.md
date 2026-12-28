@@ -1,6 +1,6 @@
 # Keep Atomic Folders and Sidecar pairs whole across consolidation and cleanup
 
-Strict deduplication ("every unique file exactly once", M1) splits **Atomic Folders** that share a file (such as `LICENSE`) and can orphan **Sidecars** from their primary photo or video during `consolidate` and `plan`. For Slice 2.2 (designed, not yet built), KeepOne treats **Atomic Folders** and `(primary photo/video, bound Sidecars)` pairs as indivisible units across `consolidate`, `plan`, `apply`, and cloud delete list export, matching `organize`.
+Strict deduplication ("every unique file exactly once", M1) splits **Atomic Folders** that share a file (such as `LICENSE`) and can orphan **Sidecars** from their primary photo or video during `consolidate` and `plan`. KeepOne treats **Atomic Folders** and `(primary photo/video, bound Sidecars)` pairs as indivisible units across `consolidate`, `plan`, `apply`, and cloud delete list export, matching `organize`.
 
 ## Considered Options
 

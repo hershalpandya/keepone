@@ -10,4 +10,4 @@
 ## Consequences
 
 - Original files are never modified; content hashes remain stable across all **Stores** forever.
-- **Sidecars** move with their primary file during `organize apply` / `undo`, and `plan` never proposes removing one. Whole-unit protection for **Sidecars** and their primary files during `consolidate`, `plan`, and `apply` is designed in [ADR-0007](0007-whole-unit-protection.md) (Slice 2.2, not yet built). An `.xmp` file without a primary file is an ordinary file.
+- **Sidecars** move with their primary file during `organize apply` / `undo`, and `plan` never proposes removing one. Whole-unit protection for **Sidecars** and their primary files during `consolidate`, `plan`, and `apply` is implemented in Slice 2.2 ([ADR-0007](0007-whole-unit-protection.md)). An `.xmp` file without a primary file is an ordinary file.
