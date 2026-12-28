@@ -398,9 +398,13 @@ def cmd_verify(args) -> int:
             )
             for p in res.corrupted[:50]:
                 echo(f"  CORRUPTED {p}")
+            for p in res.unreadable[:50]:
+                echo(f"  UNREADABLE {p}")
             for p in res.missing[:50]:
                 echo(f"  missing {p}")
-            return 0 if not (res.corrupted or res.missing) else 2
+            for w in res.warnings[:50]:
+                echo(f"  warning: {w}")
+            return 0 if not (res.corrupted or res.unreadable or res.missing or res.warnings) else 2
         echo(
             f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
             f"not hashed {res.not_hashed:,}"
@@ -411,7 +415,9 @@ def cmd_verify(args) -> int:
             echo(f"  UNREADABLE {p}")
         for p in res.missing[:50]:
             echo(f"  missing {p}")
-    return 0 if not (res.corrupted or res.unreadable or res.missing) else 2
+        for w in res.warnings[:50]:
+            echo(f"  warning: {w}")
+    return 0 if not (res.corrupted or res.unreadable or res.missing or res.warnings) else 2
 
 
 def _print_tag_result(

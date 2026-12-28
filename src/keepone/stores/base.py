@@ -85,6 +85,7 @@ class VerifyResult:
     unreadable: list[str] = field(default_factory=list)
     not_hashed: int = 0
     new: int = 0
+    warnings: list[str] = field(default_factory=list)
 
 
 class Store(ABC):

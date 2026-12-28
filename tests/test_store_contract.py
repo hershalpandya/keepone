@@ -745,3 +745,99 @@ def test_cloud_move_post_moveto_error_recovery(
             store.move("src.txt", "dst.txt")
     else:
         assert store.move("src.txt", "dst.txt") == "dst.txt"
+
+
+def test_cloud_verify_duplicate_paths(catalog: Catalog, tmp_path: Path, fake_rclone) -> None:
+    root = tmp_path / "cloud"
+    ok_data = b"ok payload"
+    dup_data = b"dup payload"
+    write(root, "ok.bin", ok_data)
+    write(root, "dup.bin", dup_data)
+    write(root, "extra_dup.bin", b"uncataloged dup")
+    rec = catalog.add_store("gd-dup", str(root), provider="gdrive")
+    for name, data in (("ok.bin", ok_data), ("dup.bin", dup_data)):
+        catalog.upsert_file(
+            rec.id,
+            name,
+            len(data),
+            1.0,
+            hashes={
+                "md5": hashlib.md5(data).hexdigest(),
+                "sha1": hashlib.sha1(data).hexdigest(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            },
+            seen_at=1.0,
+        )
+    catalog.commit()
+
+    dup_marker = root / ".fake-rclone-duplicates"
+    dup_marker.write_text("dup.bin\nextra_dup.bin\n")
+    store = catalog.open_store(rec.name)
+    assert isinstance(store, GoogleDriveStore)
+
+    res = store.verify(catalog)
+    assert res.ok == 1
+    assert res.corrupted == []
+    assert res.missing == []
+    assert res.not_hashed == 0
+    assert res.unreadable == ["dup.bin"]
+    assert res.new == 1
+    assert len(res.warnings) == 2
+    assert all("rclone dedupe" in w for w in res.warnings)
+    assert any("dup.bin" in w for w in res.warnings)
+    assert any("extra_dup.bin" in w for w in res.warnings)
+    assert store.duplicate_paths == frozenset({"dup.bin", "extra_dup.bin"})
+
+    dup_marker.unlink()
+    res = store.verify(catalog)
+    assert res.ok == 2
+    assert res.unreadable == []
+    assert res.warnings == []
+    assert store.duplicate_paths == frozenset()
+
+
+def test_cloud_holds_refuses_known_duplicates_without_extra_probes(
+    tmp_path: Path, fake_rclone, monkeypatch
+) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    root = tmp_path / "cloud"
+    dup_data = b"dup bytes"
+    clean_data = b"clean bytes"
+    sha_dup = hashlib.sha256(dup_data).hexdigest()
+    sha_clean = hashlib.sha256(clean_data).hexdigest()
+    write(root, "dup.bin", dup_data)
+    write(root, "clean.bin", clean_data)
+    dup_marker = root / ".fake-rclone-duplicates"
+    dup_marker.write_text("dup.bin\n")
+
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    list(store.list_entries())
+    assert store.duplicate_paths == frozenset({"dup.bin"})
+
+    real_run = cloud_mod.run_rclone
+    calls: list[list[str]] = []
+
+    def spy_run(args, *, capture=False, check=True):
+        calls.append(list(args))
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(cloud_mod, "run_rclone", spy_run)
+
+    assert store.holds("dup.bin", sha_dup) is False
+    assert calls == []
+
+    assert store.holds("clean.bin", sha_clean) is True
+    assert len(calls) == 1
+    assert calls[0][0] == "lsjson"
+    assert "--stat" in calls[0]
+    assert "--files-from-raw" not in calls[0]
+
+    dup_marker.unlink()
+    list(store.list_entries())
+    assert store.duplicate_paths == frozenset()
+    calls.clear()
+    assert store.holds("dup.bin", sha_dup) is True
+    assert len(calls) == 1
+    assert calls[0][0] == "lsjson"
+    assert "--stat" in calls[0]

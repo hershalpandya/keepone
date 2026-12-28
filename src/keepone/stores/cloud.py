@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from ..catalog import HASH_COLUMNS, remote_join, under_prefix
 from ..cloud import (
     RCLONE_HASHES,
+    duplicate_path_message,
     iter_lsjson,
     parse_lsjson_stat,
     parse_modtime,
@@ -37,6 +38,22 @@ class RcloneCloudStore(Store):
     HASH_ALGORITHMS: tuple[str, ...] = ()
     DAILY_UPLOAD_LIMIT_BYTES: int | None = None
     SUPPORTS_UNHASHABLE_DOCS: bool = False
+
+    def __init__(
+        self,
+        *,
+        id: int,
+        name: str,
+        provider: str,
+        root: str,
+        priority: int = 0,
+    ) -> None:
+        super().__init__(id=id, name=name, provider=provider, root=root, priority=priority)
+        self._duplicate_paths: frozenset[str] = frozenset()
+
+    @property
+    def duplicate_paths(self) -> frozenset[str]:
+        return self._duplicate_paths
 
     @property
     def capabilities(self) -> StoreCapabilities:
@@ -92,12 +109,13 @@ class RcloneCloudStore(Store):
         on_error: Callable[[str], None] | None = None,
         json_file: str | Path | None = None,
     ) -> Iterator[StoreEntry]:
-        del on_error
         prefixes = list(exclude_prefixes)
         if json_file is not None:
-            return self._iter_json_file(Path(json_file), prefixes=prefixes, on_skip=on_skip)
+            return self._iter_json_file(
+                Path(json_file), prefixes=prefixes, on_skip=on_skip, on_error=on_error
+            )
         self._require_available()
-        return self._iter_remote(prefixes=prefixes, on_skip=on_skip)
+        return self._iter_remote(prefixes=prefixes, on_skip=on_skip, on_error=on_error)
 
     def _iter_raw_entries(
         self,
@@ -105,7 +123,11 @@ class RcloneCloudStore(Store):
         *,
         prefixes: list[str],
         on_skip: Callable[[], None] | None,
+        on_error: Callable[[str], None] | None = None,
+        dup_paths: set[str] | None = None,
     ) -> Iterator[StoreEntry]:
+        seen_paths: set[str] = set()
+        dups = dup_paths if dup_paths is not None else set()
         for e in raw_entries:
             if e.get("IsDir"):
                 if on_skip is not None:
@@ -114,6 +136,13 @@ class RcloneCloudStore(Store):
             rel = e.get("Path") or e.get("Name")
             if not rel or under_prefix(rel, prefixes):
                 continue
+            if rel in seen_paths:
+                if rel not in dups:
+                    dups.add(rel)
+                    if on_error is not None:
+                        on_error(duplicate_path_message(rel))
+                continue
+            seen_paths.add(rel)
             size = int(e.get("Size", -1))
             hashes: dict[str, str] = {}
             for name, value in (e.get("Hashes") or {}).items():
@@ -135,19 +164,28 @@ class RcloneCloudStore(Store):
         *,
         prefixes: list[str],
         on_skip: Callable[[], None] | None,
+        on_error: Callable[[str], None] | None = None,
     ) -> Iterator[StoreEntry]:
+        dups: set[str] = set()
         with open(path, encoding="utf-8") as fh:
             yield from self._iter_raw_entries(
-                iter_lsjson(fh), prefixes=prefixes, on_skip=on_skip
+                iter_lsjson(fh),
+                prefixes=prefixes,
+                on_skip=on_skip,
+                on_error=on_error,
+                dup_paths=dups,
             )
+        self._duplicate_paths = frozenset(dups)
 
     def _iter_remote(
         self,
         *,
         prefixes: list[str],
         on_skip: Callable[[], None] | None,
+        on_error: Callable[[str], None] | None = None,
     ) -> Iterator[StoreEntry]:
         cmd = ["rclone", "lsjson", "-R", "--files-only", "--hash", "--no-mimetype", self.root]
+        dups: set[str] = set()
         with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8"
@@ -155,7 +193,11 @@ class RcloneCloudStore(Store):
             assert proc.stdout is not None
             try:
                 yield from self._iter_raw_entries(
-                    iter_lsjson(proc.stdout), prefixes=prefixes, on_skip=on_skip
+                    iter_lsjson(proc.stdout),
+                    prefixes=prefixes,
+                    on_skip=on_skip,
+                    on_error=on_error,
+                    dup_paths=dups,
                 )
             finally:
                 proc.stdout.close()
@@ -165,6 +207,7 @@ class RcloneCloudStore(Store):
                 raise RuntimeError(
                     f"rclone failed ({proc.returncode}): {errf.read().strip()[-2000:]}"
                 )
+        self._duplicate_paths = frozenset(dups)
 
     def free_bytes(self) -> int | None:
         self._require_available()
@@ -176,7 +219,10 @@ class RcloneCloudStore(Store):
     def holds(self, rel_path: str, sha256: str) -> bool:
         """Asks the provider again; ``False`` when it reports no SHA-256 or cannot be reached."""
         try:
-            entry = self._stat_path(self._validate_rel_path(rel_path), "--hash")
+            rel_norm = self._validate_rel_path(rel_path)
+            if rel_norm in self._duplicate_paths:
+                return False
+            entry = self._stat_path(rel_norm, "--hash")
         except (OSError, RuntimeError, ValueError):
             return False
         if entry is None or entry.get("IsDir"):
@@ -284,11 +330,19 @@ class RcloneCloudStore(Store):
         return removed
 
     def verify(self, catalog: Catalog) -> VerifyResult:
-        live = {e.rel_path: e for e in self.list_entries()}
+        dup_errors: list[str] = []
+        live = {e.rel_path: e for e in self.list_entries(on_error=dup_errors.append)}
+        dups = self._duplicate_paths
         cat_rows = list(catalog.files(self.id))
-        res = VerifyResult(new=len(set(live) - {r["rel_path"] for r in cat_rows}))
+        res = VerifyResult(
+            new=len(set(live) - {r["rel_path"] for r in cat_rows}),
+            warnings=dup_errors,
+        )
         for row in cat_rows:
             rel = row["rel_path"]
+            if rel in dups:
+                res.unreadable.append(rel)
+                continue
             cur = live.get(rel)
             if cur is None:
                 res.missing.append(rel)

@@ -96,18 +96,33 @@ def parse_modtime(value: str | None) -> float | None:
         return None
 
 
+def duplicate_path_message(rel_path: str) -> str:
+    return (
+        f"duplicate cloud filename {rel_path!r} (multiple objects share this path); "
+        "run 'rclone dedupe' before trusting or modifying it"
+    )
+
+
 def import_entries(
     catalog: Catalog, store: StoreRecord, entries: Iterable[dict], *, started: float | None = None, mark_missing: bool = True
 ) -> ImportStats:
     started = started or time.time()
     stats = ImportStats()
     nested = catalog.nested_prefixes(store)
+    seen_paths: set[str] = set()
+    dup_paths: set[str] = set()
     for e in entries:
         if e.get("IsDir"):
             continue
         rel = e.get("Path") or e.get("Name")
         if not rel or under_prefix(rel, nested):
             continue
+        if rel in seen_paths:
+            if rel not in dup_paths:
+                dup_paths.add(rel)
+                stats.errors.append(duplicate_path_message(rel))
+            continue
+        seen_paths.add(rel)
         size = int(e.get("Size", -1))
         hashes: dict[str, str] = {}
         for name, value in (e.get("Hashes") or {}).items():
@@ -123,7 +138,7 @@ def import_entries(
         stats.bytes += max(size, 0)
         if stats.files % 5000 == 0:
             catalog.commit()
-    if mark_missing:
+    if mark_missing and not dup_paths:
         stats.missing = catalog.mark_missing(store.id, started)
     catalog.commit()
     return stats

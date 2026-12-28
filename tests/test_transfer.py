@@ -1524,3 +1524,76 @@ def test_consolidate_case_insensitive_file_vs_dir_inside_atomic_folder_refused(c
     assert not res.complete
     assert todo == []
     assert any("case-insensitive collision" in why for _, why in res.failed)
+
+
+def test_consolidate_cloud_dst_refresh_duplicate_fails_closed(catalog, tmp_path, fake_rclone):
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    dup_bytes = b"same loose file\n"
+    proj_toml = b"[project]\nname = 'demo'\n"
+    app_py = b"print('hi')\n"
+
+    write(src_root, "dup.txt", dup_bytes)
+    write(src_root, "proj/pyproject.toml", proj_toml)
+    write(src_root, "proj/app.py", app_py)
+
+    write(dst_root, "src/dup.txt", dup_bytes)
+    write(dst_root, "src/proj/pyproject.toml", proj_toml)
+    write(dst_root, "src/proj/app.py", app_py)
+    (dst_root / ".fake-rclone-duplicates").write_text("src/dup.txt\nsrc/proj/app.py\n")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+    catalog.upsert_file(dst.id, "src/gone.txt", 5, 1.0, hashes={"md5": "0" * 32}, seen_at=1.0)
+    catalog.commit()
+
+    res = Transfer(catalog).consolidate(src, dst, dry_run=True)
+    assert "src/gone.txt" in {r["rel_path"] for r in catalog.files(dst.id)}
+    assert any("src/dup.txt" in w and "rclone dedupe" in w for w in res.warnings)
+    assert any("src/proj/app.py" in w and "rclone dedupe" in w for w in res.warnings)
+    assert all("could not read" not in w for w in res.warnings)
+    assert res.already_present == 1  # src/proj/pyproject.toml only; src/dup.txt is not trusted
+    assert ("dup.txt", "src/dup (2).txt") in res.planned
+    assert ("dup.txt", "src/dup.txt") not in res.planned
+    assert not res.complete
+    assert any(
+        p == "src/proj/app.py" and "rclone dedupe" in why and "proj" in why
+        for p, why in res.failed
+    )
+
+
+def test_consolidate_cloud_post_transfer_duplicate_fails_verification(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    import keepone.transfer as transfer_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    write(src_root, "newfile.txt", b"brand new payload\n")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    real_run = transfer_mod.run_rclone
+    dup_marker = dst_root / ".fake-rclone-duplicates"
+
+    def run_and_inject_dup(args, *, capture=False, check=True):
+        proc = real_run(args, capture=capture, check=check)
+        if args and args[0] == "copy":
+            dup_marker.write_text("src/newfile.txt\n")
+        return proc
+
+    monkeypatch.setattr(transfer_mod, "run_rclone", run_and_inject_dup)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert not res.complete
+    assert res.verified == []
+    assert any(
+        p == "src/newfile.txt" and "rclone dedupe" in why for p, why in res.failed
+    )
+    assert any("src/newfile.txt" in w and "rclone dedupe" in w for w in res.warnings)

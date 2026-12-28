@@ -269,3 +269,26 @@ def test_cli_cloud_consolidate_restore_and_verify(drives, tmp_path, fake_rclone,
     out = capsys.readouterr().out
     assert "CORRUPTED ssd/Music/song.mp3" in out
     assert "missing ssd/Docs/taxes.txt" in out
+
+
+def test_cli_verify_cloud_duplicates_warns_and_exits_2(tmp_path, fake_rclone, capsys):
+    db = str(tmp_path / "cat.db")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    cloud = tmp_path / "cloud"
+    write(cloud, "dup.txt", b"duplicate payload")
+    write(cloud, "ok.txt", b"ok payload")
+
+    assert run("add-store", "gdrive", str(cloud), "--provider", "gdrive") == 0
+    assert run("scan", "gdrive") == 0
+    capsys.readouterr()
+
+    (cloud / ".fake-rclone-duplicates").write_text("dup.txt\n")
+    assert run("verify", "gdrive") == 2
+    out = capsys.readouterr().out
+    assert "UNREADABLE dup.txt" in out
+    assert "warning:" in out
+    assert "rclone dedupe" in out
+    assert "OK 1;" in out

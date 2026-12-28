@@ -29,7 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
-from .cloud import has_line_break, run_rclone, write_files_from
+from .cloud import duplicate_path_message, has_line_break, run_rclone, write_files_from
 from .hashing import hash_file
 from .matching import Member, link_all
 from .scanner import hash_store, scan_store
@@ -246,6 +246,7 @@ def _check_unit_member(
     *,
     dst_case_insensitive: bool,
     taken_ci: set[str],
+    dst_duplicates: frozenset[str] = frozenset(),
 ) -> str:
     """Return ``'verified'``, ``'todo'``, or a collision reason for one whole-unit member."""
     if dest in dst_dirs:
@@ -255,6 +256,8 @@ def _check_unit_member(
         anc = "/".join(parts[:i])
         if anc in dst_by_path:
             return f"{label} skipped: ancestor path {anc!r} is a file on destination"
+    if dest in dst_duplicates:
+        return f"{label} skipped: {duplicate_path_message(dest)}"
 
     target: Path | None = None
     if dst_local is not None:
@@ -339,9 +342,17 @@ class Transfer:
             parts = p.split("/")
             for i in range(1, len(parts)):
                 dst_dirs.add("/".join(parts[:i]))
+        dst_duplicates = (
+            dst_store.duplicate_paths if isinstance(dst_store, RcloneCloudStore) else frozenset()
+        )
         taken = set(dst_by_path)
         taken_ci = {_fold_path(p) for p in taken} if dst_case_insensitive else set()
-        seen = {r["id"] for r in dst_rows if seen_since is None or r["seen_at"] >= seen_since}
+        seen = {
+            r["id"]
+            for r in dst_rows
+            if r["rel_path"] not in dst_duplicates
+            and (seen_since is None or r["seen_at"] >= seen_since)
+        }
         seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
         seen_paths_ci = (
             {_fold_path(p) for p in seen_paths} if dst_case_insensitive else None
@@ -461,6 +472,7 @@ class Transfer:
                     dst_local,
                     dst_case_insensitive=dst_case_insensitive,
                     taken_ci=taken_ci,
+                    dst_duplicates=dst_duplicates,
                 )
                 if outcome == "verified":
                     unit_verified.append(row)
@@ -598,10 +610,22 @@ class Transfer:
             unread = scan_store(self.catalog, dst_store).errors
             if dst_store.is_local:
                 hash_store(self.catalog, dst_store)
-            if unread:
+            dst_dups = (
+                dst_store.duplicate_paths
+                if isinstance(dst_store, RcloneCloudStore)
+                else frozenset()
+            )
+            for dup in sorted(dst_dups):
                 warnings.append(
-                    f"could not read {len(unread):,} place(s) on {dst_store.name!r}; "
-                    f"files there do not count as copied: {unread[0]}"
+                    f"{duplicate_path_message(dup)} on {dst_store.name!r}; "
+                    "it does not count as copied"
+                )
+            dup_msgs = {duplicate_path_message(dup) for dup in dst_dups}
+            other_unread = [e for e in unread if e not in dup_msgs]
+            if other_unread:
+                warnings.append(
+                    f"could not read {len(other_unread):,} place(s) on {dst_store.name!r}; "
+                    f"files there do not count as copied: {other_unread[0]}"
                 )
             if src_store.is_local:
                 # Files added since the last scan must at least be reported as not copied.
@@ -827,9 +851,30 @@ class Transfer:
             scan_store(self.catalog, dst_store)
             if isinstance(dst_store, LocalDiskStore):
                 hash_store(self.catalog, dst_store, all_files=True)
+            dst_dups = (
+                dst_store.duplicate_paths
+                if isinstance(dst_store, RcloneCloudStore)
+                else frozenset()
+            )
+            for dup in sorted(dst_dups):
+                msg = (
+                    f"{duplicate_path_message(dup)} on {dst_store.name!r}; "
+                    "it does not count as copied"
+                )
+                if msg not in res.warnings:
+                    res.warnings.append(msg)
 
             need_download_check: list[tuple[sqlite3.Row, str, sqlite3.Row]] = []
             for row, dest in todo:
+                if dest in dst_dups:
+                    res.failed.append(
+                        (
+                            dest,
+                            f"ambiguous duplicate path on destination {dst_store.name!r}; "
+                            "run 'rclone dedupe'",
+                        )
+                    )
+                    continue
                 m = self.catalog.db.execute(
                     "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1",
                     (dst_store.id, dest),

@@ -152,3 +152,106 @@ def test_scan_store_cloud_json_and_failed_rclone(catalog, tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="auth expired"):
         scan_store(catalog, g)
     assert sorted(r["rel_path"] for r in catalog.files(g.id)) == ["a.txt", "doc.gdoc"]
+
+
+def test_import_entries_duplicate_paths_keep_first_and_suppress_mark_missing(catalog):
+    g = catalog.add_store("gdrive", "gdrive:", provider="gdrive")
+    catalog.upsert_file(g.id, "gone.txt", 5, 1.0, hashes={"md5": "0" * 32}, seen_at=1.0)
+    catalog.commit()
+
+    stats = import_entries(
+        catalog,
+        g,
+        [
+            {"Path": "dup.txt", "Size": 10, "Hashes": {"md5": "a" * 32}},
+            {"Path": "dup.txt", "Size": 20, "Hashes": {"md5": "b" * 32}},
+            {"Path": "dup.txt", "Size": 30, "Hashes": {"md5": "c" * 32}},
+            {"Path": "ok.txt", "Size": 4, "Hashes": {"md5": "d" * 32}},
+        ],
+    )
+    assert stats.files == 2
+    assert stats.missing == 0
+    assert len(stats.errors) == 1
+    assert "dup.txt" in stats.errors[0] and "rclone dedupe" in stats.errors[0]
+    by_path = {r["rel_path"]: r for r in catalog.files(g.id)}
+    assert sorted(by_path) == ["dup.txt", "gone.txt", "ok.txt"]
+    assert by_path["dup.txt"]["size"] == 10
+    assert by_path["dup.txt"]["md5"] == "a" * 32
+
+
+def test_scan_store_duplicate_paths_json_and_remote_suppress_mark_missing(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    from conftest import write
+
+    # Part A: --json dump with duplicate path keeps first and suppresses mark_missing
+    g_json = catalog.add_store("gdrive-json", "gdrive:", provider="gdrive")
+    catalog.upsert_file(g_json.id, "gone.txt", 5, 1.0, hashes={"md5": "0" * 32}, seen_at=1.0)
+    catalog.commit()
+    dump = tmp_path / "dup.json"
+    dump.write_text(
+        lsjson(
+            [
+                {"Path": "dup.txt", "Size": 10, "Hashes": {"md5": "a" * 32}},
+                {"Path": "dup.txt", "Size": 20, "Hashes": {"md5": "b" * 32}},
+                {"Path": "ok.txt", "Size": 4, "Hashes": {"md5": "d" * 32}},
+            ]
+        )
+    )
+    st = scan_store(catalog, g_json, json_file=dump)
+    assert st.files == 2
+    assert st.missing == 0
+    assert len(st.errors) == 1
+    assert "dup.txt" in st.errors[0] and "rclone dedupe" in st.errors[0]
+    by_path = {r["rel_path"]: r for r in catalog.files(g_json.id)}
+    assert sorted(by_path) == ["dup.txt", "gone.txt", "ok.txt"]
+    assert by_path["dup.txt"]["size"] == 10
+    assert by_path["dup.txt"]["md5"] == "a" * 32
+
+    # Part B: live remote duplicate detection via fake_rclone
+    cloud_root = tmp_path / "cloud"
+    write(cloud_root, "dup.txt", b"first-copy")
+    write(cloud_root, "ok.txt", b"ok")
+    dup_marker = cloud_root / ".fake-rclone-duplicates"
+    dup_marker.write_text("dup.txt\n")
+    rec = catalog.add_store("gdrive-remote", str(cloud_root), provider="gdrive")
+    catalog.upsert_file(rec.id, "gone.txt", 5, 1.0, hashes={"md5": "0" * 32}, seen_at=1.0)
+    catalog.commit()
+
+    store = catalog.open_store(rec.name)
+    st = scan_store(catalog, store)
+    assert st.missing == 0
+    assert "gone.txt" in {r["rel_path"] for r in catalog.files(rec.id)}
+    assert store.duplicate_paths == frozenset({"dup.txt"})
+    assert len(st.errors) == 1
+    assert "dup.txt" in st.errors[0] and "rclone dedupe" in st.errors[0]
+
+    # Failed subsequent list_entries preserves previously observed duplicate_paths
+    import subprocess
+
+    import pytest
+
+    dup_marker.unlink()
+
+    class _FailingPopen:
+        def __init__(self, args, *, stderr=None, **_kwargs):
+            del args
+            self.stdout = io.StringIO("[]\n")
+            if stderr is not None:
+                stderr.write("auth expired\n")
+                stderr.flush()
+            self.returncode = 3
+
+        def wait(self):
+            return self.returncode
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", _FailingPopen)
+        with pytest.raises(RuntimeError, match="auth expired"):
+            list(store.list_entries())
+    assert store.duplicate_paths == frozenset({"dup.txt"})
+
+    # Rescanning cleanly after removing the duplicate clears duplicate_paths
+    st = scan_store(catalog, store)
+    assert st.errors == []
+    assert store.duplicate_paths == frozenset()
