@@ -169,8 +169,23 @@ def test_lsjson_list_modes_hide_markers_and_respect_flags(tmp_path: Path, fake_r
     )
     assert rec.returncode == 0
     rec_entries = json.loads(rec.stdout)
-    assert [e["Path"] for e in rec_entries] == ["nested/deep.txt", "top.txt"]
+    assert [(e["Path"], e["IsDir"]) for e in rec_entries] == [
+        ("nested", True),
+        ("nested/deep.txt", False),
+        ("top.txt", False),
+    ]
     assert all("MimeType" not in e and "ModTime" not in e for e in rec_entries)
+
+    rec_files_only = subprocess.run(
+        ["rclone", "lsjson", "-R", "--files-only", "--no-mimetype", "--no-modtime", str(root)],
+        capture_output=True,
+        text=True,
+    )
+    assert rec_files_only.returncode == 0
+    assert [e["Path"] for e in json.loads(rec_files_only.stdout)] == [
+        "nested/deep.txt",
+        "top.txt",
+    ]
 
     depth1 = subprocess.run(
         ["rclone", "lsjson", "--max-depth", "1", str(root)],
@@ -191,6 +206,51 @@ def test_lsjson_list_modes_hide_markers_and_respect_flags(tmp_path: Path, fake_r
     )
     assert files_only.returncode == 0
     assert [e["Path"] for e in json.loads(files_only.stdout)] == ["top.txt"]
+
+
+def test_mkdir_creates_nested_dirs_and_honors_fail_env(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "deep" / "nested" / "empty"
+    ok = subprocess.run(["rclone", "mkdir", str(target)], capture_output=True, text=True)
+    assert ok.returncode == 0
+    assert target.is_dir()
+
+    fake_rclone.setenv("FAKE_RCLONE_MKDIR_FAIL", "1")
+    blocked = tmp_path / "should_not_exist"
+    fail = subprocess.run(["rclone", "mkdir", str(blocked)], capture_output=True, text=True)
+    assert fail.returncode == 1
+    assert "mkdir failed (simulated)" in fail.stderr
+    assert not blocked.exists()
+
+
+def test_lsjson_recursive_emits_empty_dirs_unless_files_only(
+    tmp_path: Path, fake_rclone: Any
+) -> None:
+    del fake_rclone
+    root = tmp_path / "remote"
+    _write(root, "a/file.txt", b"data")
+    (root / "empty").mkdir(parents=True)
+    (root / "a" / "nested_empty").mkdir(parents=True)
+    (root / ".fake-rclone-hidden").mkdir(parents=True)
+
+    rec = subprocess.run(["rclone", "lsjson", "-R", str(root)], capture_output=True, text=True)
+    assert rec.returncode == 0
+    entries = json.loads(rec.stdout)
+    assert [(e["Path"], e["IsDir"]) for e in entries] == [
+        ("a", True),
+        ("a/file.txt", False),
+        ("a/nested_empty", True),
+        ("empty", True),
+    ]
+
+    files_only = subprocess.run(
+        ["rclone", "lsjson", "-R", "--files-only", str(root)],
+        capture_output=True,
+        text=True,
+    )
+    assert files_only.returncode == 0
+    assert [e["Path"] for e in json.loads(files_only.stdout)] == ["a/file.txt"]
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +325,7 @@ def test_gdocs_marker_and_env_emit_minus_one_and_empty_hashes(
     env_list = subprocess.run(
         ["rclone", "lsjson", "-R", "--hash", str(env_root)], capture_output=True, text=True
     )
-    env_entry = json.loads(env_list.stdout)[0]
+    env_entry = {e["Path"]: e for e in json.loads(env_list.stdout)}["notes/plan.doc"]
     assert env_entry["Size"] == -1
     assert env_entry["Hashes"] == {}
 

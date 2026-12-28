@@ -30,6 +30,8 @@ from store_contract_checks import (
 
 from keepone.catalog import Catalog, remote_join
 from keepone.cloud import parse_modtime, run_rclone
+from keepone.stores.cloud import RcloneCloudStore
+from keepone.stores.local import SSDStore
 
 pytestmark = [
     pytest.mark.real_rclone,
@@ -428,3 +430,91 @@ def test_probe_mkdir_empty_dir(tmp_path: Path, real_rclone_config: Path) -> None
     entry = json.loads(stat.stdout)
     print(f"PROBE mkdir [lsjson --stat]: {json.dumps(entry)}")
     assert entry["IsDir"] is True
+
+
+def test_real_rclone_carry_empty_dirs_local_and_cloud(
+    real_store: StoreFixture, tmp_path: Path, catalog: Catalog
+) -> None:
+    store = real_store.store
+    assert isinstance(store, RcloneCloudStore)
+
+    # Local -> real rclone cloud store (including .git/refs/heads and skipping symlinked dir).
+    local_root = tmp_path / "local_src"
+    outside = tmp_path / "outside"
+    (local_root / "repo/.git/refs/heads").mkdir(parents=True)
+    (local_root / "repo/empty/nested").mkdir(parents=True)
+    write(local_root, "repo/nonempty/file.txt", b"stay")
+    (outside / "secret").mkdir(parents=True)
+    os.symlink(outside, local_root / "repo/escape_link")
+    local_store = SSDStore(id=99, name="local-src", provider="ssd", root=str(local_root))
+
+    store.carry_empty_dirs("repo", "from_local", src_store=local_store)
+    assert (real_store.root / "from_local/.git/refs/heads").is_dir()
+    assert (real_store.root / "from_local/empty/nested").is_dir()
+    assert not (real_store.root / "from_local/nonempty").exists()
+    assert not (real_store.root / "from_local/escape_link").exists()
+
+    # Real rclone cloud -> another localtest: RcloneCloudStore.
+    write(real_store.root, "from_local/nonempty/cloud_file.txt", b"keep")
+    dst_root = tmp_path / "remote_dst"
+    dst_root.mkdir()
+    dst_rec = catalog.add_store("real-dst", f"localtest:{dst_root}", provider="rclone", priority=5)
+    dst_store = catalog.open_store(dst_rec.name)
+    assert isinstance(dst_store, RcloneCloudStore)
+
+    dst_store.carry_empty_dirs("from_local", "from_cloud", src_store=store)
+    assert (dst_root / "from_cloud/.git/refs/heads").is_dir()
+    assert (dst_root / "from_cloud/empty/nested").is_dir()
+    assert not (dst_root / "from_cloud/nonempty").exists()
+
+    # Real rclone rmdir returns rc=1 ("no such file or directory") for empty_parent/missing_child,
+    # which must NOT block removing empty_parent.
+    (real_store.root / "empty_parent").mkdir()
+    assert store.prune_empty_dirs(["empty_parent/missing_child"]) == 1
+    assert not (real_store.root / "empty_parent").exists()
+
+    # moved_trees removes empty .git/ directory skeletons recursively, while keeping trees with files.
+    (dst_root / "old_repo/.git/refs/heads").mkdir(parents=True)
+    assert dst_store.prune_empty_dirs(["old_repo"], moved_trees=["old_repo"]) == 4
+    assert not (dst_root / "old_repo").exists()
+    write(dst_root, "from_cloud/keep.txt", b"stay")
+    assert dst_store.prune_empty_dirs([], moved_trees=["from_cloud"]) == 0
+    assert (dst_root / "from_cloud/.git/refs/heads").is_dir()
+
+
+def test_real_rclone_lsjson_recursive_includes_empty_dirs(
+    tmp_path: Path, real_rclone_config: Path
+) -> None:
+    del real_rclone_config
+    root = tmp_path / "remote"
+    (root / "repo/.git/refs/heads").mkdir(parents=True)
+    write(root, "repo/file.txt", b"hello")
+
+    proc = run_rclone(
+        ["lsjson", "-R", "--no-mimetype", "--no-modtime", _remote(root)],
+        capture=True,
+        check=True,
+    )
+    entries = json.loads(proc.stdout)
+    by_path = {e["Path"]: e for e in entries}
+    assert by_path["repo/.git/refs/heads"]["IsDir"] is True
+    assert by_path["repo"]["IsDir"] is True
+    assert by_path["repo/file.txt"]["IsDir"] is False
+
+
+def test_real_rclone_verify_zero_byte_empty_hashes(real_store: StoreFixture) -> None:
+    write(real_store.root, "empty.txt", b"")
+    real_store.catalog.upsert_file(
+        real_store.record.id,
+        "empty.txt",
+        0,
+        None,
+        hashes={"sha256": hashlib.sha256(b"").hexdigest()},
+    )
+    real_store.catalog.commit()
+
+    res = real_store.store.verify(real_store.catalog)
+    assert res.ok == 1
+    assert res.not_hashed == 0
+    assert res.corrupted == []
+    assert res.missing == []

@@ -34,7 +34,7 @@ from .hashing import hash_file
 from .matching import Member, link_all
 from .scanner import hash_store, scan_store
 from .stores.base import Store, UnsupportedOperation
-from .stores.cloud import RcloneCloudStore
+from .stores.cloud import EmptyDirError, RcloneCloudStore
 from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
 from .units import (
@@ -173,6 +173,29 @@ def _require_available(store: Store) -> None:
         store._require_available()
     elif not store.is_available():
         raise FileNotFoundError(f"{store.root} is not available")
+
+
+def _rclone_transfer_warning(
+    cmd: str,
+    returncode: int,
+    *,
+    max_bytes: int | None,
+    verb: str,
+    path: str | None = None,
+) -> str:
+    if returncode == 8:
+        if max_bytes is not None:
+            return (
+                f"reached --max-transfer limit ({max_bytes:,} bytes); "
+                f"rerun to {verb} remaining files"
+            )
+        return (
+            f"rclone {cmd} stopped at transfer limit (exit code 8); "
+            f"rerun to {verb} remaining files"
+        )
+    if path is not None:
+        return f"rclone {cmd} {path} exited with {returncode}"
+    return f"rclone {cmd} exited with {returncode}; verification shows what is missing"
 
 
 def _store_spec(store: Store, rel: str = "") -> str:
@@ -646,8 +669,7 @@ class Transfer:
             return res
 
         if not todo:
-            if isinstance(src_store, LocalDiskStore) and isinstance(dst_store, LocalDiskStore):
-                self._carry_empty_dirs(src_store, dst_store, base, carry_folders, res)
+            self._carry_empty_dirs(src_store, dst_store, base, carry_folders, res)
             return res
 
         if not force:
@@ -668,14 +690,21 @@ class Transfer:
                 f"cannot transfer between {src_store.name!r} and {dst_store.name!r} without rclone"
             )
         self._consolidate_rclone(
-            src_store, dst_store, base, todo, res, max_transfer=max_transfer
+            src_store,
+            dst_store,
+            base,
+            todo,
+            res,
+            max_transfer=max_transfer,
+            max_bytes=max_bytes,
         )
+        self._carry_empty_dirs(src_store, dst_store, base, carry_folders, res)
         return res
 
     def _carry_empty_dirs(
         self,
-        src_store: LocalDiskStore,
-        dst_store: LocalDiskStore,
+        src_store: Store,
+        dst_store: Store,
         base: str,
         folders: list[tuple[AtomicFolder, bool]],
         res: ConsolidateResult,
@@ -688,7 +717,15 @@ class Transfer:
                 continue
             try:
                 dst_store.carry_empty_dirs(folder.folder_rel, dst_folder, src_store=src_store)
-            except (OSError, ValueError) as e:
+            except EmptyDirError as e:
+                why = str(e)
+                if dst_store.capabilities.supports_empty_dirs:
+                    res.failed.append((dst_folder, f"failed to carry empty directories: {why}"))
+                else:
+                    res.warnings.append(
+                        f"could not carry empty directories for {dst_folder}: {why}"
+                    )
+            except (OSError, RuntimeError, ValueError) as e:
                 why = getattr(e, "strerror", None) or str(e)
                 res.failed.append((dst_folder, f"failed to carry empty directories: {why}"))
 
@@ -794,6 +831,7 @@ class Transfer:
         res: ConsolidateResult,
         *,
         max_transfer: str | None,
+        max_bytes: int | None,
     ) -> None:
         if isinstance(dst_store, LocalDiskStore):
             _require_contained(dst_store, (dest for _, dest in todo))
@@ -806,7 +844,11 @@ class Transfer:
         straight = [(row, dest) for row, dest in todo if in_list(row, dest)]
         renamed = [(row, dest) for row, dest in todo if not in_list(row, dest)]
         extra = ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
+        gdocs = (
+            ["--drive-skip-gdocs"] if src_store.capabilities.supports_unhashable_docs else []
+        )
         dest_base = _store_spec(dst_store, base) if base else _store_spec(dst_store)
+        limit_hit = False
 
         with tempfile.TemporaryDirectory(prefix="keepone-") as tmp:
             listfile = Path(tmp) / "transfer.txt"
@@ -821,6 +863,7 @@ class Transfer:
                         str(listfile),
                         "--no-traverse",
                         "--ignore-existing",
+                        *gdocs,
                         *STATS,
                         *extra,
                     ],
@@ -828,25 +871,39 @@ class Transfer:
                 )
                 if p.returncode != 0:
                     res.warnings.append(
-                        f"rclone copy exited with {p.returncode}; "
-                        "verification shows what is missing"
+                        _rclone_transfer_warning(
+                            "copy", p.returncode, max_bytes=max_bytes, verb="transfer"
+                        )
                     )
-            for row, dest in renamed:
-                p = run_rclone(
-                    [
-                        "copyto",
-                        _store_spec(src_store, row["rel_path"]),
-                        _store_spec(dst_store, dest),
-                        "--ignore-existing",
-                        *STATS,
-                        *extra,
-                    ],
-                    check=False,
-                )
-                if p.returncode != 0:
-                    res.warnings.append(
-                        f"rclone copyto {row['rel_path']} exited with {p.returncode}"
+                    if p.returncode == 8:
+                        limit_hit = True
+            if not limit_hit:
+                for row, dest in renamed:
+                    p = run_rclone(
+                        [
+                            "copyto",
+                            _store_spec(src_store, row["rel_path"]),
+                            _store_spec(dst_store, dest),
+                            "--ignore-existing",
+                            *gdocs,
+                            *STATS,
+                            *extra,
+                        ],
+                        check=False,
                     )
+                    if p.returncode != 0:
+                        res.warnings.append(
+                            _rclone_transfer_warning(
+                                "copyto",
+                                p.returncode,
+                                max_bytes=max_bytes,
+                                verb="transfer",
+                                path=row["rel_path"],
+                            )
+                        )
+                        if p.returncode == 8:
+                            limit_hit = True
+                            break
 
             scan_store(self.catalog, dst_store)
             if isinstance(dst_store, LocalDiskStore):
@@ -1020,13 +1077,18 @@ class Transfer:
             extra = (
                 ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
             )
+            gdocs = (
+                ["--drive-skip-gdocs"]
+                if src_store.capabilities.supports_unhashable_docs
+                else []
+            )
             p = run_rclone(
                 [
                     "copy",
                     src_spec,
                     str(dst_path),
                     "--ignore-existing",
-                    "--drive-skip-gdocs",
+                    *gdocs,
                     *STATS,
                     *extra,
                 ],
@@ -1034,7 +1096,9 @@ class Transfer:
             )
             if p.returncode != 0:
                 res.warnings.append(
-                    f"rclone copy exited with {p.returncode}; verification shows what is missing"
+                    _rclone_transfer_warning(
+                        "copy", p.returncode, max_bytes=max_bytes, verb="restore"
+                    )
                 )
 
         scan_store(self.catalog, dst_store)

@@ -350,6 +350,8 @@ def test_consolidate_cloud_max_transfer_and_resume(cloud_setup):
     tx = Transfer(catalog)
     r1 = tx.consolidate(ssd, master, max_transfer="10K")
     assert not r1.complete
+    assert any("--max-transfer" in w for w in r1.warnings)
+    assert not any("exited with 8" in w for w in r1.warnings)
     assert 1 <= len(r1.verified) < len(r1.planned)
     assert len(r1.failed) == len(r1.planned) - len(r1.verified)
 
@@ -1597,3 +1599,336 @@ def test_consolidate_cloud_post_transfer_duplicate_fails_verification(
         p == "src/newfile.txt" and "rclone dedupe" in why for p, why in res.failed
     )
     assert any("src/newfile.txt" in w and "rclone dedupe" in w for w in res.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Issue #65: Cloud carry_empty_dirs, --drive-skip-gdocs gating, exit code 8
+# ---------------------------------------------------------------------------
+
+
+def test_consolidate_local_to_cloud_carries_empty_dirs_and_skips_symlinks(
+    catalog, tmp_path, fake_rclone
+):
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "gcloud"
+    write(src_root, "repo/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo/README.md", b"# Repo\n")
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (src_root / "repo/.git/link_dir").symlink_to(outside)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    tx = Transfer(catalog)
+    dry = tx.consolidate(src, dst, dry_run=True)
+    assert dry.planned
+    assert not (dst_root / "src/repo/.git/refs/heads").exists()
+
+    res = tx.consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/repo/.git/refs/heads").is_dir()
+    assert not (dst_root / "src/repo/.git/link_dir").exists()
+
+    # Remove the empty dir on dst and re-run with todo == []: must recreate it.
+    (dst_root / "src/repo/.git/refs/heads").rmdir()
+    res2 = tx.consolidate(src, dst)
+    assert res2.complete
+    assert res2.planned == []
+    assert (dst_root / "src/repo/.git/refs/heads").is_dir()
+
+
+def test_consolidate_cloud_to_cloud_carries_empty_dirs(catalog, tmp_path, fake_rclone):
+    src_root = tmp_path / "onedrive"
+    dst_root = tmp_path / "gcloud"
+    write(src_root, ".fake-rclone-hashes", b"quickxor")
+    write(src_root, "repo/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo/README.md", b"# Cloud Repo\n")
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src = catalog.add_store("od", str(src_root), provider="onedrive")
+    dst = catalog.add_store("gd", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "od/repo/.git/refs/heads").is_dir()
+
+
+def test_consolidate_cloud_empty_dir_active_unit_and_collision_guards(
+    catalog, tmp_path, fake_rclone
+):
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "gcloud"
+
+    write(src_root, "proj_a/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_a/big.bin", b"A" * 2048)
+    (src_root / "proj_a/.git/refs/heads").mkdir(parents=True)
+
+    write(src_root, "proj_b/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_b/big.bin", b"B" * 2048)
+    (src_root / "proj_b/.git/refs/heads").mkdir(parents=True)
+
+    write(src_root, "proj_clash/pyproject.toml", b"[project]\n")
+    write(src_root, "proj_clash/clash.txt", b"source-bytes")
+    (src_root / "proj_clash/.git/refs/heads").mkdir(parents=True)
+
+    write(dst_root, "src/proj_clash/clash.txt", b"different-dst-bytes")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    r1 = Transfer(catalog).consolidate(src, dst, max_transfer="1K")
+    assert not r1.complete
+    assert (dst_root / "src/proj_a/.git/refs/heads").is_dir()
+    assert not (dst_root / "src/proj_b/.git/refs/heads").exists()
+    assert not (dst_root / "src/proj_clash/.git/refs/heads").exists()
+
+
+@pytest.mark.parametrize(
+    ("provider", "expect_complete"),
+    [
+        ("rclone", True),
+        ("gdrive", False),
+        ("onedrive", False),
+    ],
+)
+def test_consolidate_cloud_empty_dir_mkdir_failure_by_provider(
+    catalog, tmp_path, fake_rclone, provider, expect_complete
+):
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / f"dst-{provider}"
+    write(src_root, "repo/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo/README.md", b"# Repo\n")
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider=provider)
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    fake_rclone.setenv("FAKE_RCLONE_MKDIR_FAIL", "1")
+    tx = Transfer(catalog)
+    res = tx.consolidate(src, dst)
+
+    if expect_complete:
+        assert res.complete is True
+        assert res.failed == []
+        assert any("empty directories" in w for w in res.warnings)
+    else:
+        assert res.complete is False
+        assert any(
+            p == "src/repo" and "failed to carry empty directories" in why
+            for p, why in res.failed
+        )
+        assert not (dst_root / "src/repo/.git/refs/heads").exists()
+        # Re-run after clearing the failure completes and creates the empty dirs.
+        fake_rclone.delenv("FAKE_RCLONE_MKDIR_FAIL")
+        res2 = tx.consolidate(src, dst)
+        assert res2.complete is True
+        assert res2.planned == []
+        assert (dst_root / "src/repo/.git/refs/heads").is_dir()
+
+
+def test_consolidate_generic_rclone_non_mkdir_error_still_fails(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    from keepone.stores.cloud import RcloneCloudStore
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "generic-dst"
+    write(src_root, "repo/.git/HEAD", b"ref: refs/heads/main\n")
+    write(src_root, "repo/README.md", b"# Repo\n")
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="rclone")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    def boom(self, src_dir, dst_dir, *, src_store=None):
+        raise RuntimeError("source listing failed")
+
+    monkeypatch.setattr(RcloneCloudStore, "carry_empty_dirs", boom)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete is False
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == "src/repo"
+    assert "failed to carry empty directories" in res.failed[0][1]
+    assert "source listing failed" in res.failed[0][1]
+
+
+@pytest.mark.parametrize(
+    ("provider", "expect_flag"),
+    [
+        ("gdrive", True),
+        ("onedrive", False),
+        ("rclone", False),
+    ],
+)
+def test_drive_skip_gdocs_flag_gating(
+    catalog, tmp_path, fake_rclone, monkeypatch, provider, expect_flag
+):
+    import keepone.transfer as transfer_mod
+
+    src_root = tmp_path / f"src-{provider}"
+    dst_root = tmp_path / f"dst-{provider}"
+    restore_root = tmp_path / f"restore-{provider}"
+    write(src_root, "straight.txt", b"straight content\n")
+    write(src_root, "dup.txt", b"source dup content\n")
+    write(dst_root, "src/dup.txt", b"existing different dup\n")
+    restore_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider=provider)
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    local_dst = catalog.add_store("local", str(restore_root), provider="ssd")
+    scan_store(catalog, src)
+    scan_store(catalog, dst)
+
+    calls: list[list[str]] = []
+    real_run = transfer_mod.run_rclone
+
+    def spy_run(args, *, capture=False, check=True):
+        calls.append(list(args))
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(transfer_mod, "run_rclone", spy_run)
+
+    tx = Transfer(catalog)
+    tx.consolidate(src, dst, refresh=False)
+    copy_calls = [c for c in calls if c and c[0] == "copy"]
+    copyto_calls = [c for c in calls if c and c[0] == "copyto"]
+    assert copy_calls and copyto_calls
+    for argv in copy_calls + copyto_calls:
+        assert ("--drive-skip-gdocs" in argv) is expect_flag
+
+    calls.clear()
+    tx.restore(src, local_dst, refresh=False)
+    restore_copy_calls = [c for c in calls if c and c[0] == "copy"]
+    assert restore_copy_calls
+    for argv in restore_copy_calls:
+        assert ("--drive-skip-gdocs" in argv) is expect_flag
+
+
+def test_consolidate_exit_8_on_copy_skips_renamed_copyto(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    import keepone.transfer as transfer_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    write(src_root, "big1.bin", b"A" * 2048)
+    write(src_root, "big2.bin", b"B" * 2048)
+    write(src_root, "dup.txt", b"new dup content\n")
+    write(dst_root, "src/dup.txt", b"existing different dup\n")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+    scan_store(catalog, dst)
+
+    calls: list[list[str]] = []
+    real_run = transfer_mod.run_rclone
+
+    def spy_run(args, *, capture=False, check=True):
+        calls.append(list(args))
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(transfer_mod, "run_rclone", spy_run)
+
+    res = Transfer(catalog).consolidate(src, dst, max_transfer="1K", refresh=False)
+    assert not res.complete
+    assert any("reached --max-transfer limit" in w for w in res.warnings)
+    assert not any("exited with 8" in w for w in res.warnings)
+    assert any(c and c[0] == "copy" for c in calls)
+    assert not any(c and c[0] == "copyto" for c in calls)
+
+
+def test_consolidate_exit_8_on_copyto_breaks_before_remaining(
+    catalog, tmp_path, fake_rclone, monkeypatch
+):
+    import keepone.transfer as transfer_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    write(src_root, "dup1.txt", b"A" * 2048)
+    write(src_root, "dup2.txt", b"B" * 2048)
+    write(dst_root, "src/dup1.txt", b"existing-1")
+    write(dst_root, "src/dup2.txt", b"existing-2")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+    scan_store(catalog, dst)
+
+    calls: list[list[str]] = []
+    real_run = transfer_mod.run_rclone
+
+    def spy_run(args, *, capture=False, check=True):
+        calls.append(list(args))
+        if args and args[0] == "copyto":
+            proc = real_run(args, capture=capture, check=False)
+            # Simulate hitting the transfer limit on the first copyto.
+            proc.returncode = 8
+            return proc
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(transfer_mod, "run_rclone", spy_run)
+
+    res = Transfer(catalog).consolidate(src, dst, max_transfer="1K", refresh=False)
+    assert not res.complete
+    assert any("reached --max-transfer limit" in w for w in res.warnings)
+    assert not any("exited with 8" in w for w in res.warnings)
+    copyto_calls = [c for c in calls if c and c[0] == "copyto"]
+    assert len(copyto_calls) == 1
+
+
+def test_restore_cloud_max_transfer_exit_8_warning(cloud_setup, tmp_path):
+    catalog, ssd, _, _, master, _, _ = cloud_setup
+    tx = Transfer(catalog)
+    tx.consolidate(ssd, master)
+
+    new = tmp_path / "restore-limit"
+    new.mkdir()
+    target = catalog.add_store("restore-limit", str(new), provider="ssd")
+
+    res = tx.restore(master, target, max_transfer="10K")
+    assert not res.complete
+    assert any(
+        "reached --max-transfer limit" in w and "restore remaining files" in w
+        for w in res.warnings
+    )
+    assert not any("exited with 8" in w for w in res.warnings)
+
+
+def test_exit_8_without_max_transfer_warning(cloud_setup, tmp_path, fake_rclone):
+    catalog, ssd, _, _, master, _, _ = cloud_setup
+    tx = Transfer(catalog)
+
+    fake_rclone.setenv("FAKE_RCLONE_FAIL_AFTER", "1")
+    r_cons = tx.consolidate(ssd, master)
+    assert not r_cons.complete
+    assert any("stopped at transfer limit (exit code 8)" in w for w in r_cons.warnings)
+
+    fake_rclone.delenv("FAKE_RCLONE_FAIL_AFTER")
+    assert tx.consolidate(ssd, master).complete
+
+    new = tmp_path / "restore-stop"
+    new.mkdir()
+    target = catalog.add_store("restore-stop", str(new), provider="ssd")
+    fake_rclone.setenv("FAKE_RCLONE_FAIL_AFTER", "1")
+    r_rest = tx.restore(master, target)
+    assert not r_rest.complete
+    assert any("stopped at transfer limit (exit code 8)" in w for w in r_rest.warnings)

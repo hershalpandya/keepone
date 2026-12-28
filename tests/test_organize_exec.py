@@ -799,6 +799,71 @@ def test_sidecar_keeps_collision_suffix_when_parent_unedited(
     assert (root / "Photos/2024/IMG_1234 (2).jpg.xmp").read_bytes() == b"s2"
 
 
+def test_cloud_organize_apply_and_undo_preserve_git_empty_dirs(
+    catalog: Catalog, tmp_path: Path, fake_rclone
+) -> None:
+    root = tmp_path / "gdrive-git"
+    root.mkdir()
+    store = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+
+    id_head = _seed_file(catalog, store.id, root, "inbox/repo/.git/HEAD", b"ref: refs/heads/main\n")
+    id_readme = _seed_file(catalog, store.id, root, "inbox/repo/README.md", b"# Repo\n")
+    (root / "inbox/repo/.git/refs/heads").mkdir(parents=True)
+
+    res = apply_organize_plan(
+        catalog,
+        [
+            _plan_row("move", id_head, "gd", "inbox/repo/.git/HEAD", "Code/repo/.git/HEAD"),
+            _plan_row("move", id_readme, "gd", "inbox/repo/README.md", "Code/repo/README.md"),
+        ],
+        prune=True,
+    )
+    assert res.run_id is not None
+    assert not res.failed
+    assert not res.warnings
+    assert (root / "Code/repo/.git/HEAD").read_bytes() == b"ref: refs/heads/main\n"
+    assert (root / "Code/repo/README.md").read_bytes() == b"# Repo\n"
+    assert (root / "Code/repo/.git/refs/heads").is_dir()
+    assert not (root / "inbox/repo").exists()
+
+    undo = undo_organize_run(catalog, res.run_id, prune=True)
+    assert not undo.conflicts
+    assert not undo.failed
+    assert not undo.warnings
+    assert (root / "inbox/repo/.git/HEAD").read_bytes() == b"ref: refs/heads/main\n"
+    assert (root / "inbox/repo/README.md").read_bytes() == b"# Repo\n"
+    assert (root / "inbox/repo/.git/refs/heads").is_dir()
+    assert not (root / "Code/repo").exists()
+
+
+def test_cloud_organize_apply_mkdir_failure_warns_and_keeps_old_repo_root(
+    catalog: Catalog, tmp_path: Path, fake_rclone
+) -> None:
+    root = tmp_path / "gdrive-git-fail"
+    root.mkdir()
+    store = catalog.add_store("gd", str(root), provider="gdrive", priority=100)
+
+    id_head = _seed_file(catalog, store.id, root, "inbox/repo/.git/HEAD", b"ref: refs/heads/main\n")
+    id_readme = _seed_file(catalog, store.id, root, "inbox/repo/README.md", b"# Repo\n")
+    (root / "inbox/repo/.git/refs/heads").mkdir(parents=True)
+
+    fake_rclone.setenv("FAKE_RCLONE_MKDIR_FAIL", "1")
+    res = apply_organize_plan(
+        catalog,
+        [
+            _plan_row("move", id_head, "gd", "inbox/repo/.git/HEAD", "Code/repo/.git/HEAD"),
+            _plan_row("move", id_readme, "gd", "inbox/repo/README.md", "Code/repo/README.md"),
+        ],
+        prune=True,
+    )
+    assert res.run_id is not None
+    assert not res.failed
+    assert (root / "Code/repo/.git/HEAD").read_bytes() == b"ref: refs/heads/main\n"
+    assert (root / "Code/repo/README.md").read_bytes() == b"# Repo\n"
+    assert any("could not copy empty folders" in w for w in res.warnings)
+    assert (root / "inbox/repo/.git/refs/heads").is_dir()
+
+
 def test_sidecar_skipped_when_parent_fails_validation(
     catalog: Catalog, tmp_path: Path
 ) -> None:

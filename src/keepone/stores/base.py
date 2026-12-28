@@ -63,6 +63,8 @@ class StoreCapabilities:
     supports_server_side_move: bool = False
     supports_quarantine: bool = False
     supports_free_space: bool = False
+    supports_empty_dirs: bool = True
+    supports_unhashable_docs: bool = False
     rclone_spec: str | None = None
     daily_upload_limit_bytes: int | None = None
 

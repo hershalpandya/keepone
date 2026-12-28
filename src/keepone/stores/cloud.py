@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import subprocess
 import tempfile
@@ -22,7 +23,15 @@ from ..cloud import (
     run_rclone_bytes,
 )
 from ..quickxor import normalize_quickxor
-from .base import Store, StoreCapabilities, StoreEntry, VerifyResult, ancestors, prune_candidates
+from .base import (
+    Store,
+    StoreCapabilities,
+    StoreEntry,
+    VerifyResult,
+    ancestors,
+    is_protected_path,
+    prune_candidates,
+)
 
 if TYPE_CHECKING:
     from ..catalog import Catalog
@@ -34,9 +43,22 @@ GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES = 750 * 1024**3
 _NOT_FOUND = (3, 4)
 
 
+class EmptyDirError(RuntimeError):
+    """Raised when ``rclone mkdir`` fails in ``carry_empty_dirs()``."""
+
+
+def _is_missing_error(returncode: int, stderr: str | None) -> bool:
+    """Return True when rclone reports a missing file or directory."""
+    if returncode in _NOT_FOUND:
+        return True
+    lower = (stderr or "").lower()
+    return "not found" in lower or "doesn't exist" in lower or "no such file" in lower
+
+
 class RcloneCloudStore(Store):
     HASH_ALGORITHMS: tuple[str, ...] = ()
     DAILY_UPLOAD_LIMIT_BYTES: int | None = None
+    SUPPORTS_EMPTY_DIRS: bool = True
     SUPPORTS_UNHASHABLE_DOCS: bool = False
 
     def __init__(
@@ -65,6 +87,8 @@ class RcloneCloudStore(Store):
             supports_server_side_move=True,
             supports_quarantine=False,
             supports_free_space=True,
+            supports_empty_dirs=self.SUPPORTS_EMPTY_DIRS,
+            supports_unhashable_docs=self.SUPPORTS_UNHASHABLE_DOCS,
             rclone_spec=self.root,
             daily_upload_limit_bytes=self.DAILY_UPLOAD_LIMIT_BYTES,
         )
@@ -297,25 +321,150 @@ class RcloneCloudStore(Store):
         )
         if proc.returncode != 0:
             detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-2000:]
-            lower = detail.lower()
-            if (
-                proc.returncode in _NOT_FOUND
-                or "not found" in lower
-                or "doesn't exist" in lower
-                or "no such file" in lower
-            ):
+            if _is_missing_error(proc.returncode, detail):
                 raise FileNotFoundError(f"file not found: {rel_path}")
             raise RuntimeError(f"rclone cat failed ({proc.returncode}): {detail}")
         return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
+
+    def _scan_remote_tree(
+        self, rel_norm: str, *, allow_missing: bool = False
+    ) -> tuple[set[str], set[str], bool] | None:
+        """List ``rel_norm`` recursively without MIME types or modtimes.
+
+        Returns ``(all_dirs, file_ancestors, has_files)``, or ``None`` when
+        ``allow_missing`` is true and the directory does not exist.
+        """
+        src_spec = remote_join(self.root, rel_norm) if rel_norm else self.root
+        cmd = ["rclone", "lsjson", "-R", "--no-mimetype", "--no-modtime", src_spec]
+        all_dirs: set[str] = set()
+        file_ancestors: set[str] = set()
+        has_files = False
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8"
+            )
+            assert proc.stdout is not None
+            try:
+                for e in iter_lsjson(proc.stdout):
+                    rel = (e.get("Path") or e.get("Name") or "").strip("/")
+                    if not rel:
+                        continue
+                    if e.get("IsDir"):
+                        all_dirs.add(rel)
+                    else:
+                        has_files = True
+                        if "/" in rel:
+                            file_ancestors.update(ancestors(posixpath.dirname(rel)))
+            finally:
+                proc.stdout.close()
+                proc.wait()
+            if proc.returncode != 0:
+                errf.seek(0)
+                detail = errf.read().strip()[-2000:]
+                if allow_missing and _is_missing_error(proc.returncode, detail):
+                    return None
+                raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
+        return all_dirs, file_ancestors, has_files
+
+    def carry_empty_dirs(
+        self, src_dir: str, dst_dir: str, *, src_store: Store | None = None
+    ) -> None:
+        from .local import LocalDiskStore
+
+        self.require_writable("write")
+        origin = self if src_store is None else src_store
+        dst_norm = self._validate_rel_path(dst_dir) if dst_dir else ""
+
+        all_dirs: set[str] = set()
+        file_ancestors: set[str] = set()
+
+        if isinstance(origin, LocalDiskStore):
+            src_root = origin.contained_path(src_dir) if src_dir else origin._require_available()
+
+            def _onerror(err: OSError) -> None:
+                raise err
+
+            for dirpath, dirnames, filenames in os.walk(
+                src_root, onerror=_onerror, followlinks=False
+            ):
+                dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                rel_dir = Path(dirpath).relative_to(src_root).as_posix()
+                if rel_dir == ".":
+                    rel_dir = ""
+                if rel_dir:
+                    all_dirs.add(rel_dir)
+                    if filenames:
+                        file_ancestors.update(ancestors(rel_dir))
+        elif isinstance(origin, RcloneCloudStore):
+            src_norm = origin._validate_rel_path(src_dir) if src_dir else ""
+            origin._require_available()
+            scanned = origin._scan_remote_tree(src_norm)
+            assert scanned is not None
+            all_dirs, file_ancestors, _ = scanned
+        else:
+            return
+
+        empty = all_dirs - file_ancestors
+        leaves = sorted(empty - {posixpath.dirname(d) for d in empty if "/" in d})
+        if not leaves:
+            return
+
+        self._require_available()
+        for rel in leaves:
+            target_rel = f"{dst_norm}/{rel}" if dst_norm else rel
+            target_norm = self._validate_rel_path(target_rel)
+            mkdir_proc = run_rclone(
+                ["mkdir", remote_join(self.root, target_norm)],
+                capture=True,
+                check=False,
+            )
+            if mkdir_proc.returncode != 0:
+                detail = (mkdir_proc.stderr or "").strip()[-2000:]
+                raise EmptyDirError(
+                    f"rclone mkdir {target_norm} failed ({mkdir_proc.returncode}): {detail}"
+                )
+
+    def _remove_empty_tree(self, rel_dir: str) -> int:
+        """Remove ``rel_dir`` when it holds nothing but directories."""
+        try:
+            rel_norm = self._validate_rel_path(rel_dir)
+        except ValueError:
+            return 0
+        scanned = self._scan_remote_tree(rel_norm, allow_missing=True)
+        if scanned is None:
+            return 0
+        all_dirs, _file_ancestors, has_files = scanned
+        if has_files:
+            return 0
+        targets = sorted(
+            (self._validate_rel_path(f"{rel_norm}/{d}") for d in all_dirs),
+            key=lambda d: (-d.count("/"), d),
+        )
+        targets.append(rel_norm)
+        removed = 0
+        for target in targets:
+            proc = run_rclone(
+                ["rmdir", "--retries", "1", remote_join(self.root, target)],
+                capture=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                removed += 1
+            elif _is_missing_error(proc.returncode, proc.stderr):
+                continue
+            else:
+                break
+        return removed
 
     def prune_empty_dirs(
         self, vacated: Iterable[str], *, moved_trees: Iterable[str] = ()
     ) -> int:
         """Remove vacated directories one by one: ``rclone rmdir`` refuses non-empty ones."""
         self._require_available()
-        removed = 0
+        trees = [t for t in moved_trees if not is_protected_path(t)]
+        removed = sum(self._remove_empty_tree(t) for t in trees)
         occupied: set[str] = set()
-        for rel in prune_candidates([*vacated, *moved_trees]):
+        for rel in prune_candidates([*vacated, *trees]):
             if rel in occupied:
                 continue
             proc = run_rclone(
@@ -325,7 +474,7 @@ class RcloneCloudStore(Store):
             )
             if proc.returncode == 0:
                 removed += 1
-            elif proc.returncode not in _NOT_FOUND:
+            elif not _is_missing_error(proc.returncode, proc.stderr):
                 occupied.update(ancestors(posixpath.dirname(rel)))
         return removed
 
@@ -356,6 +505,8 @@ class RcloneCloudStore(Store):
                     res.ok += 1
                 else:
                     res.corrupted.append(rel)
+            elif row["size"] == 0 and not cur.hashes:
+                res.ok += 1
             else:
                 res.not_hashed += 1
         return res
@@ -373,3 +524,4 @@ class OneDriveStore(RcloneCloudStore):
 
 class GenericRcloneStore(RcloneCloudStore):
     HASH_ALGORITHMS = ()
+    SUPPORTS_EMPTY_DIRS = False

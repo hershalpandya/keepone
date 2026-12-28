@@ -207,17 +207,27 @@ def check_prune_empty_dirs(fx: StoreFixture) -> None:
     root = fx.root
     (root / "moved/deep/leaf").mkdir(parents=True)
     (root / "moved2").mkdir(parents=True)
+    (root / "empty_parent").mkdir(parents=True)
     (root / "untouched/by-this-run").mkdir(parents=True)
     (root / ".keepone/meta").mkdir(parents=True)
     (root / QUARANTINE_DIR / "run-1").mkdir(parents=True)
     write(root, "keep/sub/file.txt", b"stay")
 
-    vacated = ["moved/deep/leaf", "moved2", "keep/sub", ".keepone/meta", "", "gone/already"]
-    assert fx.store.prune_empty_dirs(vacated) == 4
+    vacated = [
+        "moved/deep/leaf",
+        "moved2",
+        "empty_parent/missing_child",
+        "keep/sub",
+        ".keepone/meta",
+        "",
+        "gone/already",
+    ]
+    assert fx.store.prune_empty_dirs(vacated) == 5
 
     assert root.is_dir()
     assert not (root / "moved").exists()
     assert not (root / "moved2").exists()
+    assert not (root / "empty_parent").exists()
     # Empty folders this run did not vacate belong to the user.
     assert (root / "untouched/by-this-run").is_dir()
     assert (root / "keep/sub/file.txt").read_bytes() == b"stay"

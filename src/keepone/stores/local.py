@@ -143,6 +143,8 @@ class LocalDiskStore(Store):
             supports_server_side_move=False,
             supports_quarantine=writable,
             supports_free_space=True,
+            supports_empty_dirs=True,
+            supports_unhashable_docs=False,
             rclone_spec=self.root,
         )
 

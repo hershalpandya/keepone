@@ -42,6 +42,7 @@ from keepone.stores import (
 from keepone.stores import registry as store_registry
 from keepone.stores.cloud import (
     GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES,
+    EmptyDirError,
     GenericRcloneStore,
     GoogleDriveStore,
     OneDriveStore,
@@ -416,6 +417,8 @@ def test_contract_capabilities(any_store: StoreFixture) -> None:
         assert caps.supports_local_hash is True
         assert caps.supports_quarantine is True
         assert caps.supports_server_side_move is False
+        assert caps.supports_empty_dirs is True
+        assert caps.supports_unhashable_docs is False
         assert caps.hash_algorithms == ("sha256", "md5", "sha1", "quickxor")
         assert caps.daily_upload_limit_bytes is None
     elif any_store.provider == "gdrive":
@@ -425,9 +428,10 @@ def test_contract_capabilities(any_store: StoreFixture) -> None:
         assert caps.supports_local_hash is False
         assert caps.supports_quarantine is False
         assert caps.supports_server_side_move is True
+        assert caps.supports_empty_dirs is True
+        assert caps.supports_unhashable_docs is True
         assert caps.hash_algorithms == ("md5", "sha1", "sha256")
         assert caps.daily_upload_limit_bytes == GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES
-        assert s.SUPPORTS_UNHASHABLE_DOCS is True
     elif any_store.provider == "onedrive":
         assert isinstance(s, OneDriveStore)
         assert isinstance(s, RcloneCloudStore)
@@ -435,9 +439,10 @@ def test_contract_capabilities(any_store: StoreFixture) -> None:
         assert caps.supports_local_hash is False
         assert caps.supports_quarantine is False
         assert caps.supports_server_side_move is True
+        assert caps.supports_empty_dirs is True
+        assert caps.supports_unhashable_docs is False
         assert caps.hash_algorithms == ("quickxor",)
         assert caps.daily_upload_limit_bytes is None
-        assert s.SUPPORTS_UNHASHABLE_DOCS is False
     else:
         assert isinstance(s, GenericRcloneStore)
         assert isinstance(s, RcloneCloudStore)
@@ -445,9 +450,10 @@ def test_contract_capabilities(any_store: StoreFixture) -> None:
         assert caps.supports_local_hash is False
         assert caps.supports_quarantine is False
         assert caps.supports_server_side_move is True
+        assert caps.supports_empty_dirs is False
+        assert caps.supports_unhashable_docs is False
         assert caps.hash_algorithms == ()
         assert caps.daily_upload_limit_bytes is None
-        assert s.SUPPORTS_UNHASHABLE_DOCS is False
 
 
 def test_contract_is_available(any_store: StoreFixture) -> None:
@@ -841,3 +847,206 @@ def test_cloud_holds_refuses_known_duplicates_without_extra_probes(
     assert len(calls) == 1
     assert calls[0][0] == "lsjson"
     assert "--stat" in calls[0]
+
+
+def test_cloud_carry_empty_dirs_from_local(tmp_path: Path, fake_rclone, monkeypatch) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    outside = tmp_path / "outside"
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    (src_root / "repo/empty/nested").mkdir(parents=True)
+    write(src_root, "repo/nonempty/file.txt", b"stay")
+    (outside / "secret_empty").mkdir(parents=True)
+    os.symlink(outside, src_root / "repo/escape_link")
+    dst_root.mkdir()
+
+    src_store = SSDStore(id=1, name="src", provider="ssd", root=str(src_root))
+    dst_store = GoogleDriveStore(id=2, name="gd", provider="gdrive", root=str(dst_root))
+
+    real_run = cloud_mod.run_rclone
+    mkdir_targets: list[str] = []
+
+    def spy_run(args, *, capture=False, check=True):
+        if args and args[0] == "mkdir":
+            mkdir_targets.append(args[1])
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(cloud_mod, "run_rclone", spy_run)
+
+    dst_store.carry_empty_dirs("repo", "backup/repo", src_store=src_store)
+    assert (dst_root / "backup/repo/.git/refs/heads").is_dir()
+    assert (dst_root / "backup/repo/empty/nested").is_dir()
+    assert not (dst_root / "backup/repo/nonempty").exists()
+    assert not (dst_root / "backup/repo/escape_link").exists()
+    assert not (dst_root / "backup/repo/escape_link/secret_empty").exists()
+    assert sorted(Path(t).relative_to(dst_root).as_posix() for t in mkdir_targets) == [
+        "backup/repo/.git/refs/heads",
+        "backup/repo/empty/nested",
+    ]
+
+    # Empty src_dir="" and empty dst_dir="" carry from root into root.
+    dst_empty = tmp_path / "dst_empty"
+    dst_empty.mkdir()
+    dst_empty_store = OneDriveStore(id=3, name="od", provider="onedrive", root=str(dst_empty))
+    mkdir_targets.clear()
+    dst_empty_store.carry_empty_dirs("", "", src_store=src_store)
+    assert (dst_empty / "repo/.git/refs/heads").is_dir()
+    assert (dst_empty / "repo/empty/nested").is_dir()
+    assert not (dst_empty / "repo/nonempty").exists()
+    assert not (dst_empty / "repo/escape_link").exists()
+
+    # Traversal / escape paths are refused.
+    for bad in ("../escape", "a/../b", "/abs"):
+        with pytest.raises(ValueError):
+            dst_store.carry_empty_dirs("repo", bad, src_store=src_store)
+    with pytest.raises(ValueError):
+        dst_store.carry_empty_dirs("../escape", "dst", src_store=src_store)
+
+
+def test_cloud_carry_empty_dirs_from_cloud(tmp_path: Path, fake_rclone, monkeypatch) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    src_root = tmp_path / "src_cloud"
+    dst_root = tmp_path / "dst_cloud"
+    (src_root / "repo/.git/refs/heads").mkdir(parents=True)
+    (src_root / "repo/empty/deep").mkdir(parents=True)
+    write(src_root, "repo/nonempty/file.txt", b"data")
+    dst_root.mkdir()
+
+    src_store = GoogleDriveStore(id=1, name="gd-src", provider="gdrive", root=str(src_root))
+    dst_store = OneDriveStore(id=2, name="od-dst", provider="onedrive", root=str(dst_root))
+
+    real_run = cloud_mod.run_rclone
+    mkdir_calls: list[list[str]] = []
+
+    def spy_run(args, *, capture=False, check=True):
+        if args and args[0] == "mkdir":
+            mkdir_calls.append(list(args))
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(cloud_mod, "run_rclone", spy_run)
+
+    # Cloud -> cloud with explicit dst_dir.
+    dst_store.carry_empty_dirs("repo", "copy/repo", src_store=src_store)
+    assert (dst_root / "copy/repo/.git/refs/heads").is_dir()
+    assert (dst_root / "copy/repo/empty/deep").is_dir()
+    assert not (dst_root / "copy/repo/nonempty").exists()
+    assert sorted(Path(c[1]).relative_to(dst_root).as_posix() for c in mkdir_calls) == [
+        "copy/repo/.git/refs/heads",
+        "copy/repo/empty/deep",
+    ]
+
+    # src_store=None defaults to self, and dst_dir="" targets root.
+    mkdir_calls.clear()
+    src_store.carry_empty_dirs("repo", "")
+    assert (src_root / ".git/refs/heads").is_dir()
+    assert (src_root / "empty/deep").is_dir()
+    assert not (src_root / "nonempty").exists()
+
+    # Source tree with no empty directories exits early without calling mkdir.
+    no_empty_root = tmp_path / "no_empty"
+    write(no_empty_root, "only/files/here.txt", b"hello")
+    no_empty_store = GoogleDriveStore(id=3, name="gd-ne", provider="gdrive", root=str(no_empty_root))
+    mkdir_calls.clear()
+    dst_store.carry_empty_dirs("only", "no_empty_dst", src_store=no_empty_store)
+    assert mkdir_calls == []
+    assert not (dst_root / "no_empty_dst").exists()
+
+
+def test_cloud_carry_empty_dirs_errors_and_unrelated_src(
+    tmp_path: Path, fake_rclone, monkeypatch
+) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    src_root = tmp_path / "src"
+    dst_root = tmp_path / "dst"
+    (src_root / "proj/empty").mkdir(parents=True)
+    dst_root.mkdir()
+
+    src_store = SSDStore(id=1, name="src", provider="ssd", root=str(src_root))
+    generic_dst = GenericRcloneStore(id=2, name="rc", provider="rclone", root=str(dst_root))
+
+    # rclone mkdir failure raises EmptyDirError even on GenericRcloneStore.
+    monkeypatch.setenv("FAKE_RCLONE_MKDIR_FAIL", "1")
+    with pytest.raises(EmptyDirError, match="rclone mkdir"):
+        generic_dst.carry_empty_dirs("proj", "out", src_store=src_store)
+
+    # Offline destination raises FileNotFoundError (NOT EmptyDirError) even on GenericRcloneStore.
+    monkeypatch.delenv("FAKE_RCLONE_MKDIR_FAIL", raising=False)
+    missing_dst = GenericRcloneStore(
+        id=3, name="missing", provider="rclone", root=str(tmp_path / "does-not-exist")
+    )
+    with pytest.raises(FileNotFoundError):
+        missing_dst.carry_empty_dirs("proj", "out", src_store=src_store)
+
+    # Unrelated non-local, non-cloud Store subclass is a no-op.
+    real_run = cloud_mod.run_rclone
+    mkdir_calls: list[list[str]] = []
+
+    def spy_run(args, *, capture=False, check=True):
+        if args and args[0] == "mkdir":
+            mkdir_calls.append(list(args))
+        return real_run(args, capture=capture, check=check)
+
+    monkeypatch.setattr(cloud_mod, "run_rclone", spy_run)
+    unrelated = _ReadOnlyStore(id=4, name="ro", provider="custom", root="ro:")
+    generic_dst.carry_empty_dirs("proj", "out", src_store=unrelated)
+    assert mkdir_calls == []
+
+
+def test_cloud_verify_zero_byte_empty_hashes(
+    catalog: Catalog, tmp_path: Path, fake_rclone, monkeypatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "empty_hashed.bin", b"")
+    write(root, "empty_unhashed.bin", b"")
+    write(root, "nonempty_unhashed.bin", b"abc")
+    write(root, "size_mismatch.bin", b"not-empty")
+
+    rec = catalog.add_store("gd-empty", str(root), provider="gdrive")
+    empty_sha256 = hashlib.sha256(b"").hexdigest()
+    catalog.upsert_file(rec.id, "empty_hashed.bin", 0, None, hashes={"sha256": empty_sha256})
+    catalog.upsert_file(rec.id, "empty_unhashed.bin", 0, None)
+    catalog.upsert_file(rec.id, "nonempty_unhashed.bin", 3, None)
+    catalog.upsert_file(rec.id, "size_mismatch.bin", 0, None, hashes={"sha256": empty_sha256})
+    catalog.commit()
+
+    store = catalog.open_store(rec.name)
+    assert isinstance(store, GoogleDriveStore)
+
+    # When remote omits hashes for 0-byte files: matching 0-byte rows count as ok,
+    # non-empty unhashed stays not_hashed, and 0-byte vs non-zero live stays corrupted.
+    monkeypatch.setenv("FAKE_RCLONE_OMIT_EMPTY_HASHES", "1")
+    res = store.verify(catalog)
+    assert res.ok == 2
+    assert res.not_hashed == 1
+    assert res.corrupted == ["size_mismatch.bin"]
+    assert res.missing == []
+
+    # Without OMIT_EMPTY_HASHES (remote emits hashes for 0-byte files):
+    # mismatched hash on a 0-byte file counts as corrupted, and unhashed 0-byte row
+    # with non-empty remote hashes still counts as not_hashed.
+    monkeypatch.delenv("FAKE_RCLONE_OMIT_EMPTY_HASHES", raising=False)
+    catalog.upsert_file(rec.id, "empty_hashed.bin", 0, None, hashes={"sha256": "0" * 64})
+    catalog.commit()
+    res_with_hashes = store.verify(catalog)
+    assert res_with_hashes.ok == 0
+    assert res_with_hashes.not_hashed == 2
+    assert sorted(res_with_hashes.corrupted) == ["empty_hashed.bin", "size_mismatch.bin"]
+    assert res_with_hashes.missing == []
+
+
+def test_cloud_prune_empty_dirs_missing_child_does_not_block_parent(
+    tmp_path: Path, fake_rclone
+) -> None:
+    root = tmp_path / "cloud"
+    (root / "parent").mkdir(parents=True)
+    write(root, "busy/child.txt", b"keep")
+
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+    removed = store.prune_empty_dirs(["parent/missing", "busy"])
+    assert removed == 1
+    assert not (root / "parent").exists()
+    assert (root / "busy/child.txt").read_bytes() == b"keep"

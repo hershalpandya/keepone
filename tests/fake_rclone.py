@@ -3,6 +3,7 @@
 Behaviour switches (environment variables):
   FAKE_RCLONE_CORRUPT=substr      flip one byte of every copied file whose path contains substr
   FAKE_RCLONE_FAIL_AFTER=N        copy only N files, then exit 8 (like an interrupted transfer)
+  FAKE_RCLONE_MKDIR_FAIL=1        every `mkdir` fails
   FAKE_RCLONE_RMDIR_FAIL=1        every `rmdir` fails
   FAKE_RCLONE_FREE=bytes          free space reported by `about`
   FAKE_RCLONE_MISSING_FILE_RC=N   return exit code N for missing paths on `lsjson`, `lsjson --stat`,
@@ -431,8 +432,35 @@ def run_main(
                     emit_file(p.name, p, types)
         else:
             types = hash_types(root)
-            for rel, p in sorted(walk(root)):
-                emit_file(rel, p, types)
+            files_only = "--files-only" in args
+            entries: list[tuple[str, bool, Path]] = []
+            for dirpath, dirs, files in os.walk(root):
+                dirs[:] = [d for d in dirs if not _is_marker(d)]
+                if not files_only:
+                    for d in dirs:
+                        dp = Path(dirpath) / d
+                        entries.append((dp.relative_to(root).as_posix(), True, dp))
+                for f in files:
+                    if _is_marker(f):
+                        continue
+                    fp = Path(dirpath) / f
+                    entries.append((fp.relative_to(root).as_posix(), False, fp))
+            for rel, is_dir, p in sorted(entries, key=lambda item: item[0]):
+                if is_dir:
+                    lines.append(
+                        json.dumps(
+                            _make_dir_entry(
+                                rel,
+                                p.name,
+                                p,
+                                no_mimetype=no_mimetype,
+                                no_modtime=no_modtime,
+                                time_trunc=time_trunc,
+                            )
+                        )
+                    )
+                else:
+                    emit_file(rel, p, types)
 
         _write_text(out_stream, "[\n" + ",\n".join(lines) + "\n]\n")
         return 0
@@ -541,6 +569,14 @@ def run_main(
             data = data[: int(head)]
         out_stream.write(data)
         out_stream.flush()
+        return 0
+
+    if cmd == "mkdir":
+        target = Path(pos[0])
+        if active_env.get("FAKE_RCLONE_MKDIR_FAIL"):
+            _write_text(err_stream, f"mkdir failed (simulated): {target}\n")
+            return 1
+        target.mkdir(parents=True, exist_ok=True)
         return 0
 
     if cmd == "rmdir":
