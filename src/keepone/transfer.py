@@ -34,7 +34,7 @@ from .stores.base import Store, UnsupportedOperation
 from .stores.cloud import RcloneCloudStore
 from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
-from .units import AtomicFolder, detect_atomic_folders, find_owning_atomic_folder
+from .units import AtomicFolder, bind_sidecars, detect_atomic_folders, find_owning_atomic_folder
 
 STATS = ["--stats", "1m", "--stats-one-line"]
 
@@ -220,7 +220,7 @@ class Transfer:
         *,
         seen_since: float | None = None,
     ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]], list[AtomicFolder]]:
-        """Two-pass consolidate planner: Atomic Folders first (copied whole), then loose files."""
+        """Two-pass consolidate planner: whole units first, then loose files."""
         src_store = _resolve_store(src)
         dst_store = _resolve_store(dst)
         dst_local = (
@@ -268,26 +268,38 @@ class Transfer:
         atomic_folders = detect_atomic_folders(
             [r["rel_path"] for r in src_rows], store_names=store_names
         )
+        sidecar_bindings = bind_sidecars(src_rows, atomic_folders)
+        sidecar_unit_rows: dict[int, list[sqlite3.Row]] = {}
+        sidecar_member_ids: set[int] = set()
+        for row in src_rows:
+            parent_row = sidecar_bindings.get(row["id"])
+            if parent_row is not None:
+                pid = parent_row["id"]
+                if pid not in sidecar_unit_rows:
+                    sidecar_unit_rows[pid] = [parent_row]
+                    sidecar_member_ids.add(pid)
+                sidecar_unit_rows[pid].append(row)
+                sidecar_member_ids.add(row["id"])
+
         folder_rows: dict[str, list[sqlite3.Row]] = {}
         loose_rows: list[sqlite3.Row] = []
         for row in src_rows:
             owner = find_owning_atomic_folder(row["rel_path"], atomic_folders)
             if owner is not None:
                 folder_rows.setdefault(owner.folder_rel, []).append(row)
-            else:
+            elif row["id"] not in sidecar_member_ids:
                 loose_rows.append(row)
 
         todo: list[tuple[sqlite3.Row, str]] = []
         carry_folders: list[AtomicFolder] = []
 
-        # Pass 1: Atomic Folders in deterministic sorted order.
-        for folder_rel in sorted(folder_rows):
-            folder = atomic_folders[folder_rel]
+        def plan_whole_unit(label: str, rows: list[sqlite3.Row]) -> bool:
+            """Plan an Atomic Folder or Sidecar pair whole; return True if any member counts."""
             unit_todo: list[tuple[sqlite3.Row, str]] = []
             unit_verified: list[sqlite3.Row] = []
             collisions: list[tuple[str, str]] = []
 
-            for row in sorted(folder_rows[folder_rel], key=lambda r: r["rel_path"]):
+            for row in sorted(rows, key=lambda r: r["rel_path"]):
                 rel, size = row["rel_path"], row["size"]
                 if size < 0:
                     res.no_content += 1
@@ -305,7 +317,7 @@ class Transfer:
                             collisions.append(
                                 (
                                     dest,
-                                    f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                    f"{label} skipped: content mismatch "
                                     f"at {dest!r} (empty file vs non-empty destination)",
                                 )
                             )
@@ -313,7 +325,7 @@ class Transfer:
                         collisions.append(
                             (
                                 dest,
-                                f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                f"{label} skipped: content mismatch "
                                 f"at {dest!r} (size {size} vs {dst_row['size']})",
                             )
                         )
@@ -325,7 +337,7 @@ class Transfer:
                             collisions.append(
                                 (
                                     dest,
-                                    f"Atomic Folder {folder_rel!r} skipped: content mismatch "
+                                    f"{label} skipped: content mismatch "
                                     f"at {dest!r} (hash differs)",
                                 )
                             )
@@ -333,7 +345,7 @@ class Transfer:
                             collisions.append(
                                 (
                                     dest,
-                                    f"Atomic Folder {folder_rel!r} skipped: unverifiable hash "
+                                    f"{label} skipped: unverifiable hash "
                                     f"at {dest!r} (no shared hash type)",
                                 )
                             )
@@ -341,7 +353,7 @@ class Transfer:
                     collisions.append(
                         (
                             dest,
-                            f"Atomic Folder {folder_rel!r} skipped: unverified destination "
+                            f"{label} skipped: unverified destination "
                             f"entry at {dest!r}",
                         )
                     )
@@ -349,7 +361,7 @@ class Transfer:
                     collisions.append(
                         (
                             dest,
-                            f"Atomic Folder {folder_rel!r} skipped: untracked local file "
+                            f"{label} skipped: untracked local file "
                             f"at {dest!r}",
                         )
                     )
@@ -359,7 +371,7 @@ class Transfer:
             res.already_present += len(unit_verified)
             if collisions:
                 res.failed.extend(collisions)
-                continue
+                return False
 
             for row, dest in unit_todo:
                 taken.add(dest)
@@ -371,10 +383,20 @@ class Transfer:
                     cg = content_group_id(row)
                     if cg is not None:
                         dst_content.add(cg)
-            if unit_todo or unit_verified:
-                carry_folders.append(folder)
+            return bool(unit_todo or unit_verified)
 
-        # Pass 2: Loose files (deduplicated against destination + non-colliding Atomic Folders).
+        # Pass 1: Whole units (Atomic Folders, then Sidecar pairs) in deterministic order.
+        for folder_rel in sorted(folder_rows):
+            if plan_whole_unit(f"Atomic Folder {folder_rel!r}", folder_rows[folder_rel]):
+                carry_folders.append(atomic_folders[folder_rel])
+
+        for primary_id in sorted(
+            sidecar_unit_rows, key=lambda pid: sidecar_unit_rows[pid][0]["rel_path"]
+        ):
+            primary_rel = sidecar_unit_rows[primary_id][0]["rel_path"]
+            plan_whole_unit(f"Sidecar pair {primary_rel!r}", sidecar_unit_rows[primary_id])
+
+        # Pass 2: Loose files (deduplicated against destination + non-colliding whole units).
         for row in loose_rows:
             rel, size = row["rel_path"], row["size"]
             if size < 0:

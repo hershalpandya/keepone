@@ -993,3 +993,280 @@ def test_consolidate_known_store_names_container_rule_parity(catalog, tmp_path):
     # Bare Makefile containers are NOT Atomic Folders -> their dup.txt files are deduped.
     assert "src/other/dup.txt" not in planned_dests
     assert "src/_Review/other/dup.txt" not in planned_dests
+
+
+# ---------------------------------------------------------------------------
+# consolidate: Sidecar pairs (Slice 2.2.3)
+# ---------------------------------------------------------------------------
+
+
+def test_consolidate_sidecar_pair_copied_whole_when_primary_exists_elsewhere(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    photo_bytes = b"\xff\xd8\xff\xe0photo-data-123"
+    xmp_bytes = b"<xmpmeta>rating=5</xmpmeta>"
+    write(src_root, "photos/IMG_1.jpg", photo_bytes)
+    write(src_root, "photos/IMG_1.jpg.xmp", xmp_bytes)
+    # Primary already exists elsewhere in the Master without the Sidecar.
+    write(dst_root, "archive/IMG_1.jpg", photo_bytes)
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/photos/IMG_1.jpg").read_bytes() == photo_bytes
+    assert (dst_root / "src/photos/IMG_1.jpg.xmp").read_bytes() == xmp_bytes
+
+
+def test_consolidate_sidecar_pair_copied_whole_when_sidecar_exists_elsewhere(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    photo_bytes = b"\xff\xd8\xff\xe0new-photo-456"
+    xmp_bytes = b"<xmpmeta>preset=bw</xmpmeta>"
+    write(src_root, "photos/IMG_2.jpg", photo_bytes)
+    write(src_root, "photos/IMG_2.jpg.xmp", xmp_bytes)
+    # Identical Sidecar already exists elsewhere in the Master, primary is new.
+    write(dst_root, "archive/old.xmp", xmp_bytes)
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/photos/IMG_2.jpg").read_bytes() == photo_bytes
+    assert (dst_root / "src/photos/IMG_2.jpg.xmp").read_bytes() == xmp_bytes
+
+
+def test_consolidate_sidecar_pair_multiple_sidecars_stay_together(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    photo_bytes = b"\xff\xd8\xff\xe0multi-sidecar"
+    xmp_full = b"<xmpmeta>full-name</xmpmeta>"
+    xmp_stem = b"<xmpmeta>stem-name</xmpmeta>"
+    write(src_root, "photos/IMG_1.jpg", photo_bytes)
+    write(src_root, "photos/IMG_1.jpg.xmp", xmp_full)
+    write(src_root, "photos/IMG_1.xmp", xmp_stem)
+    # Primary exists elsewhere; both Sidecars must bring the primary with them.
+    write(dst_root, "archive/IMG_1.jpg", photo_bytes)
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    tx = Transfer(catalog)
+    res = tx.consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/photos/IMG_1.jpg").read_bytes() == photo_bytes
+    assert (dst_root / "src/photos/IMG_1.jpg.xmp").read_bytes() == xmp_full
+    assert (dst_root / "src/photos/IMG_1.xmp").read_bytes() == xmp_stem
+
+    # Re-run is idempotent with no duplicate copies.
+    res2 = tx.consolidate(src, dst)
+    assert res2.complete
+    assert res2.planned == []
+    assert res2.already_present == 3
+    assert not list(dst_root.rglob("* (2).*"))
+
+
+@pytest.mark.parametrize(
+    ("case", "collides_on", "expected_reason"),
+    [
+        ("size_mismatch", "IMG_1.jpg.xmp", "content mismatch"),
+        ("hash_mismatch", "IMG_1.jpg.xmp", "content mismatch"),
+        ("empty_vs_nonempty", "IMG_1.jpg.xmp", "content mismatch"),
+        ("untracked_local", "IMG_1.jpg.xmp", "untracked local file"),
+        ("hash_mismatch", "IMG_1.jpg", "content mismatch"),
+    ],
+)
+def test_consolidate_sidecar_pair_collision_refusal(
+    catalog, tmp_path, case, collides_on, expected_reason
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    photo_bytes = b"photo-bytes-01"
+    xmp_bytes = b"" if case == "empty_vs_nonempty" else b"xmp-bytes-001"
+    write(src_root, "photos/IMG_1.jpg", photo_bytes)
+    write(src_root, "photos/IMG_1.jpg.xmp", xmp_bytes)
+    # Loose duplicate of the primary should NOT be deduped when the Sidecar pair is skipped.
+    write(src_root, "a_loose/IMG_1_copy.jpg", photo_bytes)
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+
+    if case == "size_mismatch":
+        write(dst_root, f"src/photos/{collides_on}", b"much longer stale sidecar")
+    elif case == "hash_mismatch":
+        content = b"other-bytes-01" if collides_on == "IMG_1.jpg" else b"other-xmp-001"
+        write(dst_root, f"src/photos/{collides_on}", content)
+    elif case == "empty_vs_nonempty":
+        write(dst_root, f"src/photos/{collides_on}", b"non-empty stale")
+
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    if case == "untracked_local":
+        write(dst_root, f"src/photos/{collides_on}", b"untracked file on disk")
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    planned_dests = {dest for _, dest in res.planned}
+    # Entire pair skipped without writing (2) copies.
+    assert "src/photos/IMG_1.jpg" not in planned_dests
+    assert "src/photos/IMG_1.jpg.xmp" not in planned_dests
+    assert not list(dst_root.rglob("* (2).*"))
+    # Skipped member did NOT seed dst_content, so loose copy is still planned.
+    assert "src/a_loose/IMG_1_copy.jpg" in planned_dests
+    # Failure names the Sidecar pair / primary and colliding destination path.
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == f"src/photos/{collides_on}"
+    assert "Sidecar pair" in res.failed[0][1]
+    assert "photos/IMG_1.jpg" in res.failed[0][1]
+    assert f"src/photos/{collides_on}" in res.failed[0][1]
+    assert expected_reason in res.failed[0][1]
+
+
+def test_consolidate_sidecar_pair_unverifiable_hash_and_unverified_dst(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    src_root.mkdir()
+    dst_root.mkdir()
+    src = catalog.add_store("src", str(src_root), provider="onedrive")
+    dst = catalog.add_store("dst", str(dst_root), provider="gdrive")
+
+    with catalog.db:
+        catalog.upsert_file(
+            src.id, "photos/IMG_1.jpg", 10, 100.0, hashes={"quickxor": "qx_img"}
+        )
+        catalog.upsert_file(
+            src.id, "photos/IMG_1.jpg.xmp", 10, 100.0, hashes={"quickxor": "qx_xmp"}
+        )
+        catalog.upsert_file(
+            dst.id, "src/photos/IMG_1.jpg.xmp", 10, 100.0, hashes={"md5": "md5_xmp"}
+        )
+
+    res, todo = Transfer(catalog).plan_consolidate(src, dst, "src")
+    assert not res.complete
+    assert todo == []
+    assert len(res.failed) == 1
+    assert res.failed[0][0] == "src/photos/IMG_1.jpg.xmp"
+    assert "Sidecar pair" in res.failed[0][1]
+    assert "unverifiable hash" in res.failed[0][1]
+
+    # Now test unverified destination entry (seen_since newer than dst row).
+    res2, todo2 = Transfer(catalog).plan_consolidate(src, dst, "src", seen_since=1e12)
+    assert not res2.complete
+    assert todo2 == []
+    assert len(res2.failed) == 1
+    assert "unverified destination entry" in res2.failed[0][1]
+
+
+def test_consolidate_sidecar_pair_unhashed_cloud_doc_and_max_transfer(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "photos/IMG_1.jpg", b"A" * 2048)
+    write(src_root, "photos/IMG_1.jpg.xmp", b"B" * 2048)
+    write(src_root, "photos/IMG_1.xmp", b"unhashed-sidecar")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    with catalog.db:
+        catalog.db.execute(
+            "UPDATE files SET sha256 = NULL, md5 = NULL, sha1 = NULL, quickxor = NULL "
+            "WHERE store_id = ? AND rel_path = ?",
+            (src.id, "photos/IMG_1.xmp"),
+        )
+        catalog.upsert_file(src.id, "photos/IMG_1.gdoc.xmp", -1, 100.0)
+
+    tx = Transfer(catalog)
+    r1 = tx.consolidate(src, dst, refresh=False, max_transfer="1K")
+    assert not r1.complete
+    assert r1.not_hashed == 1
+    assert r1.no_content == 1
+    assert len(r1.verified) == 1
+    assert any("--max-transfer" in w for w in r1.warnings)
+
+    # Re-run without max_transfer transfers the remaining hashed sibling; still not complete
+    # because of the unhashed Sidecar.
+    r2 = tx.consolidate(src, dst, refresh=False)
+    assert not r2.complete
+    assert r2.not_hashed == 1
+    assert (dst_root / "src/photos/IMG_1.jpg").read_bytes() == b"A" * 2048
+    assert (dst_root / "src/photos/IMG_1.jpg.xmp").read_bytes() == b"B" * 2048
+    assert not (dst_root / "src/photos/IMG_1.xmp").exists()
+
+
+def test_consolidate_sidecar_pair_hard_links_bypass_alias_skip_and_dedup_loose(
+    catalog, tmp_path
+):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    # Keep loose hard-link copies in separate directories so they don't form a second pair.
+    loose_photo = write(src_root, "a_loose_photo/IMG_1.jpg", b"hardlinked-photo")
+    loose_xmp = write(src_root, "a_loose_xmp/IMG_1.jpg.xmp", b"hardlinked-xmp")
+    (src_root / "photos").mkdir(parents=True)
+    os.link(loose_photo, src_root / "photos/IMG_1.jpg")
+    os.link(loose_xmp, src_root / "photos/IMG_1.jpg.xmp")
+    dst_root.mkdir()
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    scan_store(catalog, src)
+    hash_store(catalog, src, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert (dst_root / "src/photos/IMG_1.jpg").read_bytes() == b"hardlinked-photo"
+    assert (dst_root / "src/photos/IMG_1.jpg.xmp").read_bytes() == b"hardlinked-xmp"
+    assert not (dst_root / "src/a_loose_photo/IMG_1.jpg").exists()
+    assert not (dst_root / "src/a_loose_xmp/IMG_1.jpg.xmp").exists()
+
+
+def test_consolidate_standalone_xmp_deduplicated_as_loose_file(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    xmp_bytes = b"<xmpmeta>standalone</xmpmeta>"
+    write(src_root, "presets/look.xmp", xmp_bytes)
+    write(dst_root, "archive/other_look.xmp", xmp_bytes)
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst)
+    assert res.complete
+    assert res.planned == []
+    assert res.already_present == 1
+    assert not (dst_root / "src/presets/look.xmp").exists()
+
+
+def test_consolidate_sidecar_inside_atomic_folder_governed_by_atomic_folder(catalog, tmp_path):
+    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
+    write(src_root, "proj/pyproject.toml", b"[project]\n")
+    write(src_root, "proj/IMG_1.jpg", b"photo-in-proj")
+    write(src_root, "proj/IMG_1.jpg.xmp", b"xmp-in-proj")
+    # Collide on pyproject.toml: the whole Atomic Folder (including IMG_1) must be refused,
+    # and the failure must name Atomic Folder (not Sidecar pair).
+    write(dst_root, "src/proj/pyproject.toml", b"[project]\nDIFFERENT\n")
+
+    src = catalog.add_store("src", str(src_root), provider="ssd")
+    dst = catalog.add_store("dst", str(dst_root), provider="hdd")
+    for s in (src, dst):
+        scan_store(catalog, s)
+        hash_store(catalog, s, all_files=True)
+
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)
+    assert not res.complete
+    assert not (dst_root / "src/proj/IMG_1.jpg").exists()
+    assert not (dst_root / "src/proj/IMG_1.jpg.xmp").exists()
+    assert len(res.failed) == 1
+    assert "Atomic Folder" in res.failed[0][1]
+    assert "Sidecar pair" not in res.failed[0][1]
