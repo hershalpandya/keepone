@@ -3,6 +3,7 @@
 Behaviour switches (environment variables):
   FAKE_RCLONE_CORRUPT=substr   flip one byte of every copied file whose path contains substr
   FAKE_RCLONE_FAIL_AFTER=N     copy only N files, then exit 8 (like an interrupted transfer)
+  FAKE_RCLONE_RMDIR_FAIL=1     every `rmdir` fails
   FAKE_RCLONE_FREE=bytes       free space reported by `about`
 A file named .fake-rclone-hashes in a remote folder (or a parent) lists which
 hash types that "provider" reports, e.g. "quickxor" for OneDrive. Default:
@@ -19,9 +20,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from keepone.quickxor import QuickXorHash  # noqa: E402
-from keepone.transfer import parse_byte_size  # noqa: E402
 
 MARKER = ".fake-rclone-hashes"
+
+
+def byte_size(spec: str) -> int:
+    """rclone sizes: a plain number, or a number with a binary K/M/G suffix."""
+    unit = {"K": 1024, "M": 1024**2, "G": 1024**3}.get(spec[-1:].upper())
+    return int(float(spec[:-1]) * unit) if unit else int(spec)
+
+
 copied = 0
 transferred_bytes = 0
 
@@ -73,7 +81,7 @@ def positional(args):
                 "--cutoff-mode",
                 "--max-depth",
                 "--head",
-                "--exclude",
+                "--retries",
             ):
                 skip = True
             continue
@@ -161,14 +169,14 @@ def main(argv):
         src, dst = Path(pos[0]), Path(pos[1])
         listing = opt(args, "--files-from-raw")
         max_spec = opt(args, "--max-transfer")
-        max_bytes = parse_byte_size(max_spec) if max_spec else None
+        max_bytes = byte_size(max_spec) if max_spec else None
         rels = Path(listing).read_text().splitlines() if listing else [r for r, _ in walk(src)]
         for rel in rels:
             if rel:
                 copy_one(src / rel, dst / rel, "--ignore-existing" in args, max_bytes=max_bytes)
     elif cmd == "copyto":
         max_spec = opt(args, "--max-transfer")
-        max_bytes = parse_byte_size(max_spec) if max_spec else None
+        max_bytes = byte_size(max_spec) if max_spec else None
         copy_one(Path(pos[0]), Path(pos[1]), "--ignore-existing" in args, max_bytes=max_bytes)
     elif cmd == "check":
         src, dst = Path(pos[0]), Path(pos[1])
@@ -196,35 +204,15 @@ def main(argv):
             data = data[: int(head)]
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
-    elif cmd == "rmdirs":
+    elif cmd == "rmdir":
         root = Path(pos[0])
         if not root.exists():
             print(f"directory not found: {root}", file=sys.stderr)
             return 3
-        leave_root = "--leave-root" in args
-        protected: set[str] = set()
-        for i, a in enumerate(args):
-            if a == "--exclude" and i + 1 < len(args):
-                pat = args[i + 1].lstrip("/")
-                if pat.endswith("/**"):
-                    protected.add(pat[:-3])
-        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
-            rel = os.path.relpath(dirpath, root)
-            if rel == ".":
-                if leave_root:
-                    continue
-            else:
-                top = rel.split(os.sep, 1)[0]
-                if top in protected:
-                    continue
-            p = Path(dirpath)
-            if p.is_symlink():
-                continue
-            try:
-                if not os.listdir(p):
-                    os.rmdir(p)
-            except OSError:
-                continue
+        if os.environ.get("FAKE_RCLONE_RMDIR_FAIL") or any(root.iterdir()):
+            print(f"directory not empty: {root}", file=sys.stderr)
+            return 1
+        root.rmdir()
     elif cmd == "about":
         root = Path(pos[0])
         free = int(os.environ.get("FAKE_RCLONE_FREE", shutil.disk_usage(root).free))

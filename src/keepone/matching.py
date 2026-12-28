@@ -11,6 +11,7 @@ are collapsed into a single member so they are never offered for deletion.
 
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -77,6 +78,12 @@ class _UnionFind:
             self.parent[max(ra, rb)] = min(ra, rb)
 
 
+def _same_content(m: Member, row: sqlite3.Row) -> bool:
+    return m.size == row["size"] and all(
+        getattr(m, c) == row[c] for c in HASH_COLUMNS if getattr(m, c) and row[c]
+    )
+
+
 def _load_members(catalog: Catalog, min_size: int) -> dict[int, Member]:
     stores = {s.id: s for s in catalog.stores()}
     q = f"""
@@ -90,7 +97,8 @@ def _load_members(catalog: Catalog, min_size: int) -> dict[int, Member]:
         st = stores[r["store_id"]]
         if st.is_local and r["inode"] is not None:
             key = (st.id, r["device"], r["inode"])
-            if key in by_inode:
+            # Some filesystems reuse inode numbers: different content is a different file.
+            if key in by_inode and _same_content(by_inode[key], r):
                 by_inode[key].aliases.append(r["rel_path"])
                 continue
         m = Member(
@@ -98,7 +106,7 @@ def _load_members(catalog: Catalog, min_size: int) -> dict[int, Member]:
         )
         members[m.file_id] = m
         if st.is_local and r["inode"] is not None:
-            by_inode[(st.id, r["device"], r["inode"])] = m
+            by_inode.setdefault((st.id, r["device"], r["inode"]), m)
     return members
 
 

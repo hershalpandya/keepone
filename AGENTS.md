@@ -11,3 +11,7 @@ Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, 
 ### Domain docs
 
 Single-context (`GLOSSARY.md` + `docs/adr/` at repo root). See `docs/agents/domain.md`.
+
+## Checks
+
+Run before committing: `ruff check src tests && mypy && pytest`. The package itself may use only the Python standard library.

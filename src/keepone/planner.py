@@ -6,19 +6,22 @@ Rules:
   every removal can later be verified byte-by-byte against it.
 * Local duplicates -> ``quarantine`` (done later by ``apply``).
 * Cloud duplicates -> ``cloud-delete`` only with ``include_cloud`` (by default the
-  cloud is treated as your off-site backup and left alone).
+  cloud is treated as your off-site backup and left alone), and only when a hash
+  stronger than QuickXorHash matches.
+* Sidecars (``.xmp`` next to a photo or video) are never proposed for removal:
+  they belong to their primary file, not to their identical twins (ADR-0003).
 * Groups whose members disagree on any hash are skipped entirely.
 * Stores with priority >= 100 (your Master copies) are never proposed for removal.
 """
 
 from __future__ import annotations
 
-import csv
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .csv_plan import read_rows, write_rows
 from .matching import Group, Member
 
 JUNK_PATTERNS = [
@@ -53,6 +56,14 @@ KEEP, QUARANTINE, CLOUD_DELETE = "keep", "quarantine", "cloud-delete"
 
 # Stores with at least this priority are Masters: never proposed for removal.
 PROTECTED_PRIORITY = 100
+
+
+# QuickXorHash detects accidents, not tampering: different files can be made to match.
+STRONG_HASHES = ("sha256", "md5", "sha1")
+
+
+def share_strong_hash(a: Member, b: Member) -> bool:
+    return any(getattr(a, c) and getattr(a, c) == getattr(b, c) for c in STRONG_HASHES)
 
 
 def junk_score(rel_path: str) -> int:
@@ -107,8 +118,10 @@ def build_plan(
     *,
     delete_from: set[str] | None = None,
     include_cloud: bool = False,
+    sidecar_ids: Collection[int] = (),
 ) -> list[PlanRow]:
-    """``delete_from``: only these store names may lose files (None = any)."""
+    """``delete_from``: only these store names may lose files (None = any).
+    ``sidecar_ids``: files bound to a photo or video, never removed on their own."""
     rows: list[PlanRow] = []
     for g in groups:
         if g.conflict:
@@ -120,10 +133,14 @@ def build_plan(
                 continue
             if m.store.priority >= PROTECTED_PRIORITY:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "protected Master (priority >= 100)"))
+            elif m.file_id in sidecar_ids:
+                rows.append(PlanRow(g.id, KEEP, m, keeper, "Sidecar: stays with its photo or video"))
             elif delete_from is not None and m.store.name not in delete_from:
                 rows.append(PlanRow(g.id, KEEP, m, keeper, "store not selected for cleanup"))
             elif m.store.is_local:
                 rows.append(PlanRow(g.id, QUARANTINE, m, keeper, "identical content, keeper is local"))
+            elif include_cloud and not share_strong_hash(m, keeper):
+                rows.append(PlanRow(g.id, KEEP, m, keeper, "only QuickXorHash matches: not proof enough to delete"))
             elif include_cloud:
                 rows.append(PlanRow(g.id, CLOUD_DELETE, m, keeper, "identical content (provider hash)"))
             else:
@@ -141,20 +158,11 @@ def _keep_reason(g: Group, keeper: Member) -> str:
 
 
 def write_plan(rows: list[PlanRow], out: str | Path) -> None:
-    with open(out, "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=PLAN_FIELDS)
-        w.writeheader()
-        for r in rows:
-            w.writerow(r.as_dict())
+    write_rows(out, PLAN_FIELDS, (r.as_dict() for r in rows))
 
 
 def read_plan(path: str | Path) -> list[dict]:
-    with open(path, newline="", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    missing = set(PLAN_FIELDS) - set(rows[0].keys() if rows else PLAN_FIELDS)
-    if missing:
-        raise ValueError(f"plan file is missing columns: {sorted(missing)}")
-    return rows
+    return list(read_rows(path, PLAN_FIELDS, what="plan"))
 
 
 def summarize(rows: list[PlanRow]) -> dict[str, int]:

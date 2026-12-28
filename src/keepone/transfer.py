@@ -12,29 +12,30 @@ across any pair of ``Store`` instances:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import posixpath
 import re
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Mapping
+import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
 from .catalog import HASH_COLUMNS, Catalog, StoreRecord, remote_join
-from .cloud import run_rclone, write_files_from
+from .cloud import has_line_break, run_rclone, write_files_from
 from .hashing import hash_file
 from .matching import link_all
 from .scanner import hash_store, scan_store
 from .stores.base import Store, UnsupportedOperation
 from .stores.cloud import RcloneCloudStore
-from .stores.local import LocalDiskStore
+from .stores.local import PARTIAL_SUFFIX, LocalDiskStore
 from .stores.registry import create_store
 
 STATS = ["--stats", "1m", "--stats-one-line"]
-_PARTIAL_SUFFIX = ".keepone-partial"
 
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([kmgtp])(?:i?b)?|b)?\s*$", re.IGNORECASE)
 _SIZE_MULT = {
@@ -60,6 +61,40 @@ def parse_byte_size(spec: str) -> int:
     value = Decimal(m.group(1))
     unit = (m.group(2) or "").lower()
     return int(value * _SIZE_MULT[unit])
+
+
+def _copy_to_temp(src: Path, dest: Path) -> Path:
+    """Copy ``src`` next to ``dest`` under a fresh random name and return that path.
+
+    ``mkstemp`` creates the file exclusively, so nothing already on the drive (a file or
+    a symbolic link with a predictable name) can be overwritten.
+    """
+    fd, name = tempfile.mkstemp(prefix=".", suffix=PARTIAL_SUFFIX, dir=dest.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out, 1024 * 1024)
+        shutil.copystat(src, tmp)
+        if hasattr(os, "chflags"):
+            os.chflags(tmp, 0)  # a copied "locked" flag would block the rename
+    except OSError:
+        _discard(tmp)
+        raise
+    return tmp
+
+
+def _discard(tmp: Path) -> None:
+    with contextlib.suppress(OSError):
+        if hasattr(os, "chflags"):
+            os.chflags(tmp, 0)
+        tmp.unlink(missing_ok=True)
+
+
+def _require_contained(dst: LocalDiskStore, rels: Iterable[str]) -> None:
+    """rclone follows symbolic links on the destination drive, so check before it runs."""
+    folders = {posixpath.dirname(rel) for rel in rels} - {""}
+    for folder in sorted(folders):
+        dst.contained_path(folder)
 
 
 def _get_hash(obj: Mapping[str, object] | sqlite3.Row, col: str) -> object:
@@ -92,9 +127,8 @@ def _is_taken(
     if cand in taken:
         return True
     if dst_local is not None:
-        p = dst_local.abspath(cand)
-        if p.exists() or p.is_symlink():
-            return True
+        # A folder that cannot be read answers "no"; copying that one file then fails.
+        return os.path.lexists(dst_local.abspath(cand))
     return False
 
 
@@ -140,6 +174,7 @@ class ConsolidateResult:
     bytes: int = 0
     already_present: int = 0
     not_hashed: int = 0
+    source_unread: int = 0  # places on the source that could not be listed
     no_content: int = 0
     verified: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
@@ -147,7 +182,13 @@ class ConsolidateResult:
 
     @property
     def complete(self) -> bool:
-        return not self.failed and len(self.verified) == len(self.planned)
+        """Everything on the source is on the destination, as far as KeepOne can tell."""
+        return (
+            not self.failed
+            and not self.not_hashed
+            and not self.source_unread
+            and len(self.verified) == len(self.planned)
+        )
 
 
 @dataclass
@@ -175,8 +216,13 @@ class Transfer:
         src: Store | StoreRecord,
         dst: Store | StoreRecord,
         base: str,
+        *,
+        seen_since: float | None = None,
     ) -> tuple[ConsolidateResult, list[tuple[sqlite3.Row, str]]]:
-        """Decide which files of ``src`` must be transferred to ``dst``, and where."""
+        """Decide which files of ``src`` must be transferred to ``dst``, and where.
+
+        With ``seen_since``, only files of ``dst`` seen by a scan since then count as there.
+        """
         src_store = _resolve_store(src)
         dst_store = _resolve_store(dst)
         dst_local = (
@@ -186,8 +232,11 @@ class Transfer:
         )
         res = ConsolidateResult()
         members, uf = link_all(self.catalog)
-        dst_content = {uf.find(fid) for fid, m in members.items() if m.store.id == dst_store.id}
-        taken = {r["rel_path"] for r in self.catalog.files(dst_store.id)}
+        dst_rows = list(self.catalog.files(dst_store.id))
+        taken = {r["rel_path"] for r in dst_rows}
+        seen = {r["id"] for r in dst_rows if seen_since is None or r["seen_at"] >= seen_since}
+        seen_paths = {r["rel_path"] for r in dst_rows if r["id"] in seen}
+        dst_content = {uf.find(fid) for fid in members if fid in seen}
         todo: list[tuple[sqlite3.Row, str]] = []
         for row in self.catalog.files(src_store.id):
             rel, size = row["rel_path"], row["size"]
@@ -196,7 +245,7 @@ class Transfer:
                 continue
             if size == 0:
                 default_dest = _default_dest(base, rel)
-                if _is_taken(default_dest, taken, dst_local=dst_local):
+                if _is_taken(default_dest, seen_paths, dst_local=dst_local):
                     res.already_present += 1
                     continue
                 dest = default_dest
@@ -243,10 +292,34 @@ class Transfer:
             raise UnsupportedOperation(f"cannot consolidate to read-only store {dst_store.name!r}")
         max_bytes = parse_byte_size(max_transfer) if max_transfer is not None else None
 
-        if refresh and not dst_store.is_local:
-            scan_store(self.catalog, dst_store)
+        warnings: list[str] = []
+        source_unread = 0
+        started: float | None = None
+        if refresh:
+            # "Already there" must be true now, not when the Store was last scanned:
+            # the owner may wipe the source on the strength of it.
+            started = time.time()
+            unread = scan_store(self.catalog, dst_store).errors
+            if dst_store.is_local:
+                hash_store(self.catalog, dst_store)
+            if unread:
+                warnings.append(
+                    f"could not read {len(unread):,} place(s) on {dst_store.name!r}; "
+                    f"files there do not count as copied: {unread[0]}"
+                )
+            if src_store.is_local:
+                # Files added since the last scan must at least be reported as not copied.
+                unread = scan_store(self.catalog, src_store).errors
+                source_unread = len(unread)
+                if unread:
+                    warnings.append(
+                        f"could not read {len(unread):,} place(s) on {src_store.name!r}; "
+                        f"files there may be missing from this copy: {unread[0]}"
+                    )
         base = src_store.name if subdir is None else subdir.strip("/")
-        res, todo = self.plan_consolidate(src_store, dst_store, base)
+        res, todo = self.plan_consolidate(src_store, dst_store, base, seen_since=started)
+        res.warnings.extend(warnings)
+        res.source_unread = source_unread
         if dry_run or not todo:
             return res
 
@@ -293,29 +366,29 @@ class Transfer:
                 res.failed.append((dest_rel, "skipped: reached --max-transfer limit"))
                 continue
             s_path = src_store.abspath(row["rel_path"])
-            dest = dst_store.abspath(dest_rel)
-            if dest.exists() or dest.is_symlink():
-                res.failed.append((dest_rel, "destination already exists"))
-                continue
-            tmp = dest.with_name(dest.name + _PARTIAL_SUFFIX)
+            tmp: Path | None = None
             try:
+                dest = dst_store.contained_path(dest_rel)
+                if dest.exists():
+                    res.failed.append((dest_rel, "destination already exists"))
+                    continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(s_path, tmp)
+                tmp = _copy_to_temp(s_path, dest)
                 h = hash_file(tmp)
                 if row["size"] == 0:
                     if h.size != 0:
-                        tmp.unlink(missing_ok=True)
+                        _discard(tmp)
                         res.failed.append(
                             (dest_rel, "copy verification failed (expected empty file)")
                         )
                         continue
                 elif h.size != row["size"]:
-                    tmp.unlink(missing_ok=True)
+                    _discard(tmp)
                     res.failed.append((dest_rel, f"size {h.size} != {row['size']}"))
                     continue
                 elif row["sha256"]:
                     if h.sha256 != row["sha256"]:
-                        tmp.unlink(missing_ok=True)
+                        _discard(tmp)
                         res.failed.append(
                             (
                                 dest_rel,
@@ -332,17 +405,18 @@ class Transfer:
                         "quickxor": h.quickxor,
                     }
                     if compare_hashes(row, actual_hashes) is False:
-                        tmp.unlink(missing_ok=True)
+                        _discard(tmp)
                         res.failed.append((dest_rel, "hash mismatch after copy"))
                         continue
                 if dest.exists() or dest.is_symlink():
-                    tmp.unlink(missing_ok=True)
+                    _discard(tmp)
                     res.failed.append((dest_rel, "destination already exists"))
                     continue
                 os.rename(tmp, dest)
-            except OSError as e:
-                tmp.unlink(missing_ok=True)
-                res.failed.append((dest_rel, e.strerror or str(e)))
+            except (OSError, ValueError) as e:
+                if tmp is not None:
+                    _discard(tmp)
+                res.failed.append((dest_rel, getattr(e, "strerror", None) or str(e)))
                 continue
             st = os.stat(dest)
             with self.catalog.db:
@@ -373,12 +447,16 @@ class Transfer:
         *,
         max_transfer: str | None,
     ) -> None:
-        straight = [
-            (row, dest) for row, dest in todo if dest == _default_dest(base, row["rel_path"])
-        ]
-        renamed = [
-            (row, dest) for row, dest in todo if dest != _default_dest(base, row["rel_path"])
-        ]
+        if isinstance(dst_store, LocalDiskStore):
+            _require_contained(dst_store, (dest for _, dest in todo))
+
+        def in_list(row: sqlite3.Row, dest: str) -> bool:
+            """Can go in one bulk copy: keeps its path, and the path fits on one line."""
+            rel = row["rel_path"]
+            return dest == _default_dest(base, rel) and not has_line_break(rel)
+
+        straight = [(row, dest) for row, dest in todo if in_list(row, dest)]
+        renamed = [(row, dest) for row, dest in todo if not in_list(row, dest)]
         extra = ["--max-transfer", max_transfer, "--cutoff-mode", "soft"] if max_transfer else []
         dest_base = _store_spec(dst_store, base) if base else _store_spec(dst_store)
 
@@ -460,11 +538,12 @@ class Transfer:
         res: ConsolidateResult,
     ) -> None:
         """Stream both copies through ``rclone check --download`` when they share no hash."""
-        straight = [
-            (r, d, m) for r, d, m in items if d == _default_dest(base, r["rel_path"])
-        ]
+        def in_list(rel: str, dest: str) -> bool:
+            return dest == _default_dest(base, rel) and not has_line_break(rel)
+
+        straight = [(r, d, m) for r, d, m in items if in_list(r["rel_path"], d)]
         for r, d, _m in items:
-            if d != _default_dest(base, r["rel_path"]):
+            if not in_list(r["rel_path"], d):
                 res.failed.append(
                     (d, "renamed transfer with no shared hash type: check it by hand")
                 )
@@ -489,9 +568,12 @@ class Transfer:
         )
         status: dict[str, str] = {}
         if combined.exists():
-            for line in combined.read_text(encoding="utf-8").splitlines():
+            # Only "\n" ends a line here: str.splitlines() also splits on characters that
+            # are legal in file names, which would let a name forge another file's result.
+            for line in combined.read_bytes().decode("utf-8", "replace").split("\n"):
                 if len(line) > 2:
-                    status[line[2:]] = line[0]
+                    known = status.get(line[2:])
+                    status[line[2:]] = line[0] if known in (None, line[0]) else "!"
         for r, d, m in straight:
             if status.get(r["rel_path"]) == "=":
                 res.verified.append(d)
@@ -552,15 +634,17 @@ class Transfer:
                 )
 
         subdir_norm = (subdir or "").strip("/")
-        dest_root = dst_store.abspath(subdir_norm) if subdir_norm else dst_store.root_path
+        prefix = (subdir_norm + "/") if subdir_norm else ""
+        dest_root = dst_store.contained_path(subdir_norm) if subdir_norm else dst_store.root_path
 
         if isinstance(src_store, LocalDiskStore):
-            self._restore_local(src_store, dest_root, rows, res, max_bytes=max_bytes)
+            self._restore_local(src_store, dst_store, prefix, rows, res, max_bytes=max_bytes)
         else:
             if not src_store.capabilities.rclone_spec:
                 raise UnsupportedOperation(
                     f"cannot restore from {src_store.name!r} without rclone"
                 )
+            _require_contained(dst_store, (prefix + r["rel_path"] for r in rows))
             src_spec = _store_spec(src_store, only_norm) if only_norm else _store_spec(src_store)
             dst_path = dest_root / only_norm if only_norm else dest_root
             dst_path.mkdir(parents=True, exist_ok=True)
@@ -586,7 +670,6 @@ class Transfer:
 
         scan_store(self.catalog, dst_store)
         hash_store(self.catalog, dst_store, all_files=True)
-        prefix = (subdir_norm + "/") if subdir_norm else ""
         for r in rows:
             local = self.catalog.db.execute(
                 "SELECT * FROM files WHERE store_id = ? AND rel_path = ? AND present = 1",
@@ -610,7 +693,8 @@ class Transfer:
     def _restore_local(
         self,
         src_store: LocalDiskStore,
-        dest_root: Path,
+        dst_store: LocalDiskStore,
+        prefix: str,
         rows: list[sqlite3.Row],
         res: RestoreResult,
         *,
@@ -627,18 +711,20 @@ class Transfer:
                     )
                     limit_hit = True
                 break
-            dest = dest_root / r["rel_path"]
-            if dest.exists() or dest.is_symlink():
-                continue
-            tmp = dest.with_name(dest.name + _PARTIAL_SUFFIX)
+            tmp: Path | None = None
             try:
+                dest = dst_store.contained_path(prefix + r["rel_path"])
+                if dest.exists():
+                    continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_store.abspath(r["rel_path"]), tmp)
+                tmp = _copy_to_temp(src_store.abspath(r["rel_path"]), dest)
                 if dest.exists() or dest.is_symlink():
-                    tmp.unlink(missing_ok=True)
+                    _discard(tmp)
                     continue
                 os.rename(tmp, dest)
                 transferred_bytes += r["size"]
-            except OSError as e:
-                tmp.unlink(missing_ok=True)
-                res.warnings.append(f"failed to copy {r['rel_path']}: {e.strerror or e}")
+            except (OSError, ValueError) as e:
+                if tmp is not None:
+                    _discard(tmp)
+                why = getattr(e, "strerror", None) or str(e)
+                res.warnings.append(f"failed to copy {r['rel_path']}: {why}")

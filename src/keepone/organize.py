@@ -6,15 +6,15 @@ reviewable ``organize.csv`` plan without mutating files on disk or ``catalog.db`
 
 from __future__ import annotations
 
-import csv
 import sqlite3
+import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from .catalog import HASH_COLUMNS, Catalog, StoreRecord
+from .csv_plan import read_rows, write_rows
 from .organize_rules import (
     DOCUMENT_CATEGORIES,
     CompiledTemplate,
@@ -25,10 +25,11 @@ from .organize_rules import (
     sanitize_segment,
 )
 from .planner import PROTECTED_PRIORITY
-from .stores.base import UnsupportedOperation
+from .stores.base import PROTECTED_TOP_DIRS, UnsupportedOperation, is_protected_path
 from .stores.registry import create_store
-from .tags import ORIGIN_RANK, _build_content_index
+from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex
 from .tags_auto import _EXT_TO_KIND
+from .tags_query import _load_active_tags_by_key as _load_active_records
 from .tags_rules import TagRule, _contains_token_sequence, default_rules_path, tokenize
 
 ORGANIZE_PLAN_FIELDS: tuple[str, ...] = (
@@ -47,7 +48,9 @@ ACTION_REVIEW = "review"
 ACTION_SKIP = "skip"
 
 REVIEW_FOLDER = "_Review"
-EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({".keepone", ".keepone-quarantine"})
+#: In the name of a file parked during a swap: ``<name>.__keepone_tmp_<run id>_<n>``.
+TEMP_MARKER = ".__keepone_tmp_"
+EXCLUDED_TOP_DIRS = PROTECTED_TOP_DIRS
 MASTER_PRIORITY = PROTECTED_PRIORITY
 
 PRIMARY_SIDECAR_EXTS: frozenset[str] = frozenset(
@@ -136,7 +139,7 @@ class OrganizePlan:
         return counts
 
 
-def resolve_target_store(catalog: Catalog, store_name: str | None = None) -> StoreRecord:
+def resolve_organize_store(catalog: Catalog, store_name: str | None = None) -> StoreRecord:
     """Return the named Store, or the highest-priority Master (priority >= 100)."""
     stores = catalog.stores()
     if store_name is not None:
@@ -159,17 +162,28 @@ def _normalize_rel(rel_path: str) -> str:
 
 def _is_excluded(rel_path: str) -> bool:
     norm = _normalize_rel(rel_path)
-    if not norm:
-        return True
-    first = norm.split("/", 1)[0]
-    return first in EXCLUDED_TOP_DIRS
+    return not norm or is_protected_path(norm)
 
 
-def _detect_atomic_folders(rel_paths: Sequence[str]) -> dict[str, _AtomicFolder]:
-    """Detect Atomic Folders from Store-relative file paths using outermost-marker-wins."""
+def _path_key(rel_path: str) -> str:
+    """Key under which two paths collide on macOS, Windows and exFAT volumes."""
+    return unicodedata.normalize("NFC", rel_path).casefold()
+
+
+def _detect_atomic_folders(
+    rel_paths: Sequence[str], store_names: Collection[str] = ()
+) -> dict[str, _AtomicFolder]:
+    """Detect Atomic Folders from Store-relative file paths using outermost-marker-wins.
+
+    ``_Review/`` and the consolidated ``<store>/`` folders hold unrelated files: a stray
+    ``Makefile`` directly inside them does not turn everything into one project.
+    """
+    containers = {*store_names, *(f"{REVIEW_FOLDER}/{name}" for name in store_names)}
     candidates: dict[str, _AtomicFolder] = {}
 
     def record(folder_rel: str, kind: str, marker: str, marker_rel_path: str) -> None:
+        if folder_rel == REVIEW_FOLDER:
+            return
         existing = candidates.get(folder_rel)
         if existing is None:
             candidates[folder_rel] = _AtomicFolder(
@@ -217,6 +231,8 @@ def _detect_atomic_folders(rel_paths: Sequence[str]) -> dict[str, _AtomicFolder]
         elif name in CODE_EXACT_MARKERS or any(
             name.endswith(suf) for suf in CODE_SUFFIX_MARKERS
         ):
+            if parent in containers:
+                continue
             record(parent, "code", name, norm)
 
     if not candidates:
@@ -276,7 +292,7 @@ def _validate_bundle_destination(raw_line: str, marker_rel_path: str) -> str:
                 f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
                 f"path traversal not allowed: {raw_line!r}"
             )
-        if not cleaned and part in EXCLUDED_TOP_DIRS:
+        if not cleaned and part.casefold() in EXCLUDED_TOP_DIRS:
             raise ValueError(
                 f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
                 f"cannot target excluded directory {part!r}"
@@ -293,7 +309,7 @@ def _validate_bundle_destination(raw_line: str, marker_rel_path: str) -> str:
             f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
             f"destination cannot be empty: {raw_line!r}"
         )
-    if cleaned[0] in EXCLUDED_TOP_DIRS:
+    if is_protected_path("/".join(cleaned)):
         raise ValueError(
             f"invalid .keepone-bundle destination in {marker_rel_path!r}: "
             f"cannot target excluded directory {cleaned[0]!r}"
@@ -302,12 +318,17 @@ def _validate_bundle_destination(raw_line: str, marker_rel_path: str) -> str:
 
 
 def _read_bundle_destination(store_record: StoreRecord, marker_rel_path: str) -> str | None:
+    """Destination line of a ``.keepone-bundle``, or ``None`` when the marker is empty.
+
+    Raises ``ValueError`` for a destination outside the Library, and ``OSError`` or
+    ``RuntimeError`` when the marker cannot be read.
+    """
     store = create_store(store_record)
     try:
         text = store.read_text(marker_rel_path, max_bytes=4096)
-    except (FileNotFoundError, UnsupportedOperation, OSError):
+    except (FileNotFoundError, UnsupportedOperation):
         return None
-    for line in text.splitlines():
+    for line in text.removeprefix("\ufeff").splitlines():
         stripped = line.strip()
         if stripped:
             return _validate_bundle_destination(stripped, marker_rel_path)
@@ -323,6 +344,16 @@ def _resolve_atomic_folders(
         return {}
 
     initial: list[_ResolvedAtomicFolder] = []
+
+    def to_review(folder: _AtomicFolder, rule: str, reason: str) -> _ResolvedAtomicFolder:
+        return _ResolvedAtomicFolder(
+            folder=folder,
+            target_root=f"{REVIEW_FOLDER}/{_strip_review_prefix(folder.folder_rel)}",
+            rule=rule,
+            reason=reason,
+            is_review=True,
+        )
+
     for folder_rel in sorted(atomic_folders):
         folder = atomic_folders[folder_rel]
         atomic_name = sanitize_segment(PurePosixPath(folder_rel).name) or "_"
@@ -336,27 +367,11 @@ def _resolve_atomic_folders(
         if folder.kind == "code":
             template = config.templates.get("code")
             if template is None:
-                initial.append(
-                    _ResolvedAtomicFolder(
-                        folder=folder,
-                        target_root=f"{REVIEW_FOLDER}/{folder_rel}",
-                        rule="atomic.code",
-                        reason="no layout template for kind: code",
-                        is_review=True,
-                    )
-                )
+                initial.append(to_review(folder, "atomic.code", "no layout template for kind: code"))
                 continue
             rendered_dir, missing = template.render(values)
             if rendered_dir is None:
-                initial.append(
-                    _ResolvedAtomicFolder(
-                        folder=folder,
-                        target_root=f"{REVIEW_FOLDER}/{folder_rel}",
-                        rule="atomic.code",
-                        reason=f"missing required tag(s): {', '.join(missing)}",
-                        is_review=True,
-                    )
-                )
+                initial.append(to_review(folder, "atomic.code", f"missing required tag(s): {', '.join(missing)}"))
                 continue
             initial.append(
                 _ResolvedAtomicFolder(
@@ -369,7 +384,13 @@ def _resolve_atomic_folders(
             continue
 
         # Bundle Atomic Folder (.keepone-bundle)
-        explicit_dst = _read_bundle_destination(store_record, folder.marker_rel_path)
+        try:
+            explicit_dst = _read_bundle_destination(store_record, folder.marker_rel_path)
+        except (OSError, RuntimeError) as exc:
+            # Its destination is unknown, so do not place the folder by a guess.
+            reason = f"cannot read {folder.marker_rel_path!r}: {exc}"
+            initial.append(to_review(folder, "atomic.bundle", reason))
+            continue
         if explicit_dst is not None:
             initial.append(
                 _ResolvedAtomicFolder(
@@ -384,13 +405,22 @@ def _resolve_atomic_folders(
         # Empty .keepone-bundle: check path-based [[override]] first.
         matched_override: OverrideRule | None = None
         for ov in config.overrides:
-            if not ov.requires_tags and ov.matches_path(folder_rel):
+            if not ov.requires_tags and ov.matches_path(_strip_review_prefix(folder_rel)):
                 matched_override = ov
                 break
 
         if matched_override is not None:
             rendered_dir, missing = matched_override.template.render(values)
-            if rendered_dir is not None:
+            if rendered_dir is None:
+                initial.append(
+                    to_review(
+                        folder,
+                        f"atomic.bundle ({matched_override.label})",
+                        f"missing required tag(s): {', '.join(missing)}",
+                    )
+                )
+                continue
+            else:
                 refs = set(matched_override.template.required_placeholders) | set(
                     matched_override.template.optional_placeholders
                 )
@@ -413,27 +443,11 @@ def _resolve_atomic_folders(
 
         template = config.templates.get("bundle")
         if template is None:
-            initial.append(
-                _ResolvedAtomicFolder(
-                    folder=folder,
-                    target_root=f"{REVIEW_FOLDER}/{folder_rel}",
-                    rule="atomic.bundle",
-                    reason="no layout template for kind: bundle",
-                    is_review=True,
-                )
-            )
+            initial.append(to_review(folder, "atomic.bundle", "no layout template for kind: bundle"))
             continue
         rendered_dir, missing = template.render(values)
         if rendered_dir is None:
-            initial.append(
-                _ResolvedAtomicFolder(
-                    folder=folder,
-                    target_root=f"{REVIEW_FOLDER}/{folder_rel}",
-                    rule="atomic.bundle",
-                    reason=f"missing required tag(s): {', '.join(missing)}",
-                    is_review=True,
-                )
-            )
+            initial.append(to_review(folder, "atomic.bundle", f"missing required tag(s): {', '.join(missing)}"))
             continue
         initial.append(
             _ResolvedAtomicFolder(
@@ -452,7 +466,7 @@ def _resolve_atomic_folders(
             allocated[entry.folder.folder_rel] = entry
             continue
         if entry.target_root == entry.folder.folder_rel:
-            claimed_roots.add(entry.target_root.casefold())
+            claimed_roots.add(_path_key(entry.target_root))
             allocated[entry.folder.folder_rel] = entry
 
     for entry in initial:
@@ -460,7 +474,18 @@ def _resolve_atomic_folders(
             continue
         candidate = entry.target_root
         reason = entry.reason
-        if candidate.casefold() in claimed_roots:
+        key = _path_key(candidate)
+        nested = next(
+            (c for c in claimed_roots if key.startswith(f"{c}/") or c.startswith(f"{key}/")), None
+        )
+        if nested is not None:
+            allocated[entry.folder.folder_rel] = to_review(
+                entry.folder,
+                entry.rule,
+                f"destination {candidate!r} overlaps another Atomic Folder ({nested!r})",
+            )
+            continue
+        if key in claimed_roots:
             p = PurePosixPath(candidate)
             parent = "" if str(p.parent) == "." else p.parent.as_posix()
             base = p.name
@@ -468,12 +493,12 @@ def _resolve_atomic_folders(
             while True:
                 cand_name = f"{base} ({n})"
                 cand = f"{parent}/{cand_name}" if parent else cand_name
-                if cand.casefold() not in claimed_roots:
+                if _path_key(cand) not in claimed_roots:
                     candidate = cand
                     break
                 n += 1
             reason = f"{reason}; folder collision resolved"
-        claimed_roots.add(candidate.casefold())
+        claimed_roots.add(_path_key(candidate))
         allocated[entry.folder.folder_rel] = _ResolvedAtomicFolder(
             folder=entry.folder,
             target_root=candidate,
@@ -538,29 +563,26 @@ def _strip_review_prefix(rel_path: str) -> str:
 
 
 def _load_active_tags_by_key(
-    catalog: Catalog, alias_to_canonical: dict[str, str]
-) -> tuple[dict[str, dict[str, list[tuple[str, str, str]]]], bool]:
-    """Read active tags into ``canonical_key -> facet -> [(value, value_norm, origin)]``."""
-    by_key: dict[str, dict[str, list[tuple[str, str, str]]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    has_tags = False
-    rows = catalog.db.execute(
-        "SELECT content_key, facet, value, value_norm, origin FROM tags WHERE status = 'active'"
-    )
-    for row in rows:
-        has_tags = True
-        canonical = alias_to_canonical.get(row["content_key"], row["content_key"])
-        by_key[canonical][row["facet"]].append(
-            (row["value"], row["value_norm"], row["origin"])
-        )
-    return by_key, has_tags
+    catalog: Catalog, idx: _ContentIndex
+) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
+    """Read active tags into ``canonical_key -> facet -> [(value, value_norm, origin)]``.
+
+    Uses the same merge as ``find``, so a tag you removed stays removed when two
+    copies turn out to be the same content.
+    """
+    by_key: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+    for key, records in _load_active_records(catalog, idx, reconcile=False).items():
+        facets: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        for rec in records:
+            facets[rec.facet].append((rec.value, rec.value_norm, rec.origin))
+        by_key[key] = facets
+    return by_key
 
 
 def _resolve_facets(
     raw_by_facet: dict[str, list[tuple[str, str, str]]],
 ) -> dict[str, tuple[str, ...]]:
-    """Resolve active tags per facet using ``manual > rule > auto`` precedence."""
+    """Resolve active tags per facet with ``manual`` beating ``rule`` and ``auto``."""
     resolved: dict[str, tuple[str, ...]] = {}
     for facet, entries in raw_by_facet.items():
         manual_entries = [e for e in entries if e[2] == "manual"]
@@ -813,6 +835,18 @@ def _render_target_row(
             )
         values[name] = vals[0] if vals else None
 
+    if "subpath" in values:
+        # Already under this template's own folder: what follows it is the subpath.
+        # Without this, every re-run would nest the file one level deeper.
+        base, _missing = template.render({**values, "subpath": None})
+        folders = PurePosixPath(effective_path).parent.parts
+        base_parts = tuple(p for p in (base or "").split("/") if p)
+        if base_parts and _path_key("/".join(folders[: len(base_parts)])) == _path_key(
+            "/".join(base_parts)
+        ):
+            rest = (sanitize_segment(p) for p in folders[len(base_parts) :])
+            values["subpath"] = "/".join(p for p in rest if p)
+
     rendered_dir, missing = template.render(values)
     if rendered_dir is None:
         return _review_row(
@@ -1007,66 +1041,149 @@ def _split_for_collision(dst_path: str) -> tuple[str, str, str]:
     return parent, p.stem, p.suffix
 
 
-def _claim_unique_dst(candidate: str, claimed: set[str]) -> tuple[str, bool]:
-    """Claim ``candidate`` or the next free ``stem (n).ext`` variant in ``claimed``."""
-    collided = False
-    if candidate.casefold() in claimed:
-        collided = True
-        parent, stem, suffix = _split_for_collision(candidate)
-        n = 2
-        while True:
-            name = f"{stem} ({n}){suffix}"
-            cand = f"{parent}/{name}" if parent else name
-            if cand.casefold() not in claimed:
-                candidate = cand
-                break
+def _numbered(dst_path: str, n: int) -> str:
+    """``dst_path`` itself for ``n == 1``, else its ``stem (n).ext`` variant."""
+    if n == 1:
+        return dst_path
+    parent, stem, suffix = _split_for_collision(dst_path)
+    name = f"{stem} ({n}){suffix}"
+    return f"{parent}/{name}" if parent else name
+
+
+def _is_stem_sidecar(sidecar_src: str, parent_src: str) -> bool:
+    """``IMG_1.xmp`` (named after the stem) rather than ``IMG_1.jpg.xmp``."""
+    base = PurePosixPath(sidecar_src).stem
+    return base.casefold() != PurePosixPath(parent_src).name.casefold()
+
+
+class _Destinations:
+    """Allocates collision-free destinations for files together with their Sidecars."""
+
+    def __init__(self) -> None:
+        self.claimed: set[str] = set()
+        # First number worth trying per destination, so many equal names stay fast.
+        self._next: dict[str, int] = {}
+        # ``folder/stem`` -> source folders of the photos/videos (and of the stem-named
+        # Sidecars) that use it: ``IMG_1.xmp`` must not sit next to a stranger's IMG_1.*
+        self._primary_stems: dict[str, set[str]] = defaultdict(set)
+        self._sidecar_stems: dict[str, set[str]] = defaultdict(set)
+
+    @staticmethod
+    def _stem_key(path: str) -> str:
+        return _path_key(str(PurePosixPath(path).with_suffix("")))
+
+    def reserve(self, dst: str, src: str, sidecar_srcs: Sequence[str] = ()) -> None:
+        self.claimed.add(_path_key(dst))
+        folder = str(PurePosixPath(src).parent)
+        if PurePosixPath(src).suffix.casefold() in PRIMARY_SIDECAR_EXTS:
+            self._primary_stems[self._stem_key(dst)].add(folder)
+        if any(_is_stem_sidecar(s, src) for s in sidecar_srcs):
+            self._sidecar_stems[self._stem_key(dst)].add(folder)
+
+    def claim_file(self, dst: str) -> tuple[str, bool]:
+        key = _path_key(dst)
+        n = self._next.get(key, 1)
+        while _path_key(_numbered(dst, n)) in self.claimed:
             n += 1
-    claimed.add(candidate.casefold())
-    return candidate, collided
+        self._next[key] = n + 1
+        found = _numbered(dst, n)
+        self.claimed.add(_path_key(found))
+        return found, n > 1
+
+    def _fits(self, dst: str, src: str, sidecar_srcs: Sequence[str]) -> bool:
+        wanted = [dst, *(derive_sidecar_dst(dst, s, src) for s in sidecar_srcs)]
+        if any(_path_key(w) in self.claimed for w in wanted):
+            return False
+        if PurePosixPath(src).suffix.casefold() not in PRIMARY_SIDECAR_EXTS:
+            return True
+        own = {str(PurePosixPath(src).parent)}
+        stem = self._stem_key(dst)
+        if self._sidecar_stems.get(stem, own) != own:
+            return False
+        has_stem_sidecar = any(_is_stem_sidecar(s, src) for s in sidecar_srcs)
+        return not has_stem_sidecar or self._primary_stems.get(stem, own) == own
+
+    def claim_group(self, dst: str, src: str, sidecar_srcs: Sequence[str]) -> tuple[str, bool]:
+        """First ``dst`` variant where the file and all its Sidecars fit."""
+        key = _path_key(dst)
+        n = self._next.get(key, 1)
+        while not self._fits(_numbered(dst, n), src, sidecar_srcs):
+            n += 1
+        self._next[key] = n + 1
+        found = _numbered(dst, n)
+        self.reserve(found, src, sidecar_srcs)
+        return found, n > 1
 
 
-def _resolve_collisions_tracking(
-    rows: Sequence[OrganizeRow],
-    extra_reserved: AbstractSet[str] = frozenset(),
-) -> tuple[tuple[OrganizeRow, ...], set[str]]:
-    """Deterministically resolve target path collisions and return claimed keys."""
-    claimed: set[str] = set(extra_reserved)
-    by_order = sorted(rows, key=lambda r: (r.src_path, r.file_id))
-    updated: dict[int, OrganizeRow] = {}
+def _resolve_collisions(
+    rows: Sequence[OrganizeRow], sidecars: Mapping[int, Sequence[sqlite3.Row]]
+) -> list[OrganizeRow]:
+    """Give every row its final destination and add the rows of the bound Sidecars."""
+    dests = _Destinations()
+    ordered = sorted(rows, key=lambda r: (r.src_path, r.file_id))
+    out: list[OrganizeRow] = []
 
-    # Reserve keep paths first so moving/reviewing files never overwrite kept files.
-    for row in by_order:
-        if row.action == ACTION_KEEP:
-            claimed.add(row.dst_path.casefold())
-            updated[row.file_id] = row
+    def srcs(row: OrganizeRow) -> list[str]:
+        return [s["rel_path"] for s in sidecars.get(row.file_id, ())]
 
-    for row in by_order:
-        if row.action in (ACTION_KEEP, ACTION_SKIP):
-            updated.setdefault(row.file_id, row)
-            continue
+    # Files that stay where they are come first, so nothing is planned on top of them.
+    for row in ordered:
+        if row.action == ACTION_SKIP:
+            dests.claimed.add(_path_key(row.src_path))
+        elif row.action == ACTION_KEEP:
+            dests.reserve(row.dst_path, row.src_path, srcs(row))
+            for s in srcs(row):
+                if _path_key(derive_sidecar_dst(row.dst_path, s, row.src_path)) == _path_key(s):
+                    dests.claimed.add(_path_key(s))
 
-        candidate, collided = _claim_unique_dst(row.dst_path, claimed)
-        if collided:
-            reason = f"{row.reason}; collision resolved" if row.reason else "collision resolved"
-            row = OrganizeRow(
-                action=row.action,
-                file_id=row.file_id,
-                store=row.store,
-                src_path=row.src_path,
-                dst_path=candidate,
-                rule=row.rule,
-                reason=reason,
-            )
-
-        updated[row.file_id] = row
-
-    return tuple(updated[r.file_id] for r in by_order), claimed
+    for row in ordered:
+        if row.action in (ACTION_MOVE, ACTION_REVIEW):
+            dst, collided = dests.claim_group(row.dst_path, row.src_path, srcs(row))
+            if collided:
+                reason = f"{row.reason}; collision resolved" if row.reason else "collision resolved"
+                row = replace(row, dst_path=dst, reason=reason)
+        out.append(row)
+        for sidecar in sidecars.get(row.file_id, ()):
+            out.append(_plan_sidecar(sidecar, row, dests))
+    return out
 
 
-def _resolve_collisions(rows: Sequence[OrganizeRow]) -> tuple[OrganizeRow, ...]:
-    """Deterministically resolve target path collisions (case-insensitive)."""
-    resolved, _ = _resolve_collisions_tracking(rows)
-    return resolved
+def _plan_sidecar(
+    sidecar: sqlite3.Row, parent: OrganizeRow, dests: _Destinations
+) -> OrganizeRow:
+    src = sidecar["rel_path"]
+    row = OrganizeRow(
+        action=parent.action,
+        file_id=sidecar["id"],
+        store=parent.store,
+        src_path=src,
+        dst_path=src,
+        rule=SIDECAR_RULE,
+        reason=f"{SIDECAR_REASON_PREFIX}{parent.src_path}",
+    )
+    if parent.action == ACTION_SKIP:
+        return replace(row, dst_path="", reason=f"{row.reason} (parent skipped)")
+    candidate = derive_sidecar_dst(parent.dst_path, src, parent.src_path)
+    if candidate == src or (
+        parent.action == ACTION_KEEP and _path_key(candidate) == _path_key(src)
+    ):
+        dests.claimed.add(_path_key(src))
+        return replace(row, action=ACTION_KEEP)
+    dst, collided = dests.claim_file(candidate)
+    return replace(
+        row,
+        action=ACTION_REVIEW if parent.action == ACTION_REVIEW else ACTION_MOVE,
+        dst_path=dst,
+        reason=f"{row.reason}; collision resolved" if collided else row.reason,
+    )
+
+
+def find_sidecar_ids(catalog: Catalog) -> set[int]:
+    """Ids of all Sidecars bound to a primary file, on every Store."""
+    found: set[int] = set()
+    for store in catalog.stores():
+        found |= _bind_sidecars(list(catalog.files(store.id)), {}).keys()
+    return found
 
 
 def _fallback_content_key(row: sqlite3.Row) -> str | None:
@@ -1083,8 +1200,8 @@ def build_organize_plan(
     store_name: str | None = None,
     rules_path: Path | str | None = None,
 ) -> OrganizePlan:
-    """Build a read-only Library organisation plan for the target Store."""
-    target_store = resolve_target_store(catalog, store_name=store_name)
+    """Build a read-only Library organisation plan for one Store."""
+    organize_store = resolve_organize_store(catalog, store_name=store_name)
     if rules_path is not None:
         config = load_organize_rules(rules_path, required=True)
         resolved_rules_path: Path | None = Path(rules_path)
@@ -1094,24 +1211,26 @@ def build_organize_plan(
         resolved_rules_path = default_path if default_path.exists() else None
 
     idx = _build_content_index(catalog)
-    active_tags_by_key, has_tags = _load_active_tags_by_key(catalog, idx.alias_to_canonical)
+    active_tags_by_key = _load_active_tags_by_key(catalog, idx)
     known_store_names = {s.name for s in catalog.stores()}
 
     file_rows = [
         file_row
-        for file_row in catalog.files(target_store.id, present_only=True)
+        for file_row in catalog.files(organize_store.id, present_only=True)
         if not _is_excluded(file_row["rel_path"])
     ]
-    atomic_folders = _detect_atomic_folders([r["rel_path"] for r in file_rows])
-    resolved_atomic = _resolve_atomic_folders(atomic_folders, config, target_store)
+    atomic_folders = _detect_atomic_folders(
+        [r["rel_path"] for r in file_rows], known_store_names
+    )
+    resolved_atomic = _resolve_atomic_folders(atomic_folders, config, organize_store)
     sidecar_bindings = _bind_sidecars(file_rows, atomic_folders)
-    sidecar_rows_by_id: dict[int, sqlite3.Row] = {}
+    sidecars: dict[int, list[sqlite3.Row]] = defaultdict(list)
 
     raw_rows: list[OrganizeRow] = []
     for file_row in file_rows:
         file_id = file_row["id"]
         if file_id in sidecar_bindings:
-            sidecar_rows_by_id[file_id] = file_row
+            sidecars[sidecar_bindings[file_id]["id"]].append(file_row)
             continue
 
         src_path = file_row["rel_path"]
@@ -1120,7 +1239,7 @@ def build_organize_plan(
             raw_rows.append(
                 _plan_atomic_file(
                     file_id=file_id,
-                    store_name=target_store.name,
+                    store_name=organize_store.name,
                     src_path=src_path,
                     size=file_row["size"],
                     resolved_folder=resolved_atomic[owner.folder_rel],
@@ -1128,7 +1247,7 @@ def build_organize_plan(
             )
             continue
 
-        path_key = (target_store.id, src_path)
+        path_key = (organize_store.id, src_path)
         has_conflict = path_key in idx.conflict_group_by_path
         content_key = idx.path_to_canonical.get(path_key)
         if content_key is None and not has_conflict:
@@ -1137,7 +1256,7 @@ def build_organize_plan(
         raw_rows.append(
             _plan_single_file(
                 file_id=file_id,
-                store_name=target_store.name,
+                store_name=organize_store.name,
                 src_path=src_path,
                 size=file_row["size"],
                 content_key=content_key,
@@ -1148,92 +1267,44 @@ def build_organize_plan(
             )
         )
 
-    raw_by_id = {r.file_id: r for r in raw_rows}
-    extra_reserved: set[str] = set()
-    for sidecar_id, parent_file_row in sidecar_bindings.items():
-        parent_raw = raw_by_id.get(parent_file_row["id"])
-        if parent_raw is not None and parent_raw.action == ACTION_KEEP:
-            sidecar_src = sidecar_rows_by_id[sidecar_id]["rel_path"]
-            candidate = derive_sidecar_dst(
-                parent_raw.dst_path,
-                sidecar_src,
-                parent_raw.src_path,
-            )
-            if candidate == sidecar_src:
-                extra_reserved.add(candidate.casefold())
-
-    non_sidecar_rows, claimed = _resolve_collisions_tracking(
-        raw_rows, extra_reserved=extra_reserved
-    )
-    parent_by_id = {r.file_id: r for r in non_sidecar_rows}
-
-    sidecar_plan_rows: list[OrganizeRow] = []
-    ordered_sidecars = sorted(
-        sidecar_rows_by_id.values(),
-        key=lambda r: (r["rel_path"], r["id"]),
-    )
-    for sidecar_file_row in ordered_sidecars:
-        sidecar_id = sidecar_file_row["id"]
-        sidecar_src = sidecar_file_row["rel_path"]
-        parent_row = parent_by_id[sidecar_bindings[sidecar_id]["id"]]
-
-        if parent_row.action == ACTION_SKIP:
-            sidecar_plan_rows.append(
-                OrganizeRow(
-                    action=ACTION_SKIP,
-                    file_id=sidecar_id,
-                    store=target_store.name,
-                    src_path=sidecar_src,
-                    dst_path="",
-                    rule=SIDECAR_RULE,
-                    reason=f"{SIDECAR_REASON_PREFIX}{parent_row.src_path} (parent skipped)",
-                )
-            )
-            continue
-
-        candidate = derive_sidecar_dst(
-            parent_row.dst_path, sidecar_src, parent_row.src_path
+    raw_rows = [
+        replace(
+            r,
+            action=ACTION_SKIP,
+            dst_path="",
+            rule="",
+            reason="left under a temporary name by an interrupted run: keepone organize undo "
+            + r.src_path.rsplit(TEMP_MARKER, 1)[1].rsplit("_", 1)[0],
         )
-        base_reason = f"{SIDECAR_REASON_PREFIX}{parent_row.src_path}"
-        if candidate == sidecar_src:
-            claimed.add(candidate.casefold())
-            sidecar_plan_rows.append(
-                OrganizeRow(
-                    action=ACTION_KEEP,
-                    file_id=sidecar_id,
-                    store=target_store.name,
-                    src_path=sidecar_src,
-                    dst_path=sidecar_src,
-                    rule=SIDECAR_RULE,
-                    reason=base_reason,
-                )
+        if TEMP_MARKER in r.src_path
+        else r
+        for r in raw_rows
+    ]
+    if organize_store.is_local:
+        # Local volumes usually ignore letter case, so such a "move" would do nothing.
+        raw_rows = [
+            replace(
+                r,
+                action=ACTION_KEEP,
+                dst_path=r.src_path,
+                reason="already organized (differs only in letter case)",
             )
-            continue
-
-        candidate, collided = _claim_unique_dst(candidate, claimed)
-        reason = f"{base_reason}; collision resolved" if collided else base_reason
-        sidecar_plan_rows.append(
-            OrganizeRow(
-                action=ACTION_REVIEW if parent_row.action == ACTION_REVIEW else ACTION_MOVE,
-                file_id=sidecar_id,
-                store=target_store.name,
-                src_path=sidecar_src,
-                dst_path=candidate,
-                rule=SIDECAR_RULE,
-                reason=reason,
-            )
-        )
+            if r.action in (ACTION_MOVE, ACTION_REVIEW)
+            and _path_key(r.dst_path) == _path_key(r.src_path)
+            else r
+            for r in raw_rows
+        ]
 
     rows = tuple(
         sorted(
-            (*non_sidecar_rows, *sidecar_plan_rows),
+            _resolve_collisions(raw_rows, sidecars),
             key=lambda r: (r.src_path, r.file_id),
         )
     )
     return OrganizePlan(
-        store=target_store,
+        store=organize_store,
         rows=rows,
-        has_tags=has_tags,
+        has_tags=bool(active_tags_by_key),
         rules_path=resolved_rules_path,
     )
 
@@ -1243,21 +1314,9 @@ def write_organize_plan(
 ) -> None:
     """Write ``organize.csv`` with the standard schema."""
     rows = plan.rows if isinstance(plan, OrganizePlan) else plan
-    out_path = Path(out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=ORGANIZE_PLAN_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row.as_dict())
+    write_rows(out, ORGANIZE_PLAN_FIELDS, (row.as_dict() for row in rows))
 
 
 def read_organize_plan(path: str | Path) -> list[dict[str, str]]:
     """Read an ``organize.csv`` plan and validate its required columns."""
-    with Path(path).open(newline="", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    if rows:
-        missing = set(ORGANIZE_PLAN_FIELDS) - set(rows[0].keys())
-        if missing:
-            raise ValueError(f"organize plan file is missing columns: {sorted(missing)}")
-    return rows
+    return read_rows(path, ORGANIZE_PLAN_FIELDS, what="organize plan")

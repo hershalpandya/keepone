@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
-from pathlib import Path
 
 from .quickxor import BLOCK, QuickXorHash
 
@@ -42,25 +41,3 @@ def hash_file(path: str | os.PathLike, *, chunk_size: int = CHUNK_SIZE) -> FileH
             sha1.update(chunk)
             qx.update(chunk)
     return FileHashes(size, sha256.hexdigest(), md5.hexdigest(), sha1.hexdigest(), qx.hexdigest())
-
-
-def sha256_file(path: str | os.PathLike, *, chunk_size: int = CHUNK_SIZE) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while chunk := fh.read(chunk_size):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def files_identical(a: str | os.PathLike, b: str | os.PathLike, *, chunk_size: int = CHUNK_SIZE) -> bool:
-    """Byte-by-byte comparison. The final safety check before removing anything."""
-    a, b = Path(a), Path(b)
-    if a.stat().st_size != b.stat().st_size:
-        return False
-    with open(a, "rb") as fa, open(b, "rb") as fb:
-        while True:
-            ca, cb = fa.read(chunk_size), fb.read(chunk_size)
-            if ca != cb:
-                return False
-            if not ca:
-                return True

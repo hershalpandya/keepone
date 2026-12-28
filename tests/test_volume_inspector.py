@@ -222,7 +222,7 @@ def test_fallback_volume_inspector(tmp_path: Path) -> None:
     assert info.filesystem is None
     assert info.volume_name is None
     assert info.mount_point is None
-    assert info.writable in (True, False, None)
+    assert info.writable is True
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,6 @@ from keepone.organize import (
     ACTION_MOVE,
     ACTION_REVIEW,
     ACTION_SKIP,
-    PRIMARY_SIDECAR_EXTS,
     REVIEW_FOLDER,
     SIDECAR_REASON_PREFIX,
     SIDECAR_RULE,
@@ -82,16 +81,6 @@ def _tag_media(
 # ---------------------------------------------------------------------------
 # Pure helper & constants
 # ---------------------------------------------------------------------------
-
-
-def test_primary_sidecar_exts_reuses_photo_and_video() -> None:
-    assert ".jpg" in PRIMARY_SIDECAR_EXTS
-    assert ".cr2" in PRIMARY_SIDECAR_EXTS
-    assert ".mov" in PRIMARY_SIDECAR_EXTS
-    assert ".mp4" in PRIMARY_SIDECAR_EXTS
-    assert ".pdf" not in PRIMARY_SIDECAR_EXTS
-    assert ".txt" not in PRIMARY_SIDECAR_EXTS
-    assert ".xmp" not in PRIMARY_SIDECAR_EXTS
 
 
 def test_derive_sidecar_dst_full_and_stem_styles() -> None:
@@ -394,10 +383,12 @@ to = "Shared"
         by_src = {r.src_path: r for r in plan.rows}
 
         assert by_src["dir_a/IMG_1234.jpg"].dst_path == "Shared/IMG_1234.jpg"
-        assert by_src["dir_b/IMG_1234.mov"].dst_path == "Shared/IMG_1234.mov"
+        # The video is numbered with its Sidecar: "IMG_1234 (2).xmp" beside a plain
+        # "IMG_1234.mov" would no longer belong to it.
+        assert by_src["dir_b/IMG_1234.mov"].dst_path == "Shared/IMG_1234 (2).mov"
         assert by_src["dir_a/IMG_1234.xmp"].dst_path == "Shared/IMG_1234.xmp"
         assert by_src["dir_b/IMG_1234.xmp"].dst_path == "Shared/IMG_1234 (2).xmp"
-        assert "collision resolved" in by_src["dir_b/IMG_1234.xmp"].reason
+        assert "collision resolved" in by_src["dir_b/IMG_1234.mov"].reason
 
 
 def test_raw_jpeg_pair_binds_stem_sidecar_deterministically(tmp_path: Path) -> None:

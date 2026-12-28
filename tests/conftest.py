@@ -59,9 +59,14 @@ def fake_rclone(tmp_path, monkeypatch):
     bindir.mkdir()
     script = Path(__file__).with_name("fake_rclone.py")
     exe = bindir / "rclone"
-    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S -E "{script}" "$@"\n')
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-    for var in ("FAKE_RCLONE_CORRUPT", "FAKE_RCLONE_FAIL_AFTER", "FAKE_RCLONE_FREE"):
+    for var in (
+        "FAKE_RCLONE_CORRUPT",
+        "FAKE_RCLONE_FAIL_AFTER",
+        "FAKE_RCLONE_FREE",
+        "FAKE_RCLONE_RMDIR_FAIL",
+    ):
         monkeypatch.delenv(var, raising=False)
     return monkeypatch

@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Safely find and clean up byte-identical files across drives, Google Drive and OneDrive."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []  # standard library only; rclone is an external tool for cloud sources
+dependencies = []  # standard library only; rclone is an external tool for cloud Stores
 
 [project.optional-dependencies]
 dev = [

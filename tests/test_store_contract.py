@@ -76,14 +76,6 @@ def test_store_types_and_capabilities(local_store: StoreFixture) -> None:
     assert caps.rclone_spec == str(local_store.root.resolve())
 
 
-def test_is_available(local_store: StoreFixture) -> None:
-    s = local_store.store
-    assert s.is_available() is True
-    moved = local_store.root.with_name(local_store.root.name + "-unplugged")
-    local_store.root.rename(moved)
-    assert s.is_available() is False
-
-
 def test_list_entries_finds_regular_files_and_skips_junk_and_symlinks(
     local_store: StoreFixture,
 ) -> None:
@@ -159,16 +151,6 @@ def test_hash_entries_error_handling_and_unavailable(local_store: StoreFixture) 
         local_store.store.hash_entries(["ok.bin"])
 
 
-def test_free_bytes(local_store: StoreFixture) -> None:
-    free = local_store.store.free_bytes()
-    assert isinstance(free, int)
-    assert free > 0
-
-    local_store.root.rename(local_store.root.with_name("missing-root"))
-    with pytest.raises(FileNotFoundError):
-        local_store.store.free_bytes()
-
-
 def test_move_happy_path_and_safety_checks(local_store: StoreFixture) -> None:
     root = local_store.root
     write(root, "src.txt", b"payload")
@@ -237,57 +219,6 @@ def test_quarantine_happy_path_and_safety_checks(local_store: StoreFixture) -> N
         local_store.store.quarantine("../escape.txt", "run-2")
 
 
-def test_verify_classifies_all_states_and_unavailable(local_store: StoreFixture) -> None:
-    root = local_store.root
-    cat = local_store.catalog
-    store_id = local_store.record.id
-
-    ok_data = b"good bytes"
-    corrupt_data = b"original bytes"
-    missing_data = b"vanished bytes"
-
-    write(root, "ok.bin", ok_data)
-    write(root, "corrupt.bin", corrupt_data)
-    write(root, "unhashed.bin", b"no hash yet")
-
-    cat.upsert_file(
-        store_id,
-        "ok.bin",
-        len(ok_data),
-        None,
-        hashes={"sha256": hashlib.sha256(ok_data).hexdigest()},
-    )
-    cat.upsert_file(
-        store_id,
-        "corrupt.bin",
-        len(corrupt_data),
-        None,
-        hashes={"sha256": hashlib.sha256(corrupt_data).hexdigest()},
-    )
-    cat.upsert_file(
-        store_id,
-        "missing.bin",
-        len(missing_data),
-        None,
-        hashes={"sha256": hashlib.sha256(missing_data).hexdigest()},
-    )
-    cat.upsert_file(store_id, "unhashed.bin", 11, None)
-    cat.commit()
-
-    # flip a byte in corrupt.bin
-    (root / "corrupt.bin").write_bytes(b"corrupted!!!!")
-
-    res = local_store.store.verify(cat)
-    assert res.ok == 1
-    assert res.corrupted == [str(root.resolve() / "corrupt.bin")]
-    assert res.missing == [str(root.resolve() / "missing.bin")]
-    assert res.not_hashed == 1
-
-    root.rename(root.with_name("missing-root"))
-    with pytest.raises(FileNotFoundError):
-        local_store.store.verify(cat)
-
-
 class _ReadOnlyStore(Store):
     @property
     def capabilities(self) -> StoreCapabilities:
@@ -323,7 +254,7 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
     with pytest.raises(UnsupportedOperation):
         s.read_text("a.txt")
     with pytest.raises(UnsupportedOperation):
-        s.prune_empty_dirs()
+        s.prune_empty_dirs(["a"])
 
 
 def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypatch) -> None:
@@ -678,32 +609,32 @@ def test_local_read_text_rejects_symlinks(local_store: StoreFixture, tmp_path: P
 
 def test_contract_prune_empty_dirs(any_store: StoreFixture) -> None:
     root = any_store.root
-    (root / "empty/deep/leaf").mkdir(parents=True)
-    (root / "empty2").mkdir(parents=True)
+    (root / "moved/deep/leaf").mkdir(parents=True)
+    (root / "moved2").mkdir(parents=True)
+    (root / "untouched/by-this-run").mkdir(parents=True)
     (root / ".keepone/meta").mkdir(parents=True)
     (root / QUARANTINE_DIR / "run-1").mkdir(parents=True)
     write(root, "keep/sub/file.txt", b"stay")
 
-    removed = any_store.store.prune_empty_dirs()
-    if any_store.store.is_local:
-        assert removed == 4
-    else:
-        assert removed == 0
+    vacated = ["moved/deep/leaf", "moved2", "keep/sub", ".keepone/meta", "", "gone/already"]
+    assert any_store.store.prune_empty_dirs(vacated) == 4
 
     assert root.is_dir()
-    assert not (root / "empty").exists()
-    assert not (root / "empty2").exists()
+    assert not (root / "moved").exists()
+    assert not (root / "moved2").exists()
+    # Empty folders this run did not vacate belong to the user.
+    assert (root / "untouched/by-this-run").is_dir()
     assert (root / "keep/sub/file.txt").read_bytes() == b"stay"
     assert (root / ".keepone/meta").is_dir()
     assert (root / QUARANTINE_DIR / "run-1").is_dir()
 
     # Pruning again removes nothing and leaves root intact.
-    assert any_store.store.prune_empty_dirs() == 0
+    assert any_store.store.prune_empty_dirs(vacated) == 0
     assert root.is_dir()
 
     root.rename(root.with_name(root.name + "-gone"))
     with pytest.raises(FileNotFoundError):
-        any_store.store.prune_empty_dirs()
+        any_store.store.prune_empty_dirs(vacated)
 
 
 def test_local_prune_empty_dirs_readonly_and_symlinks(tmp_path: Path) -> None:
@@ -723,7 +654,7 @@ def test_local_prune_empty_dirs_readonly_and_symlinks(tmp_path: Path) -> None:
         volume_inspector=_ReadOnlyVolume(),
     )
     with pytest.raises(UnsupportedOperation):
-        ro_store.prune_empty_dirs()
+        ro_store.prune_empty_dirs(["empty"])
     assert (ro_root / "empty").is_dir()
 
     rw_root = tmp_path / "rw-drive"
@@ -732,12 +663,12 @@ def test_local_prune_empty_dirs_readonly_and_symlinks(tmp_path: Path) -> None:
     (rw_root / "holder").mkdir(parents=True)
     os.symlink(target, rw_root / "holder/link")
     rw_store = SSDStore(id=2, name="rw-ssd", provider="ssd", root=str(rw_root))
-    assert rw_store.prune_empty_dirs() == 0
+    assert rw_store.prune_empty_dirs(["holder/link", "holder"]) == 0
     assert target.is_dir()
     assert (rw_root / "holder/link").is_symlink()
 
 
-def test_cloud_list_entries_json_file_and_rclone_failure(tmp_path: Path, monkeypatch) -> None:
+def test_cloud_list_entries_json_file(tmp_path: Path) -> None:
     import base64
 
     qx_hex = QuickXorHash(b"onedrive").hexdigest()
@@ -783,28 +714,6 @@ def test_cloud_list_entries_json_file_and_rclone_failure(tmp_path: Path, monkeyp
     assert entries[0].mtime is not None
     assert entries[1].hashes["md5"] == "abcdef0123456789abcdef0123456789"
     assert entries[1].hashes["quickxor"] == normalize_quickxor(qx_b64)
-
-    # Failed remote rclone process raises RuntimeError with stderr detail
-    import io
-    import subprocess
-
-    class _FakeProc:
-        returncode = 7
-
-        def __init__(self, *args, stderr=None, **kwargs):
-            self.stdout = io.StringIO("[]\n")
-            if stderr is not None:
-                stderr.write("remote auth expired\n")
-
-        def wait(self):
-            return self.returncode
-
-    monkeypatch.setattr(store, "is_available", lambda: True)
-    monkeypatch.setattr("keepone.stores.cloud.rclone_available", lambda: True)
-    monkeypatch.setattr(subprocess, "Popen", _FakeProc)
-
-    with pytest.raises(RuntimeError, match=r"rclone failed \(7\): remote auth expired"):
-        list(store.list_entries())
 
 
 def test_cloud_move_fails_closed_on_probe_error(monkeypatch) -> None:

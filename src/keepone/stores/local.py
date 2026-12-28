@@ -5,18 +5,28 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..hashing import FileHashes, hash_file
-from .base import Store, StoreCapabilities, StoreEntry, UnsupportedOperation, VerifyResult
+from .base import (
+    QUARANTINE_DIR as QUARANTINE_DIR,
+)
+from .base import (
+    Store,
+    StoreCapabilities,
+    StoreEntry,
+    UnsupportedOperation,
+    VerifyResult,
+    is_protected_path,
+    prune_candidates,
+)
 from .volume import VolumeInfo, VolumeInspector, default_volume_inspector
 
 if TYPE_CHECKING:
     from ..catalog import Catalog
-
-QUARANTINE_DIR = ".keepone-quarantine"
 
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", ".localized", "Icon\r"}
 SKIP_DIRS = {
@@ -29,10 +39,33 @@ SKIP_DIRS = {
     "System Volume Information",
     "$RECYCLE.BIN",
 }
+_SKIP_DIRS_FOLDED = frozenset(d.casefold() for d in SKIP_DIRS)
+
+
+def _on_disk_path(path: Path) -> str | None:
+    """The path as spelled on disk (macOS only), or ``None`` when unavailable."""
+    if sys.platform != "darwin":
+        return None
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+#: Unfinished copies. An interrupted run can leave one behind; it is never a real file.
+PARTIAL_SUFFIX = ".keepone-partial"
 
 
 def should_skip_file(name: str) -> bool:
-    return name in SKIP_NAMES or name.startswith("._")
+    return name in SKIP_NAMES or name.startswith("._") or name.endswith(PARTIAL_SUFFIX)
 
 
 class LocalDiskStore(Store):
@@ -56,6 +89,7 @@ class LocalDiskStore(Store):
             priority=priority,
         )
         self._volume_inspector = volume_inspector or default_volume_inspector()
+        self._known_writable = False
 
     @property
     def is_local(self) -> bool:
@@ -122,7 +156,10 @@ class LocalDiskStore(Store):
 
     def require_writable(self, operation: str = "write") -> None:
         self._require_available()
+        if self._known_writable:  # asking macOS costs a subprocess: do it once
+            return
         info = self.volume_info()
+        self._known_writable = info is None or info.writable is not False
         if info is not None and info.writable is False:
             if info.filesystem:
                 raise UnsupportedOperation(
@@ -169,7 +206,7 @@ class LocalDiskStore(Store):
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d not in SKIP_DIRS
+                if d.casefold() not in _SKIP_DIRS_FOLDED
                 and not under_prefix(
                     d if rel_dir == "." else f"{rel_dir}/{d}".replace(os.sep, "/"),
                     prefixes,
@@ -229,6 +266,40 @@ class LocalDiskStore(Store):
         root = self._require_available()
         return shutil.disk_usage(root).free
 
+    def exists(self, rel_path: str) -> bool:
+        self._require_available()
+        raw, _, _ = self._resolve_within_root(rel_path)
+        # Not Path.exists(): from Python 3.14 it also says "no" when it was not allowed to look.
+        try:
+            os.lstat(raw)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
+
+    def holds(self, rel_path: str, sha256: str) -> bool:
+        try:
+            path = self.contained_path(rel_path)
+            return stat.S_ISREG(os.lstat(path).st_mode) and hash_file(path).sha256 == sha256
+        except (OSError, ValueError):
+            return False
+
+    def contained_path(self, rel_path: str) -> Path:
+        """Absolute path for ``rel_path``, refusing ``..`` and any symlinked component.
+
+        For writes and deletes: a folder on a foreign drive may be a symlink that
+        leads outside the Store.
+        """
+        if not rel_path or "\x00" in rel_path or rel_path.startswith("/"):
+            raise ValueError(f"invalid relative path: {rel_path!r}")
+        if ".." in rel_path.split("/"):
+            raise ValueError(f"path escapes store root: {rel_path!r}")
+        path = Path(os.path.normpath(self.root_path / rel_path))
+        if path == self.root_path:
+            raise ValueError(f"path must refer to an entry inside store root: {rel_path!r}")
+        if self._has_symlink_component(self.root_path, path):
+            raise ValueError(f"path goes through a symbolic link: {rel_path!r}")
+        return path
+
     def move(self, src_rel: str, dst_rel: str) -> str:
         self.require_writable("move")
         raw_src, src_path, _ = self._resolve_within_root(src_rel)
@@ -239,10 +310,19 @@ class LocalDiskStore(Store):
             raise FileExistsError(f"destination already exists: {dst_rel}")
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         os.rename(src_path, dst_path)
-        return dst_norm
+        return self._rel_on_disk(dst_path, dst_norm)
 
-    def quarantine(self, rel_path: str, run_id: str) -> Path:
-        self.require_writable("quarantine")
+    def _rel_on_disk(self, path: Path, rel: str) -> str:
+        """``rel`` with the letter case the volume really uses, so the catalog agrees
+        with the next scan when moving into ``photos/`` via ``Photos/``."""
+        actual, root = _on_disk_path(path), _on_disk_path(self.root_path)
+        if actual is None or root is None or not actual.startswith(root.rstrip("/") + "/"):
+            return rel
+        found = actual[len(root.rstrip("/")) + 1 :]
+        return found if found.casefold() == rel.casefold() else rel
+
+    def quarantine_path(self, rel_path: str, run_id: str) -> Path:
+        """Where ``quarantine`` puts ``rel_path``; refuses to leave the Store."""
         if (
             not run_id
             or run_id in {".", ".."}
@@ -251,10 +331,15 @@ class LocalDiskStore(Store):
             or "\x00" in run_id
         ):
             raise ValueError(f"invalid run_id: {run_id!r}")
-        raw_src, src_path, rel_norm = self._resolve_within_root(rel_path)
+        _, _, rel_norm = self._resolve_within_root(rel_path)
+        return self.contained_path(f"{QUARANTINE_DIR}/{run_id}/{rel_norm}")
+
+    def quarantine(self, rel_path: str, run_id: str) -> Path:
+        self.require_writable("quarantine")
+        dest = self.quarantine_path(rel_path, run_id)
+        raw_src, src_path, _ = self._resolve_within_root(rel_path)
         if raw_src.is_symlink() or not src_path.is_file():
             raise FileNotFoundError(f"source file not found: {rel_path}")
-        dest = self.root_path / QUARANTINE_DIR / run_id / rel_norm
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(f"quarantine destination already exists: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -303,27 +388,47 @@ class LocalDiskStore(Store):
         finally:
             os.close(fd)
 
-    def prune_empty_dirs(self) -> int:
-        self.require_writable("prune empty directories")
-        root = self.root_path
+    def carry_empty_dirs(self, src_dir: str, dst_dir: str) -> None:
+        self.require_writable("move")
+        src, dst = self.contained_path(src_dir), self.contained_path(dst_dir)
+        for dirpath, dirnames, _files in os.walk(src, followlinks=False):
+            for name in dirnames:
+                p = Path(dirpath) / name
+                if not p.is_symlink():
+                    (dst / p.relative_to(src)).mkdir(parents=True, exist_ok=True)
+
+    def _remove_empty_tree(self, rel_dir: str) -> int:
+        """Remove ``rel_dir`` when it holds nothing but directories."""
+        try:
+            top = self.contained_path(rel_dir)
+        except ValueError:
+            return 0
+        found: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(top, topdown=False, followlinks=False):
+            if filenames or any((Path(dirpath) / d).is_symlink() for d in dirnames):
+                return 0
+            found.append(dirpath)
         removed = 0
-        protected = {".keepone", QUARANTINE_DIR}
-        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
-            rel = os.path.relpath(dirpath, root)
-            if rel == ".":
-                continue
-            top = rel.split(os.sep, 1)[0]
-            if top in protected:
-                continue
-            p = Path(dirpath)
-            if p.is_symlink():
-                continue
+        for dirpath in found:
             try:
-                if not os.listdir(p):
-                    os.rmdir(p)
-                    removed += 1
+                os.rmdir(dirpath)
             except OSError:
+                break
+            removed += 1
+        return removed
+
+    def prune_empty_dirs(
+        self, vacated: Iterable[str], *, moved_trees: Iterable[str] = ()
+    ) -> int:
+        self.require_writable("prune empty directories")
+        trees = [t for t in moved_trees if not is_protected_path(t)]
+        removed = sum(self._remove_empty_tree(t) for t in trees)
+        for rel in prune_candidates([*vacated, *trees]):
+            try:
+                os.rmdir(self.contained_path(rel))  # refuses non-empty directories
+            except (OSError, ValueError):
                 continue
+            removed += 1
         return removed
 
     def verify(self, catalog: Catalog) -> VerifyResult:
@@ -338,6 +443,9 @@ class LocalDiskStore(Store):
                 h = hash_file(p)
             except FileNotFoundError:
                 res.missing.append(str(p))
+                continue
+            except OSError as e:
+                res.unreadable.append(f"{p}: {e.strerror or e}")
                 continue
             if h.sha256 == row["sha256"]:
                 res.ok += 1

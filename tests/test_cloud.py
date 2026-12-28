@@ -5,7 +5,7 @@ import os
 
 from conftest import lsjson
 
-from keepone.cloud import import_entries, import_rclone, iter_lsjson, parse_modtime
+from keepone.cloud import import_entries, iter_lsjson, parse_modtime
 from keepone.matching import find_groups, unresolved_candidates
 from keepone.quickxor import QuickXorHash
 from keepone.report import build_report
@@ -77,27 +77,12 @@ def test_import_from_saved_json_and_missing_detection(catalog, tmp_path):
     f = tmp_path / "g.json"
     f.write_text(lsjson([{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "A" * 32}},
                          {"Path": "b.txt", "Size": 3, "Hashes": {"md5": "b" * 32}}]))
-    st = import_rclone(catalog, g, json_file=f)
+    st = scan_store(catalog, g, json_file=f)
     assert st.files == 2
     assert {r["md5"] for r in catalog.files(g.id)} == {"a" * 32, "b" * 32}  # lowercased
     f.write_text(lsjson([{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "a" * 32}}]))
-    st = import_rclone(catalog, g, json_file=f)
+    st = scan_store(catalog, g, json_file=f)
     assert st.missing == 1 and [r["rel_path"] for r in catalog.files(g.id)] == ["a.txt"]
-
-
-def test_failed_rclone_marks_nothing_missing(catalog, tmp_path, monkeypatch):
-    g = catalog.add_store("gdrive", "gdrive:", provider="rclone")
-    import_entries(catalog, g, [{"Path": "a.txt", "Size": 3, "Hashes": {"md5": "a" * 32}}])
-    fake = tmp_path / "bin" / "rclone"
-    fake.parent.mkdir()
-    fake.write_text("#!/bin/sh\necho '['\necho 'auth expired' >&2\nexit 3\n")
-    fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
-    import pytest
-
-    with pytest.raises(RuntimeError, match="auth expired"):
-        import_rclone(catalog, g)
-    assert [r["rel_path"] for r in catalog.files(g.id)] == ["a.txt"]
 
 
 def test_scan_store_cloud_json_and_failed_rclone(catalog, tmp_path, monkeypatch):

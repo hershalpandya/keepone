@@ -3,7 +3,8 @@
 The final list of requirements, gathered from the project owner, plus the
 safety requirements that follow from them. Each has a status:
 
-* ✅ **Built**: implemented and covered by tests (v0.1 / v0.2)
+* ✅ **Built**: implemented and covered by tests. Not yet run against a real cloud account
+* 🟡 **Partly built**: the row says what is missing
 * 📐 **Designed**: design agreed in [PLAN.md](PLAN.md), not implemented
 * ❓ **Open**: needs a decision from the owner (see the end of this file)
 
@@ -19,7 +20,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Requirement | Status |
 |----|-------------|--------|
 | S1 | Cover **20 years** of personal data spread over: **1 TB SSD** (USB, ~70 % full), **1 TB HDD** (USB, ~70 % full), **Google Drive**, **OneDrive**. | ✅ all four can be catalogued |
-| S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe is type-agnostic · 📐 type-specific organising |
+| S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe works on any type · 🟡 organising: music, films and shows need Slice 3 metadata |
 | S3 | Work with **very limited space on the laptop** (~30 GB free on the Mac). Never require downloading everything to one place. | ✅ catalog only; cloud fingerprints read without download; uploads stream from the drive |
 | S4 | New storage may be **bought**: extra cloud storage as a "playground" and as the **final consolidated location**. | ✅ Google One 2 TB (chosen) |
 | S5 | An **old Dell PC** (wiped, Ubuntu) may be used as part of the setup. | 📐 start on Mac; Dell optional later |
@@ -43,20 +44,20 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Requirement | Status |
 |----|-------------|--------|
 | C1 | **Nothing is deleted without the owner reviewing a plan** (a CSV they can edit). | ✅ `plan` → review → `apply` |
-| C2 | **Re-verify at the moment of action**: the file and the copy being kept must still exist and be identical byte-for-byte and by SHA-256, or the action is skipped. | ✅ |
+| C2 | **Re-verify at the moment of action**: the file and the copy being kept must still exist and be identical byte-for-byte and by SHA-256, or the action is skipped. | ✅ for local files. Cloud copies in a delete list (C8) are checked against the catalog, not re-read |
 | C3 | **Quarantine, not delete**: duplicates are moved to a folder on the same drive. | ✅ `.keepone-quarantine/<run>/` |
 | C4 | **Undo** any run. | ✅ `keepone undo` |
 | C5 | Permanent deletion is a **separate, deliberate** step with a typed confirmation. | ✅ `keepone purge` |
 | C6 | **Never remove the last copy**; never treat hard links as duplicates. | ✅ |
 | C7 | The **Master** copy is never proposed for removal. | ✅ priority ≥ 100 is protected |
-| C8 | Cloud duplicates are not deleted automatically: a list is exported for rclone, which sends files to the cloud's own trash. | ✅ |
-| C9 | **Dry-run** for every command that changes anything. | ✅ |
+| C8 | Cloud duplicates are not deleted automatically: a list is exported for rclone, which sends files to the cloud's own trash. | ✅ `plan --include-cloud`, then `apply --cloud-list-dir` |
+| C9 | **Dry-run** for every command that changes files. | 🟡 `apply`, `organize apply`, `consolidate`, `restore`, `tags add/remove/import`. Missing on `undo`, `organize undo` and `purge` |
 
 ## 4. Consolidation and the end state
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| M1 | Build **one consolidated Master library** containing every unique file exactly once. | ✅ `consolidate` to a drive or a cloud folder |
+| M1 | Build **one consolidated Master library** containing every unique file exactly once. | 🟡 `consolidate` to a drive or a cloud folder. Conflicts with O1 for code: a file shared by two projects arrives in only one (Slice 2.2) |
 | M2 | Every copy into the Master is **verified** (size and fingerprint; byte comparison for cloud→cloud copies). | ✅ |
 | M3 | Never **overwrite** anything in the Master; a name clash becomes `name (2).ext`. | ✅ |
 | M4 | Respect cloud limits: check free space first; cap the daily upload (Google ≈ 750 GB/day); resume by re-running. | ✅ `--max-transfer`, free-space check, idempotent |
@@ -69,30 +70,30 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| O1 | Reorganise the Master **by the dimension that suits each kind of data**: photos by year and event, music by artist and album, documents by school / job / topic, code by project. | 📐 Phase 6 |
-| O2 | The task is too large to do by hand: the tool must **scan everything and suggest** an organisation and tags. | 📐 `tags suggest` mines folder names across *all copies* of each file |
-| O3 | The owner confirms suggestions as **rules** (a simple text file), which the tool applies everywhere. | 📐 `rules.toml` |
-| O4 | **Tags** on every file: year, location, job, school, event, person(s), plus any facet the owner invents, so the Master is **searchable** (`find person:Mom year:2014`). | 📐 Phase 6a |
-| O5 | Tags must be **independent of any operating system** and must **not change when files are moved or renamed**. | 📐 keyed by content fingerprint; exported as `.keepone/tags.jsonl` inside the library |
-| O6 | A file can be organised in **one** folder but found in **many** ways, through tags. | 📐 |
-| O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | 📐 |
-| O8 | Files the rules cannot place go to a **review folder**, never to a guessed location. | 📐 `_Review/` |
-| O9 | Photo tags also readable by photo apps (Lightroom, digiKam, darktable, Immich), without rewriting the original files. | 📐 XMP sidecars |
-| O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | 📐 EXIF/GPS later · ❌ Immich/Paperless out of scope |
+| O1 | Reorganise the Master **by the dimension that suits each kind of data**: photos by year and event, music by artist and album, documents by school / job / topic, code by project. | 🟡 `organize`, by Tags and `[layout]`. Music artist/album and EXIF dates need Slice 3 |
+| O2 | The task is too large to do by hand: the tool must **scan everything and suggest** an organisation and tags. | ✅ `tags suggest` reads folder names across *all copies* of each file |
+| O3 | The owner confirms suggestions as **rules** (a simple text file), which the tool applies everywhere. | ✅ `rules.toml` |
+| O4 | **Tags** on every file: year, location, job, school, event, person(s), plus any facet the owner invents, so the Master is **searchable** (`find person:Mom year:2014`). | 🟡 `tags`, `find`. Kind, date and `found-on` are automatic; the rest comes from rules or by hand. GPS location needs Slice 3 |
+| O5 | Tags must be **independent of any operating system** and must **not change when files are moved or renamed**. | ✅ keyed by Content Key; `tags export` writes a portable `tags.jsonl` (you choose where; it is not copied into the Library for you) |
+| O6 | A file can be organised in **one** folder but found in **many** ways, through tags. | ✅ |
+| O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | ✅ `organize plan/apply/undo` |
+| O8 | Files the rules cannot place go to a **review folder**, never to a guessed location. | ✅ `_Review/` |
+| O9 | Photo tags also readable by photo apps (Lightroom, digiKam, darktable, Immich), without rewriting the original files. | 📐 Slice 4 writes XMP Sidecars. Existing Sidecars already move with their photo |
+| O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | 📐 Slice 3 · ❌ Immich/Paperless out of scope |
 
 ## 6. Software and project
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| P1 | **Python** based. | ✅ Python ≥ 3.10; the core uses only the standard library |
-| P2 | A **proper repository with proper tests**. | ✅ 83 pytest tests; fake drives and a fake rclone, never real data |
-| P3 | **Private** Git repository. CI/Actions not required. | ✅ github.com/hershalpandya/keepone (private) |
+| P1 | **Python** based. | ✅ Python ≥ 3.11; the core uses only the standard library |
+| P2 | A **proper repository with proper tests**. | ✅ pytest suite; fake drives and a fake rclone, never real data |
+| P3 | **Private** Git repository. | ✅ github.com/hershalpandya/keepone (private); GitHub Actions runs the checks |
 | P4 | **Reuse existing tools and libraries**; build only what is missing. | ✅ rclone for every cloud operation; research recorded in PLAN.md §7 |
 | P5 | Eventually usable by **family members**. | 📐 simple CLI now; local web page / GUI later (v0.4) |
 | P6 | Architecture documented with **diagrams** (Mermaid). | ✅ ARCHITECTURE.md |
 | P7 | Name: **KeepOne** (`keepone` command). "datasafe" was taken on PyPI and clashes with Oracle Data Safe. | ✅ |
-| P8 | **Privacy**: the catalog, plans and listings contain personal file names and are never committed or sent anywhere except the owner's own storage. | ✅ `.gitignore`; no telemetry |
-| P9 | **Unified Store & Transfer API**: a common `Store` base class (`LocalDiskStore` with `SSDStore`/`HDDStore` + `VolumeInspector`, `RcloneCloudStore` with `GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`) and a separate `Transfer` coordinator ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)). | 📐 Designed |
+| P8 | **Privacy**: the catalog, plans and listings contain personal file names and are never committed or sent anywhere except the owner's own storage. | ✅ blocked by `.gitignore` and the pre-commit hook; no telemetry |
+| P9 | **Unified Store & Transfer API**: a common `Store` base class (`LocalDiskStore` with `SSDStore`/`HDDStore` + `VolumeInspector`, `RcloneCloudStore` with `GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`) and a separate `Transfer` coordinator ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)). | ✅ Slice 0 |
 
 ## 7. Decisions (resolved December 2026)
 
@@ -100,7 +101,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 |----|----------|------------|
 | Q1 | Which cloud to buy as the Master? | ✅ **Google One 2 TB** (`gdrive:KeepOne Library/`). |
 | Q2 | Hub computer? | ✅ **Start on Mac** (Dell optional later). |
-| Q3 | Format of SSD/HDD & storage API. | ❓ Drive formats (likely FAT/FAT32) TBD later. **Common storage/source base class** planned for local drives and cloud providers. |
-| Q4 | Top-level library layout (`Photos / Videos / Music / Documents / Code / Software / _Review` inside `gdrive:KeepOne Library/`). | ✅ Confirmed. |
+| Q3 | Format of SSD/HDD & storage API. | ❓ Drive formats (likely FAT/FAT32) to be confirmed; `keepone stores` shows them. ✅ Common `Store` base class built. |
+| Q4 | Top-level library layout (`Photos / Videos / Music / Documents / Code / Software / Bundles / _Review` inside `gdrive:KeepOne Library/`). | ✅ Confirmed; `Bundles` was added in Slice 2. |
 | Q5 | Run Immich and/or Paperless-ngx? | ✅ **Out of scope.** |
 | Q6 | Refilling the 1 TB drives. | ✅ **Cloud Master is the central home for now.** Drives can be emptied; manual download/backup later. |

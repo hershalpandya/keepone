@@ -43,6 +43,17 @@ def test_keeper_prefers_priority_then_clean_path(world):
         assert k.store.name == "ssd"
 
 
+def test_keeper_prefers_a_clean_path_at_equal_priority(catalog, tmp_path):
+    root = tmp_path / "drive"
+    for rel in ("Copy of a.jpg", "Photos/Family album/a.jpg"):
+        write(root, rel, b"same bytes")
+    store = catalog.add_store("drive", str(root), provider="ssd")
+    scan_store(catalog, store)
+    hash_store(catalog, store)
+    (group,) = find_groups(catalog)
+    assert choose_keeper(group).rel_path == "Photos/Family album/a.jpg"
+
+
 def test_plan_never_removes_every_copy(world, tmp_path):
     catalog, *_ = world
     _, rows = plan_rows(catalog, tmp_path)
@@ -178,6 +189,9 @@ def test_verify_pair(tmp_path):
     a, b = write(tmp_path, "a", b"x" * 5000), write(tmp_path, "b", b"x" * 5000)
     same, ha, hb = verify_pair(a, b, chunk_size=100)
     assert same and ha == hb
+    b.write_bytes(b"x" * 4999 + b"y")
+    same, ha, hb = verify_pair(a, b, chunk_size=100)
+    assert not same
 
 
 def test_cloud_copies_kept_unless_asked(world, tmp_path):
@@ -190,7 +204,8 @@ def test_cloud_copies_kept_unless_asked(world, tmp_path):
     assert all(r["action"] == "keep" for r in rows if r["store"] == "gdrive")
     _, rows = plan_rows(catalog, tmp_path, include_cloud=True)
     assert [r["action"] for r in rows if r["store"] == "gdrive"] == ["cloud-delete"]
-    lists = export_cloud_deletes(catalog, rows, tmp_path / "lists")
+    lists, skipped = export_cloud_deletes(catalog, rows, tmp_path / "lists")
+    assert skipped == []
     assert lists[0][2] == 1 and (tmp_path / "lists/cloud-delete-gdrive.txt").read_text() == "p.jpg\n"
     assert "--dry-run" in lists[0][3]
     apply_plan(catalog, rows)  # cloud rows are never executed by apply

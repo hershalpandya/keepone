@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS journal (
     keeper_path      TEXT,
     dest_path        TEXT,
     sha256           TEXT,
-    status           TEXT NOT NULL,   -- done | skipped | failed | restored | purged
+    status           TEXT NOT NULL,   -- pending | done | skipped | failed | undoing | restored | purged
     detail           TEXT,
     at               REAL NOT NULL
 );
@@ -128,7 +128,10 @@ class StoreRecord:
 class Catalog:
     def __init__(self, path: str | os.PathLike) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # The catalog lists every file name you own: keep new ones private to this user.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.path.exists():
+            self.path.touch(mode=0o600)
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -273,8 +276,21 @@ class Catalog:
         )
         return cur.rowcount
 
-    def update_file_path(self, file_id: int, rel_path: str) -> None:
-        self.db.execute("UPDATE files SET rel_path = ? WHERE id = ?", (rel_path, file_id))
+    def relocate_file(self, file_id: int, rel_path: str) -> None:
+        """Record that ``file_id`` is on disk at ``rel_path``.
+
+        A different row may still hold that path (a file deleted earlier, or a rescan
+        that ran before the move was recorded). The journal may refer to that row, so
+        it is renamed out of the way and marked missing, never deleted.
+        """
+        self.db.execute(
+            "UPDATE files SET present = 0, rel_path = '.keepone/replaced/' || id || '/' || rel_path"
+            " WHERE rel_path = ? AND id != ? AND store_id = (SELECT store_id FROM files WHERE id = ?)",
+            (rel_path, file_id, file_id),
+        )
+        self.db.execute(
+            "UPDATE files SET rel_path = ?, present = 1 WHERE id = ?", (rel_path, file_id)
+        )
 
     def file(self, file_id: int) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
@@ -315,8 +331,9 @@ class Catalog:
         *,
         dest_path: str | None = None,
         **kw,
-    ) -> None:
-        self.db.execute(
+    ) -> int:
+        """Append and commit one journal entry; returns its id."""
+        cur = self.db.execute(
             "INSERT INTO journal(run_id, file_id, action, original_path, quarantine_path, keeper_path, dest_path, sha256, status, detail, at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -334,6 +351,34 @@ class Catalog:
             ),
         )
         self.db.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    def set_journal_status(self, entry_id: int, status: str, detail: str | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE journal SET status = ?, detail = COALESCE(?, detail) WHERE id = ?",
+                (status, detail, entry_id),
+            )
+
+    def settle_move(self, entry_id: int, status: str, file_id: int, rel_path: str) -> None:
+        """Atomically record where a moved file now is and close its journal entry."""
+        with self.db:
+            self.relocate_file(file_id, rel_path)
+            self.db.execute("UPDATE journal SET status = ? WHERE id = ?", (status, entry_id))
+            if status == "done":
+                self.db.execute(
+                    "UPDATE journal SET dest_path = ? WHERE id = ?", (rel_path, entry_id)
+                )
+
+    def settle_quarantine(self, entry_id: int, status: str, file_id: int, rel_path: str) -> None:
+        """Atomically close a quarantine entry; ``restored`` puts the file back in the catalog."""
+        with self.db:
+            if status == "restored":
+                self.relocate_file(file_id, rel_path)
+            else:
+                self.db.execute("UPDATE files SET present = 0 WHERE id = ?", (file_id,))
+            self.db.execute("UPDATE journal SET status = ? WHERE id = ?", (status, entry_id))
 
     def journal_entries(
         self,

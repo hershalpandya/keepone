@@ -21,12 +21,16 @@ from ..cloud import (
     run_rclone_bytes,
 )
 from ..quickxor import normalize_quickxor
-from .base import Store, StoreCapabilities, StoreEntry, VerifyResult
+from .base import Store, StoreCapabilities, StoreEntry, VerifyResult, ancestors, prune_candidates
 
 if TYPE_CHECKING:
     from ..catalog import Catalog
 
 GOOGLE_DRIVE_DAILY_UPLOAD_LIMIT_BYTES = 750 * 1024**3
+
+
+#: rclone exit codes: 3 = directory not found, 4 = file not found.
+_NOT_FOUND = (3, 4)
 
 
 class RcloneCloudStore(Store):
@@ -167,36 +171,62 @@ class RcloneCloudStore(Store):
         return remote_free_bytes(self.root)
 
     def _entry_exists(self, rel_norm: str) -> bool:
+        return bool(self._list_path(rel_norm))
+
+    def holds(self, rel_path: str, sha256: str) -> bool:
+        """Asks the provider again; ``False`` when it reports no SHA-256 or cannot be reached."""
+        try:
+            entries = self._list_path(self._validate_rel_path(rel_path), "--hash")
+        except (OSError, RuntimeError, ValueError):
+            return False
+        hashes = [(e.get("Hashes") or {}) for e in entries]
+        return any(
+            name.lower().replace("-", "") == "sha256" and str(value).lower() == sha256
+            for h in hashes
+            for name, value in h.items()
+        )
+
+    def _list_path(self, rel_norm: str, *flags: str) -> list[dict]:
         proc = run_rclone(
             [
                 "lsjson",
                 "--files-only",
                 "--no-mimetype",
                 "--no-modtime",
+                *flags,
                 remote_join(self.root, rel_norm),
             ],
             capture=True,
             check=False,
         )
-        if proc.returncode == 3:
-            return False
+        if proc.returncode in _NOT_FOUND:
+            return []
         if proc.returncode != 0:
             detail = (proc.stderr or "").strip()[-2000:]
             raise RuntimeError(f"rclone lsjson failed ({proc.returncode}): {detail}")
-        return bool(list(iter_lsjson(io.StringIO(proc.stdout))))
+        return list(iter_lsjson(io.StringIO(proc.stdout)))
+
+    def exists(self, rel_path: str) -> bool:
+        return self._entry_exists(self._validate_rel_path(rel_path))
 
     def move(self, src_rel: str, dst_rel: str) -> str:
-        self._require_available()
+        # No separate availability check: it would cost one more rclone call per file,
+        # and the source check below already fails when the remote is unreachable.
         src_norm = self._validate_rel_path(src_rel)
         dst_norm = self._validate_rel_path(dst_rel)
         if not self._entry_exists(src_norm):
             raise FileNotFoundError(f"source file not found: {src_rel}")
         if self._entry_exists(dst_norm):
             raise FileExistsError(f"destination already exists: {dst_rel}")
-        run_rclone(
-            ["moveto", remote_join(self.root, src_norm), remote_join(self.root, dst_norm)],
-            capture=True,
-        )
+        try:
+            run_rclone(
+                ["moveto", remote_join(self.root, src_norm), remote_join(self.root, dst_norm)],
+                capture=True,
+            )
+        except RuntimeError:
+            # rclone can report an error after the provider has already moved the file.
+            if self._entry_exists(src_norm) or not self._entry_exists(dst_norm):
+                raise
         return dst_norm
 
     def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
@@ -216,7 +246,7 @@ class RcloneCloudStore(Store):
             detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-2000:]
             lower = detail.lower()
             if (
-                proc.returncode == 3
+                proc.returncode in _NOT_FOUND
                 or "not found" in lower
                 or "doesn't exist" in lower
                 or "no such file" in lower
@@ -225,26 +255,26 @@ class RcloneCloudStore(Store):
             raise RuntimeError(f"rclone cat failed ({proc.returncode}): {detail}")
         return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
 
-    def prune_empty_dirs(self) -> int:
-        """Remove empty directories on the remote, leaving root and protected dirs intact.
-
-        Returns 0 because ``rclone rmdirs`` does not report a structured count of
-        removed directories.
-        """
+    def prune_empty_dirs(
+        self, vacated: Iterable[str], *, moved_trees: Iterable[str] = ()
+    ) -> int:
+        """Remove vacated directories one by one: ``rclone rmdir`` refuses non-empty ones."""
         self._require_available()
-        run_rclone(
-            [
-                "rmdirs",
-                "--leave-root",
-                "--exclude",
-                "/.keepone/**",
-                "--exclude",
-                "/.keepone-quarantine/**",
-                self.root,
-            ],
-            capture=True,
-        )
-        return 0
+        removed = 0
+        occupied: set[str] = set()
+        for rel in prune_candidates([*vacated, *moved_trees]):
+            if rel in occupied:
+                continue
+            proc = run_rclone(
+                ["rmdir", "--retries", "1", remote_join(self.root, rel)],
+                capture=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                removed += 1
+            elif proc.returncode not in _NOT_FOUND:
+                occupied.update(ancestors(posixpath.dirname(rel)))
+        return removed
 
     def verify(self, catalog: Catalog) -> VerifyResult:
         live = {e.rel_path: e for e in self.list_entries()}

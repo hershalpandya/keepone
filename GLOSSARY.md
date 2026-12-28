@@ -9,7 +9,7 @@ A storage location managed by KeepOne, such as an external SSD, external HDD, Go
 _Avoid_: Source, target, backend, remote
 
 **Master**:
-The designated role of the single **Store** that holds the consolidated, deduplicated copy of all unique files (currently Google One 2 TB). A **Master** is protected from duplicate cleanup.
+The designated role of the single **Store** that holds the consolidated, deduplicated copy of all unique files (currently Google One 2 TB). A **Master** is protected from duplicate cleanup. A **Store** is a **Master** when its priority is 100 or more.
 _Avoid_: Primary, central drive, main source
 
 **Library**:
@@ -43,3 +43,11 @@ _Avoid_: Unsorted, inbox, fallback folder, misc
 **Sidecar**:
 A companion metadata file (such as `IMG_1234.jpg.xmp` or `IMG_1234.xmp`) bound to a sibling primary file so it moves and undoes in lockstep rather than being organised independently.
 _Avoid_: Companion file, auxiliary file, attachment
+
+**Catalog**:
+The SQLite file (`catalog.db`) that records every file, hash, **Tag** and run across all **Stores**.
+_Avoid_: Index, database
+
+**Journal**:
+The part of the **Catalog** that records each file a run moves, before and after it happens, so the run can be undone.
+_Avoid_: Log, history

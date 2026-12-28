@@ -8,11 +8,13 @@ dist/
 .coverage
 .mypy_cache/
 .ruff_cache/
-# never commit catalogs, plans or listings: they contain your file names
+# never commit catalogs, plans, rules, tag exports or listings: they contain your file names
 *.db
 *.db-wal
 *.db-shm
-plan*.csv
+*.csv
+*.jsonl
+rules*.toml
 cloud-delete-*.txt
 *.lsjson
 .claude/settings.local.json

@@ -12,6 +12,40 @@ if TYPE_CHECKING:
     from ..catalog import Catalog
     from ..hashing import FileHashes
 
+QUARANTINE_DIR = ".keepone-quarantine"
+KEEPONE_DIR = ".keepone"
+PROTECTED_TOP_DIRS: frozenset[str] = frozenset({KEEPONE_DIR, QUARANTINE_DIR})
+
+
+def is_protected_path(rel_path: str) -> bool:
+    """True for paths inside KeepOne's own folders.
+
+    Compared case-insensitively: on macOS and exFAT ``.KEEPONE`` *is* ``.keepone``.
+    """
+    parts = [p.casefold() for p in rel_path.replace("\\", "/").split("/") if p]
+    return bool(parts) and (parts[0] in PROTECTED_TOP_DIRS or QUARANTINE_DIR in parts)
+
+
+def ancestors(rel_dir: str) -> Iterator[str]:
+    """``a/b/c`` -> ``a/b/c``, ``a/b``, ``a`` (never the Store root)."""
+    parts = [p for p in rel_dir.split("/") if p]
+    for i in range(len(parts), 0, -1):
+        yield "/".join(parts[:i])
+
+
+def prune_candidates(vacated: Iterable[str]) -> list[str]:
+    """Vacated directories and their ancestors, deepest first.
+
+    Nothing inside a ``.git`` directory is offered: git needs its empty folders.
+    """
+    found = {
+        a
+        for d in vacated
+        for a in ancestors(d)
+        if not is_protected_path(a) and ".git" not in a.split("/")
+    }
+    return sorted(found, key=lambda d: (-d.count("/"), d))
+
 
 class UnsupportedOperation(Exception):
     """Raised when a store implementation does not support a requested operation."""
@@ -45,6 +79,7 @@ class VerifyResult:
     ok: int = 0
     corrupted: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
     not_hashed: int = 0
     new: int = 0
 
@@ -103,6 +138,22 @@ class Store(ABC):
     @abstractmethod
     def free_bytes(self) -> int | None: ...
 
+    def exists(self, rel_path: str) -> bool:
+        """Whether a file-system entry (or cloud object) exists at ``rel_path`` right now."""
+        raise UnsupportedOperation(
+            f"store {self.name!r} ({self.provider}) does not support existence checks"
+        )
+
+    def holds(self, rel_path: str, sha256: str) -> bool:
+        """Whether ``rel_path`` holds this content right now, read or listed afresh."""
+        del rel_path, sha256
+        return False
+
+    def require_writable(self, operation: str = "write") -> None:
+        """Raise ``UnsupportedOperation`` when this Store cannot be written to."""
+        if not self.capabilities.can_write:
+            raise UnsupportedOperation(f"cannot {operation} on read-only store {self.name!r}")
+
     def move(self, src_rel: str, dst_rel: str) -> str:
         raise UnsupportedOperation(
             f"store {self.name!r} ({self.provider}) does not support in-store move"
@@ -118,8 +169,21 @@ class Store(ABC):
             f"store {self.name!r} ({self.provider}) does not support reading text"
         )
 
-    def prune_empty_dirs(self) -> int:
-        """Remove empty directories under the store root; returns count (or 0 if unreported)."""
+    def carry_empty_dirs(self, src_dir: str, dst_dir: str) -> None:  # noqa: B027
+        """Recreate the empty directories of ``src_dir`` under ``dst_dir``.
+
+        Moves are file by file (ADR-0005), so empty directories, which git needs,
+        would otherwise be lost. Stores without real directories do nothing.
+        """
+
+    def prune_empty_dirs(
+        self, vacated: Iterable[str], *, moved_trees: Iterable[str] = ()
+    ) -> int:
+        """Remove ``vacated`` directories and their ancestors where now empty.
+
+        ``moved_trees`` are whole folders whose files were all moved; their leftover
+        empty skeleton is removed too. Other empty directories are never touched.
+        """
         raise UnsupportedOperation(
             f"store {self.name!r} ({self.provider}) does not support pruning empty directories"
         )

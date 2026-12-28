@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
+from typing import TextIO
 
 from . import __version__
 from .catalog import Catalog, default_catalog_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
-from .organize import build_organize_plan, read_organize_plan, write_organize_plan
+from .organize import (
+    build_organize_plan,
+    find_sidecar_ids,
+    read_organize_plan,
+    write_organize_plan,
+)
 from .organize_exec import apply_organize_plan, undo_organize_run
 from .planner import build_plan, read_plan, summarize, write_plan
 from .report import build_report, human
@@ -41,6 +49,16 @@ from .tags import (
 )
 from .transfer import Transfer
 
+# Control characters (terminal escapes) and bidirectional overrides, which can hide or
+# rewrite text on screen. File names on a foreign drive can contain them.
+_UNSAFE_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def echo(*values: object, end: str = "\n", file: TextIO | None = None) -> None:
+    """``print`` for text that may contain file names."""
+    text = " ".join(str(v) for v in values)
+    print(_UNSAFE_TEXT.sub(lambda m: ascii(m[0])[1:-1], text), end=end, file=file)
+
 
 def _catalog(args) -> Catalog:
     return Catalog(args.catalog)
@@ -54,14 +72,14 @@ def _format_caps(caps: StoreCapabilities) -> str:
 
 def cmd_init(args) -> int:
     with _catalog(args) as c:
-        print(f"Catalog ready at {c.path}")
+        echo(f"Catalog ready at {c.path}")
     return 0
 
 
 def cmd_add_store(args) -> int:
     with _catalog(args) as c:
         s = c.add_store(args.name, args.root, provider=args.provider, priority=args.priority)
-        print(f"Added {s.provider} store {s.name!r} -> {s.root} (priority {s.priority})")
+        echo(f"Added {s.provider} store {s.name!r} -> {s.root} (priority {s.priority})")
     return 0
 
 
@@ -88,7 +106,7 @@ def cmd_stores(args) -> int:
                     caps = _format_caps(store.capabilities)
             else:
                 caps = "unregistered"
-            print(f"{s.name:<14}{s.provider:<10}{s.priority:>5}  {s.root}  [{caps}]")
+            echo(f"{s.name:<14}{s.provider:<10}{s.priority:>5}  {s.root}  [{caps}]")
     return 0
 
 
@@ -98,16 +116,16 @@ def cmd_scan(args) -> int:
         st = scan_store(
             c,
             s,
-            progress=lambda n: print(f"  … {n:,} files", file=sys.stderr),
+            progress=lambda n: echo(f"  … {n:,} files", file=sys.stderr),
             json_file=args.json,
         )
         unhashable = f"without hash {st.unhashable:,}; " if (not s.is_local or st.unhashable) else ""
-        print(
+        echo(
             f"Scanned {s.name}: {st.files:,} files, {human(st.bytes)}; skipped {st.skipped:,}; "
             f"{unhashable}no longer present {st.missing:,}"
         )
         for e in st.errors[:20]:
-            print(f"  error: {e}")
+            echo(f"  error: {e}")
     return 0
 
 
@@ -137,7 +155,7 @@ def cmd_hash(args) -> int:
         s = c.store(args.store)
         store = c.open_store(args.store)
         if not store.capabilities.supports_local_hash:
-            print(
+            echo(
                 f"Store {s.name!r} ({s.provider}) does not support local hashing; "
                 "provider hashes are collected during 'keepone scan' without downloading files."
             )
@@ -145,18 +163,18 @@ def cmd_hash(args) -> int:
         eta = _eta_printer()
         st = hash_store(c, store, all_files=args.all, progress=eta)
         if eta.used:
-            print(file=sys.stderr)
-        print(f"Hashed {st.hashed:,} files ({human(st.bytes)}) on {s.name}")
+            echo(file=sys.stderr)
+        echo(f"Hashed {st.hashed:,} files ({human(st.bytes)}) on {s.name}")
         if not args.all:
-            print("  (only files whose size matches another file; use --all before consolidating)")
+            echo("  (only files whose size matches another file; use --all before consolidating)")
         for e in st.errors[:20]:
-            print(f"  error: {e}")
+            echo(f"  error: {e}")
     return 0
 
 
 def cmd_report(args) -> int:
     with _catalog(args) as c:
-        print(build_report(c, top=args.top, cloud_only=args.cloud_only))
+        echo(build_report(c, top=args.top, cloud_only=args.cloud_only))
     return 0
 
 
@@ -165,12 +183,12 @@ def cmd_organize_plan(args) -> int:
         plan = build_organize_plan(c, store_name=args.store, rules_path=args.rules)
         write_organize_plan(plan, args.out)
         if not plan.has_tags:
-            print(
+            echo(
                 "warning: catalog has no active tags yet — run 'keepone tags auto' first",
                 file=sys.stderr,
             )
         s = plan.summary()
-        print(
+        echo(
             f"Organize plan written to {args.out} for store {plan.store.name!r}: "
             f"{s['move']:,} move, {s['review']:,} review, "
             f"{s['keep']:,} keep, {s['skip']:,} skip ({s['total']:,} total)"
@@ -183,13 +201,17 @@ def cmd_organize_apply(args) -> int:
         try:
             rows = read_organize_plan(args.plan)
             res = apply_organize_plan(
-                c, rows, dry_run=args.dry_run, prune=not args.no_prune
+                c,
+                rows,
+                dry_run=args.dry_run,
+                prune=not args.no_prune,
+                on_run=lambda run_id: echo(f"Starting run {run_id}"),
             )
         except (ValueError, OSError) as e:
-            print(f"error: {e}", file=sys.stderr)
+            echo(f"error: {e}", file=sys.stderr)
             return 1
         if args.dry_run:
-            print(
+            echo(
                 f"Dry run: would move {len(res.moved):,} file(s), "
                 f"skip {len(res.skipped):,}"
             )
@@ -199,17 +221,19 @@ def cmd_organize_apply(args) -> int:
                 if not args.no_prune
                 else ""
             )
-            print(
+            echo(
                 f"Moved {len(res.moved):,} file(s); "
                 f"skipped {len(res.skipped):,}; "
                 f"failed {len(res.failed):,}{prune_note}"
             )
         for label, why in res.skipped[:50]:
-            print(f"  skipped {label}: {why}")
+            echo(f"  skipped {label}: {why}")
         for label, why in res.failed[:50]:
-            print(f"  failed {label}: {why}")
+            echo(f"  failed {label}: {why}")
+        for w in res.warnings:
+            echo(f"  warning: {w}")
         if res.run_id:
-            print(f"Run id: {res.run_id}   (undo with: keepone organize undo {res.run_id})")
+            echo(f"Run id: {res.run_id}   (undo with: keepone organize undo {res.run_id})")
     return 1 if res.failed else 0
 
 
@@ -218,20 +242,22 @@ def cmd_organize_undo(args) -> int:
         try:
             res = undo_organize_run(c, args.run_id, prune=not args.no_prune)
         except (ValueError, OSError) as e:
-            print(f"error: {e}", file=sys.stderr)
+            echo(f"error: {e}", file=sys.stderr)
             return 1
         prune_note = (
             f", pruned {res.pruned_dirs:,} empty dir(s)" if not args.no_prune else ""
         )
-        print(
+        echo(
             f"Restored {len(res.restored):,} file(s); "
             f"conflicts {len(res.conflicts):,}; "
             f"failed {len(res.failed):,}{prune_note}"
         )
         for p, why in res.conflicts[:50]:
-            print(f"  conflict {p}: {why}")
+            echo(f"  conflict {p}: {why}")
         for p, why in res.failed[:50]:
-            print(f"  failed {p}: {why}")
+            echo(f"  failed {p}: {why}")
+        for w in res.warnings:
+            echo(f"  warning: {w}")
     return 0 if not (res.failed or res.conflicts) else 1
 
 
@@ -241,13 +267,18 @@ def cmd_plan(args) -> int:
         if delete_from:
             for name in delete_from:
                 c.store(name)  # validate
-        rows = build_plan(find_groups(c), delete_from=delete_from, include_cloud=args.include_cloud)
+        rows = build_plan(
+            find_groups(c),
+            delete_from=delete_from,
+            include_cloud=args.include_cloud,
+            sidecar_ids=find_sidecar_ids(c),
+        )
         write_plan(rows, args.out)
         s = summarize(rows)
-        print(f"Plan written to {args.out}: {s['groups']:,} groups; "
+        echo(f"Plan written to {args.out}: {s['groups']:,} groups; "
               f"{s['quarantine_files']:,} local files to quarantine ({human(s['quarantine_bytes'])})"
               + (f"; {s['cloud_delete_files']:,} cloud files ({human(s['cloud_delete_bytes'])})" if args.include_cloud else ""))
-        print("Review it (you may change any 'quarantine' to 'keep'), then run: keepone apply", args.out)
+        echo("Review it (you may change any 'quarantine' to 'keep'), then run: keepone apply", args.out)
     return 0
 
 
@@ -256,23 +287,26 @@ def cmd_apply(args) -> int:
         rows = read_plan(args.plan)
         res = apply_plan(c, rows, dry_run=args.dry_run)
         verb = "Would quarantine" if args.dry_run else "Quarantined"
-        print(f"{verb} {len(res.done):,} files ({human(res.bytes)}); skipped {len(res.skipped):,}")
+        echo(f"{verb} {len(res.done):,} files ({human(res.bytes)}); skipped {len(res.skipped):,}")
         for label, why in res.skipped[:50]:
-            print(f"  skipped {label}: {why}")
+            echo(f"  skipped {label}: {why}")
         if res.run_id:
-            print(f"Run id: {res.run_id}   (undo with: keepone undo {res.run_id})")
+            echo(f"Run id: {res.run_id}   (undo with: keepone undo {res.run_id})")
         if args.cloud_list_dir:
-            for name, f, n, cmd in export_cloud_deletes(c, rows, args.cloud_list_dir):
-                print(f"Cloud list for {name}: {n:,} files in {f}\n  {cmd}")
+            lists, refused = export_cloud_deletes(c, rows, args.cloud_list_dir)
+            for label, why in refused[:50]:
+                echo(f"  not listed {label}: {why}")
+            for name, f, n, cmd in lists:
+                echo(f"Cloud list for {name}: {n:,} files in {f}\n  {cmd}")
     return 0
 
 
 def cmd_undo(args) -> int:
     with _catalog(args) as c:
         res = undo_run(c, args.run_id)
-        print(f"Restored {len(res.restored):,} files")
+        echo(f"Restored {len(res.restored):,} files")
         for p, why in res.problems:
-            print(f"  problem {p}: {why}")
+            echo(f"  problem {p}: {why}")
     return 0 if not res.problems else 1
 
 
@@ -280,14 +314,14 @@ def cmd_purge(args) -> int:
     if not args.yes:
         answer = input(f"PERMANENTLY delete quarantined files of run {args.run_id}? Type the run id to confirm: ")
         if answer.strip() != args.run_id:
-            print("Not confirmed; nothing deleted.")
+            echo("Not confirmed; nothing deleted.")
             return 1
     with _catalog(args) as c:
         res = purge_run(c, args.run_id)
-        print(f"Deleted {len(res.deleted):,} files, freed {human(res.bytes)}")
+        echo(f"Deleted {len(res.deleted):,} files, freed {human(res.bytes)}")
         for p, why in res.problems:
-            print(f"  problem {p}: {why}")
-    return 0
+            echo(f"  problem {p}: {why}")
+    return 0 if not res.problems else 1
 
 
 def cmd_consolidate(args) -> int:
@@ -301,23 +335,23 @@ def cmd_consolidate(args) -> int:
             force=args.force,
             max_transfer=args.max_transfer,
         )
-        print(
+        echo(
             f"{len(res.planned):,} files ({human(res.bytes)}) to transfer; already on {dst.name} {res.already_present:,}"
             + (f"; no content (e.g. Google Docs) {res.no_content:,}" if res.no_content else "")
         )
         if res.not_hashed:
-            print(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: keepone hash {src.name} --all")
+            echo(f"  {res.not_hashed:,} files are not hashed yet and were NOT considered — run: keepone hash {src.name} --all")
         if args.dry_run:
             for rel, dest in res.planned[:20]:
-                print(f"  {rel}  ->  {dst.name}:{dest}")
+                echo(f"  {rel}  ->  {dst.name}:{dest}")
             return 0
         for w in res.warnings:
-            print(f"  warning: {w}")
-        print(f"Verified on {dst.name}: {len(res.verified):,} of {len(res.planned):,}")
+            echo(f"  warning: {w}")
+        echo(f"Verified on {dst.name}: {len(res.verified):,} of {len(res.planned):,}")
         for p, why in res.failed[:50]:
-            print(f"  NOT VERIFIED {p}: {why}")
+            echo(f"  NOT VERIFIED {p}: {why}")
         if res.planned and not res.complete:
-            print("Run the same command again to transfer what is still missing.")
+            echo("Run the same command again to transfer what is still missing.")
     return 0 if res.complete else 1
 
 
@@ -332,15 +366,15 @@ def cmd_restore(args) -> int:
             force=args.force,
             max_transfer=args.max_transfer,
         )
-        print(f"{res.files:,} files ({human(res.bytes)}) in the selection")
+        echo(f"{res.files:,} files ({human(res.bytes)}) in the selection")
         if args.dry_run:
             return 0
         for w in res.warnings:
-            print(f"  warning: {w}")
-        print(f"Verified on {args.to}: {res.verified:,}; failed {len(res.failed):,}; "
+            echo(f"  warning: {w}")
+        echo(f"Verified on {args.to}: {res.verified:,}; failed {len(res.failed):,}; "
               f"no hash to compare {len(res.unverifiable):,}")
         for p, why in res.failed[:50]:
-            print(f"  FAILED {p}: {why}")
+            echo(f"  FAILED {p}: {why}")
     return 0 if not res.failed else 1
 
 
@@ -349,40 +383,42 @@ def cmd_verify(args) -> int:
         s = c.store(args.store)
         res = c.open_store(args.store).verify(c)
         if not s.is_local:
-            print(
+            echo(
                 f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
                 f"not hashed {res.not_hashed:,}; new {res.new:,}"
             )
             for p in res.corrupted[:50]:
-                print(f"  CORRUPTED {p}")
+                echo(f"  CORRUPTED {p}")
             for p in res.missing[:50]:
-                print(f"  missing {p}")
+                echo(f"  missing {p}")
             return 0 if not (res.corrupted or res.missing) else 2
-        print(
+        echo(
             f"OK {res.ok:,}; corrupted {len(res.corrupted):,}; missing {len(res.missing):,}; "
             f"not hashed {res.not_hashed:,}"
         )
         for p in res.corrupted:
-            print(f"  CORRUPTED {p}")
+            echo(f"  CORRUPTED {p}")
+        for p in res.unreadable:
+            echo(f"  UNREADABLE {p}")
         for p in res.missing[:50]:
-            print(f"  missing {p}")
-    return 0 if not res.corrupted else 2
+            echo(f"  missing {p}")
+    return 0 if not (res.corrupted or res.unreadable or res.missing) else 2
 
 
 def _print_tag_result(
     res: TagMutationResult, target: str | None, *, verb_dry: str, verb_apply: str
 ) -> None:
     verb = verb_dry if res.dry_run else verb_apply
-    print(f"{verb} {res.affected_rows:,} tag(s) across {len(res.content_keys):,} item(s)")
+    echo(f"{verb} {res.affected_rows:,} tag(s) across {len(res.content_keys):,} item(s)")
     if res.dry_run:
         tag_strs = ", ".join(f"{f}:{v}" for f, v, _vn in res.tags)
         for ck in res.content_keys[:20]:
-            print(f"  {ck}: {tag_strs}")
+            echo(f"  {ck}: {tag_strs}")
     if res.skipped_unhashed:
         store_name = target.split(":", 1)[0] if target else "<store>"
-        print(f"  skipped {res.skipped_unhashed:,} unhashed file(s) — run 'keepone hash {store_name} --all'")
+        echo(f"  skipped {res.skipped_unhashed:,} unhashed file(s) — run 'keepone hash {store_name} --all'")
     if res.skipped_conflicts:
-        print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
+        echo(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
 
 
 def _split_target_and_tags(items: list[str], where: list[str] | None) -> tuple[str | None, list[str]]:
@@ -398,19 +434,19 @@ def _split_target_and_tags(items: list[str], where: list[str] | None) -> tuple[s
 def cmd_tags_auto(args) -> int:
     with _catalog(args) as c:
         res = auto_tag(c, rules_path=args.rules)
-        print(
+        echo(
             f"Auto-tagged {res.tagged_items:,} item(s): "
             f"wrote {res.tags_written:,}, pruned {res.tags_pruned:,}"
         )
         if res.skipped_empty:
-            print(f"  skipped {res.skipped_empty:,} empty (0-byte) file(s)")
+            echo(f"  skipped {res.skipped_empty:,} empty (0-byte) file(s)")
         if res.skipped_unhashed:
-            print(
+            echo(
                 f"  skipped {res.skipped_unhashed:,} unhashed file(s)"
                 " — run 'keepone hash <store> --all'"
             )
         if res.skipped_conflicts:
-            print(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
+            echo(f"  skipped {res.skipped_conflicts:,} hash-conflict group(s)")
     return 0
 
 
@@ -420,9 +456,9 @@ def cmd_tags_suggest(args) -> int:
         if args.out is not None:
             path = write_suggested_rules(res, args.out, force=args.force)
             n = len(res.suggestions)
-            print(f"Wrote {n:,} suggested rule(s) to {path}")
+            echo(f"Wrote {n:,} suggested rule(s) to {path}")
         else:
-            print(render_suggested_rules(res), end="")
+            echo(render_suggested_rules(res), end="")
     return 0
 
 
@@ -447,20 +483,20 @@ def cmd_tags_show(args) -> int:
         items = show_tags(c, args.target, where=args.where)
         if not items:
             label = args.target if args.target is not None else " ".join(args.where or [])
-            print(f"No hashed items found for {label}")
+            echo(f"No hashed items found for {label}")
             return 0
         for entry in items:
-            print(entry.content_key)
+            echo(entry.content_key)
             if entry.members:
                 for m in entry.members:
-                    print(f"  copy: {m.store.name}:{m.rel_path}")
+                    echo(f"  copy: {m.store.name}:{m.rel_path}")
             else:
-                print("  (no present copies)")
+                echo("  (no present copies)")
             if entry.tags:
                 for t in entry.tags:
-                    print(f"  {t.facet}:{t.value} ({t.origin})")
+                    echo(f"  {t.facet}:{t.value} ({t.origin})")
             else:
-                print("  (no tags)")
+                echo("  (no tags)")
     return 0
 
 
@@ -468,24 +504,24 @@ def cmd_tags_summary(args) -> int:
     with _catalog(args) as c:
         summary = tags_summary(c, facet=args.facet)
         pct = (100.0 * summary.tagged_items / summary.total_items) if summary.total_items else 0.0
-        print(
+        echo(
             f"Coverage: {summary.tagged_items:,}/{summary.total_items:,} item(s) tagged "
             f"({pct:.1f}%), {summary.untagged_items:,} untagged"
         )
         if not summary.facets:
-            print("(no active tags)")
+            echo("(no active tags)")
             return 0
         for facet_name, values in summary.facets.items():
-            print(f"{facet_name}:")
+            echo(f"{facet_name}:")
             for val, count in values:
-                print(f"  {val} ({count:,})")
+                echo(f"  {val} ({count:,})")
     return 0
 
 
 def cmd_tags_export(args) -> int:
     with _catalog(args) as c:
         res = export_tags(c, args.out)
-        print(
+        echo(
             f"Exported {res.exported_tags:,} tag(s) across {res.exported_keys:,} item(s) "
             f"to {res.path}"
         )
@@ -496,7 +532,7 @@ def cmd_tags_import(args) -> int:
     with _catalog(args) as c:
         res = import_tags(c, args.src, dry_run=args.dry_run)
         verb = "Would import" if res.dry_run else "Imported"
-        print(
+        echo(
             f"{verb} {res.records_read:,} record(s) from {res.path}: "
             f"matched {res.matched_local:,}, preserved {res.unmatched_preserved:,}; "
             f"tags added {res.tags_added:,}, updated {res.tags_updated:,}, "
@@ -509,22 +545,22 @@ def cmd_find(args) -> int:
     with _catalog(args) as c:
         results = find_items(c, args.terms, store=args.store)
         if args.as_json:
-            print(json.dumps([r.to_dict() for r in results], indent=2, ensure_ascii=False))
+            print(json.dumps([r.to_dict() for r in results], indent=2))
             return 0
         if not results:
-            print("No matching items.")
+            echo("No matching items.")
             return 0
         for r in results:
             primary = r.members[0]
             copy_label = "1 copy" if len(r.members) == 1 else f"{len(r.members):,} copies"
-            print(
+            echo(
                 f"{primary.store.name}:{primary.rel_path}  "
                 f"({copy_label}, {human(r.size)})  [{r.content_key}]"
             )
             if r.tags:
-                print("  tags: " + " ".join(f"{t.facet}:{t.value}" for t in r.tags))
+                echo("  tags: " + " ".join(f"{t.facet}:{t.value}" for t in r.tags))
             else:
-                print("  tags: (none)")
+                echo("  tags: (none)")
     return 0
 
 
@@ -560,7 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--cloud-only", action="store_true", help="list content that exists only in the cloud")
     a.set_defaults(func=cmd_report)
 
-    org = sub.add_parser("organize", help="plan or preview Library organisation from tags")
+    org = sub.add_parser("organize", help="plan, apply or undo Library organisation from tags")
     org_sub = org.add_subparsers(dest="organize_cmd", required=True)
     oplan = org_sub.add_parser(
         "plan",
@@ -810,13 +846,13 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (
         KeyError,
-        FileNotFoundError,
-        FileExistsError,
+        OSError,
+        sqlite3.Error,
         ValueError,
         RuntimeError,
         UnsupportedOperation,
     ) as e:
-        print(f"error: {e}", file=sys.stderr)
+        echo(f"error: {e}", file=sys.stderr)
         return 1
 
 

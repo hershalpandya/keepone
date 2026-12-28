@@ -11,9 +11,9 @@ Act as the **top-level orchestrator** and **human proxy** to drive every remaini
 
 ## Platform and model selection
 
-Match the runtime you are running in unless the user specifies model overrides in the prompt (honor any user-chosen models for the top-level orchestrator, Subagent A, Subagent B, or B's sub-subagents, and pass them explicitly on every spawn and handoff). Subagent B's Low and Medium sub-subagent tiers follow `implement`.
+Match the runtime you are running in unless the user specifies model overrides in the prompt (honor any user-chosen models for the top-level orchestrator, Subagent A, Subagent B, Subagent H, or their sub-subagents, and pass them explicitly on every spawn and handoff). Subagent B's Low and Medium sub-subagent tiers follow `implement`.
 
-| Platform        | Default orchestrator model (A & B)                                          | Subagent & messaging mechanism                                                                                       | Between-slice compaction                                                                             |
+| Platform        | Default orchestrator model (A, B, H)                                          | Subagent & messaging mechanism                                                                                       | Between-slice compaction                                                                             |
 | --------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | **Claude Code** | Claude Opus (`opus`, high effort); user may override (e.g., `sonnet`)       | Agent/Task tool with isolated worktree (`isolation: "worktree"`); resume the same agent ID across Phase A            | `claude-handoff` (`claude --bg --model <chosen>`) with checkpoint file; fallback: prompt `/compact`  |
 | **Antigravity** | `inherit` (or `Gemini Neon (High)` / `Gemini Neon (Medium)` / `pro`)        | `invoke_subagent` (`TypeName: "self"`, `Workspace: "share"` or `"branch"`); message same `conversationId` in Phase A | `conversations` skill (`CreateConversation` with chosen model) + checkpoint; fallback: prompt `/compact` |
@@ -51,9 +51,17 @@ Repeat until `#<spec>` has no open `ready-for-agent` sub-issues left:
    - **After Go:** let B execute autonomously through review, CI, token-usage logging, merge to `main`, issue closure, and worktree cleanup. Answer any mid-run clarification via the proxy policy, or halt if it hits a human-only boundary.
 4. **Verify and advance.** Verify on GitHub and git that `#<ticket-number>` is closed, its PR is merged into `main`, `origin/main` is fetched, and B's worktree is gone. If B fails or stalls before closure, retry `#<ticket-number>` at most once with a fresh Subagent B brief summarizing what failed; on a second failure, halt and report the exact blocker to the user. Retire B and continue the ticket loop.
 
+### Phase C — Harden the slice (Subagent H)
+
+Once every sub-issue of `#<spec>` is closed, spawn a fresh **orchestrator-class** subagent (**H**, e.g. role `Slice <N> Hardener`) with write and subagent-spawning capabilities, in an isolated worktree off latest `origin/main`. Instruct H to run the `harden` skill with the slice as its scope: the range from the commit before the slice's first PR to `origin/main`, with `#<spec>` as the spec.
+
+Answer the **owner** questions on H's change list per the [Proxy decision policy](#proxy-decision-policy); one that changes a requirement goes to the user. H then lands its PR.
+
+- *Done when:* H's PR is merged, its change list is in `docs/audits/`, every finding it did not fix is in `docs/PLAN.md`, and H's worktree is gone. Re-read `docs/PLAN.md` §0: slices H added join the queue in their place. If H fails, retry once with a fresh subagent, then halt and report.
+
 ### Close the slice
 
-Once every sub-issue of `#<spec>` is closed, post a closing summary comment on `#<spec>` listing each sub-issue and its merged PR, close `#<spec>`, and verify `git worktree list` shows no leftover slice or ticket worktrees.
+Post a closing summary comment on `#<spec>` listing each sub-issue and its merged PR, and the hardening PR with its change list, close `#<spec>`, and verify `git worktree list` shows no leftover slice or ticket worktrees.
 
 ### Compact between slices
 
@@ -76,9 +84,9 @@ When at least one in-scope slice remains in the queue, compact the top-level orc
 
 ## Finish
 
-Done when every remaining in-scope slice from `docs/PLAN.md` has its spec and all sub-issues closed and merged to `main` (or an explicit human-only blocker is reported).
+Done when every remaining in-scope slice from `docs/PLAN.md` has its spec and all sub-issues closed and merged to `main`, and has been hardened (or an explicit human-only blocker is reported).
 
 Report:
-- Slices completed (spec `#`, closed sub-issues, merged PRs, and any docs/ADR PRs)
+- Slices completed (spec `#`, closed sub-issues, merged PRs, hardening PR and change list, and any docs/ADR PRs)
 - Any skipped human-only roadmap items or active escalations
 - Final `git worktree list` cleanup status

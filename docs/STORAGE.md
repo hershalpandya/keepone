@@ -16,6 +16,9 @@ the long jobs. Drives are plugged into it by USB. Cloud accounts are
 reached over the internet through **rclone**, which handles the logins and
 transfers. Data never needs to pass through the laptop's small disk.
 
+**Current decision:** start with the Mac as the hub. The Dell is optional later; the
+diagrams show that later setup.
+
 ```mermaid
 flowchart LR
     subgraph House["At home"]
@@ -46,16 +49,16 @@ flowchart LR
 
 ## 2. Connection matrix
 
-| Device / account | Role | Physical link | How KeepOne reaches it | Fingerprints available | KeepOne source (example) | Does KeepOne write to it? |
+| Device / account | Role | Physical link | How KeepOne reaches it | Fingerprints available | KeepOne Store (example) | Does KeepOne write to it? |
 |------------------|------|---------------|------------------------|------------------------|--------------------------|---------------------------|
 | **Dell PC (Ubuntu)** | hub: runs KeepOne, holds the catalog, runs multi-day jobs | Ethernet to router; USB 3 to the drives | runs locally | — | — | only its own catalog in `~/.keepone/` |
 | **Mac laptop** | remote control for the hub; can also be the hub at first | Wi-Fi | `ssh dell` then `keepone …` | — | — | no |
-| **SSD 1 TB** | old data source → later a refilled copy of the library | USB 3 → hub | mounted folder, e.g. `/media/<user>/SSD` | computed by KeepOne (SHA-256, MD5, SHA-1, QuickXor) in one read | `keepone add-source ssd /media/<user>/SSD --priority 20` | phase 5: moves duplicates into `.keepone-quarantine/` · phase 4b: refilled by `restore` |
-| **HDD 1 TB** | old data source → later a refilled copy | USB 3 → hub (use its own power supply if it has one) | mounted folder, e.g. `/media/<user>/HDD` | computed by KeepOne | `keepone add-source hdd /media/<user>/HDD --priority 10` | same as SSD |
-| **Google Drive (existing files)** | data source | internet | rclone remote `gdrive:` | **MD5, SHA-1, SHA-256** stored by Google (no download) | `keepone add-source gdrive gdrive: --kind rclone --priority 5` | never directly; deletions only via an exported list you run |
-| **Google Drive folder "KeepOne Library"** | **the MASTER** (final consolidated library) | internet | rclone remote path `"gdrive:KeepOne Library"` | MD5, SHA-1, SHA-256 | `keepone add-source master "gdrive:KeepOne Library" --kind rclone --priority 100` | yes: uploads (never overwriting), later organising moves on Google's side |
-| **OneDrive** | data source | internet | rclone remote `onedrive:` | **QuickXorHash** (no download) | `keepone add-source onedrive onedrive: --kind rclone --priority 5` | never directly |
-| **Nextcloud on the Dell** *(optional, later)* | extra home copy and family web access | inside the Dell | rclone WebDAV remote `nextcloud:` | MD5 / SHA-1 | `--kind rclone` | only if you make it a target |
+| **SSD 1 TB** | old files → later a refilled copy of the library | USB 3 → hub | mounted folder, e.g. `/media/<user>/SSD` | computed by KeepOne (SHA-256, MD5, SHA-1, QuickXor) in one read | `keepone add-store ssd /media/<user>/SSD --provider ssd --priority 20` | phase 5: moves duplicates into `.keepone-quarantine/` · phase 4b: refilled by `restore` |
+| **HDD 1 TB** | old files → later a refilled copy | USB 3 → hub (use its own power supply if it has one) | mounted folder, e.g. `/media/<user>/HDD` | computed by KeepOne | `keepone add-store hdd /media/<user>/HDD --provider hdd --priority 10` | same as SSD |
+| **Google Drive (existing files)** | existing files | internet | rclone remote `gdrive:` | **MD5, SHA-1, SHA-256** stored by Google (no download) | `keepone add-store gdrive gdrive: --provider gdrive --priority 5` | never directly; deletions only via an exported list you run |
+| **Google Drive folder "KeepOne Library"** | **the MASTER** (final consolidated library) | internet | rclone remote path `"gdrive:KeepOne Library"` | MD5, SHA-1, SHA-256 | `keepone add-store master "gdrive:KeepOne Library" --provider gdrive --priority 100` | yes: uploads (never overwriting), later organising moves on Google's side |
+| **OneDrive** | existing files | internet | rclone remote `onedrive:` | **QuickXorHash** (no download) | `keepone add-store onedrive onedrive: --provider onedrive --priority 5` | never directly |
+| **Nextcloud on the Dell** *(optional, later)* | extra home copy and family web access | inside the Dell | rclone WebDAV remote `nextcloud:` | MD5 / SHA-1 | `--provider rclone` | only if you make it a target |
 
 The Master folder sits *inside* `gdrive:`, but KeepOne knows this and does
 not count those files twice.
@@ -63,7 +66,7 @@ not count those files twice.
 ## 3. Key concepts
 
 ### 3.1 The catalog is the only thing that must live on the hub
-`~/.keepone/catalog.db` (SQLite) records every file on every source: path,
+`~/.keepone/catalog.db` (SQLite) records every file on every Store: path,
 size, date and fingerprints. It is small (about 1 KB per file), so **drives
 do not have to be connected at the same time**. Plug in the SSD, scan it,
 unplug it, plug in the HDD. The catalog remembers both. Keep **one** catalog
@@ -101,6 +104,7 @@ and refill. Check what each drive is formatted as before choosing the hub
 
 | Drive format | Mac reads / writes | Ubuntu (Dell) reads / writes | Consequence |
 |--------------|--------------------|------------------------------|-------------|
+| **FAT32** | ✅ / ✅ | ✅ / ✅ | any hub works, but no file can be larger than 4 GB, so large videos cannot be restored to it |
 | **exFAT** | ✅ / ✅ | ✅ / ✅ | any hub works; best for refilled drives shared with Windows |
 | **NTFS** (Windows) | ✅ / ❌ | ✅ / ✅ | quarantine must run on the **Dell** |
 | **APFS** (modern Mac) | ✅ / ✅ | read-only at best | quarantine must run on the **Mac** |
@@ -149,7 +153,7 @@ with `tmux attach -t keepone`.
 | 2 Analyse | nothing extra (catalog only) | catalog → report | no |
 | 3 Consolidate | one drive at a time + internet | drive → **Master** (only content the Master lacks); OneDrive → Master streams through the hub's memory, not its disk | no |
 | 4 Verify | internet | Master listing → compared with catalog | no |
-| 5 Clean up *(optional before wiping)* | the drive being cleaned | duplicate → `.keepone-quarantine/` on the **same** drive | yes: moves only, undoable |
+| 5 Clean up *(optional before wiping)* | the drive being cleaned, and the drive holding the kept copy | duplicate → `.keepone-quarantine/` on the **same** drive | yes: moves only, undoable |
 | 6 Organise | internet | moves inside the Master, done on Google's side (no re-upload) | no |
 | 4b Wipe + refill SSD | SSD + internet (HDD still holds the originals) | Master → SSD, then every file is verified | the SSD is reformatted by **you**, then refilled |
 | 4b Wipe + refill HDD | HDD + internet (Master + SSD now verified) | Master → HDD, then verified | the HDD is reformatted by you, then refilled |
@@ -192,12 +196,12 @@ sequenceDiagram
 5. Enable SSH (`sudo apt install openssh-server`) so the Mac can control it.
 6. Plug in a drive and check it mounts and that its format is writable
    (see 3.4).
-7. `keepone init`, then the `add-source` lines from the connection matrix.
+7. `keepone init`, then the `add-store` lines from the connection matrix.
 
 Until the Dell is ready, the **Mac can be the hub** for inventory and
 analysis. Those steps only read, and the catalog is small. Move the catalog
 to the Dell later by copying `~/.keepone/catalog.db`. The drives' mount paths
 differ between the Mac (`/Volumes/SSD`) and Ubuntu (`/media/<user>/SSD`), so
-each drive source's folder path must then be updated. That needs a small
-`keepone set-root` command, which is **not built yet** (listed in PLAN.md
-next steps).
+each Store's folder path must then be updated. That needs a small
+`keepone set-root` command, which is **not built yet** (listed in
+[PLAN.md](PLAN.md#0-current-status-and-next-steps-december-2026)).

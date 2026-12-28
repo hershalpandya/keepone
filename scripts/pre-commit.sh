@@ -11,12 +11,12 @@ esac
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 
-# Privacy guard (REQUIREMENTS.md P8): never commit personal catalogs, plans, or cloud listings.
+# Privacy guard (REQUIREMENTS.md P8): never commit personal catalogs, plans, rules, tag exports, or cloud listings.
 blocked_private=()
 while IFS= read -r -d '' path; do
-  base=${path##*/}
+  base=$(printf '%s' "${path##*/}" | tr '[:upper:]' '[:lower:]')
   case "$base" in
-    *.db | *.db-wal | *.db-shm | plan*.csv | cloud-delete-*.txt | *.lsjson)
+    *.db | *.db-wal | *.db-shm | *.csv | *.jsonl | rules*.toml | cloud-delete-*.txt | *.lsjson)
       blocked_private+=("$path")
       ;;
   esac

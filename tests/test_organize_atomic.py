@@ -18,7 +18,6 @@ from keepone.organize import (
     ORGANIZE_PLAN_FIELDS,
     build_organize_plan,
 )
-from keepone.organize_rules import DEFAULT_LAYOUT
 
 
 def _make_catalog(tmp_path: Path) -> Catalog:
@@ -77,11 +76,6 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 # Built-in defaults
 # ---------------------------------------------------------------------------
-
-
-def test_default_layout_uses_atomic_name_placeholders() -> None:
-    assert DEFAULT_LAYOUT["code"] == "Code/{atomic_name}"
-    assert DEFAULT_LAYOUT["bundle"] == "Bundles/{atomic_name}"
 
 
 # ---------------------------------------------------------------------------

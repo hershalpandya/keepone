@@ -97,8 +97,9 @@ def scan_store(
             catalog.commit()
             if progress:
                 progress(stats.files)
-    # only mark files missing if listing succeeded without error
-    stats.missing = catalog.mark_missing(s.id, started)
+    # A folder that could not be read says nothing about the files in it.
+    if not stats.errors:
+        stats.missing = catalog.mark_missing(s.id, started)
     catalog.commit()
     return stats
 
@@ -162,8 +163,7 @@ def hash_store(
         catalog.set_hashes(row["id"], sha256=h.sha256, md5=h.md5, sha1=h.sha1, quickxor=h.quickxor)
         stats.hashed += 1
         stats.bytes += h.size
-        if i % 100 == 0:
-            catalog.commit()
+        catalog.commit()  # hashing is slow: never hold the write lock across files
         if progress and time.time() - last >= 2:
             last = time.time()
             progress(i, len(todo), done_bytes, total_bytes)

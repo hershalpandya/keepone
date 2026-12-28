@@ -1,8 +1,8 @@
 # KeepOne: architecture
 
 How KeepOne is built: what runs where, the modules, the data model, how
-files are proven identical, and the safety pipeline. **Solid boxes are built
-(v0.2); the planned tagging and organising parts are in the last section.**
+files are proven identical, and the safety pipeline. Everything shown is built
+unless it is in section 8.
 
 See also: [REQUIREMENTS.md](REQUIREMENTS.md) · [PLAN.md](PLAN.md) ·
 [STORAGE.md](STORAGE.md) · [GLOSSARY.md](../GLOSSARY.md) · [ADRs](adr/)
@@ -44,41 +44,36 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    subgraph Inputs["Sources"]
-        LOCAL[["Local drives<br/>SSD · HDD · Master"]]
-        REMOTE[("rclone remotes<br/>gdrive: · onedrive:")]
+    CLI["cli.py: keepone"]
+    subgraph Stores["stores/ (one location each)"]
+        LOCAL["local.py<br/>SSDStore · HDDStore"]
+        VOL["volume.py<br/>file system · read-only?"]
+        CLOUD["cloud.py<br/>GoogleDriveStore · OneDriveStore ·<br/>GenericRcloneStore"]
+        LOCAL --> VOL
     end
+    RC["cloud.py<br/>runs rclone, parses lsjson"]
+    SCAN["scanner.py + hashing.py + quickxor.py<br/>list · hash"]
+    CAT[("catalog.py · SQLite")]
+    MATCH["matching.py<br/>link files by size + any hash"]
+    REPORT["report.py"]
+    PLAN["planner.py → plan.csv"]
+    EXEC["executor.py<br/>re-verify · Quarantine · undo · purge"]
+    XFER["transfer.py<br/>consolidate · restore"]
+    TAGS["tags*.py<br/>auto · rules · suggest · find · jsonl"]
+    ORG["organize.py + organize_rules.py<br/>→ organize.csv"]
+    OEXEC["organize_exec.py<br/>move · undo"]
+    RULES[/"rules.toml"/]
+    HUMAN(("You review the CSV"))
 
-    subgraph Core["keepone package"]
-        SCAN["scanner.py<br/>walk · skip OS junk ·<br/>size-first selection"]
-        HASH["hashing.py + quickxor.py<br/>one read pass →<br/>SHA-256 · MD5 · SHA-1 · QuickXor"]
-        CLOUD["cloud.py<br/>stream-parse rclone lsjson"]
-        CAT[("catalog.py · SQLite<br/>sources · files · runs · journal")]
-        MATCH["matching.py<br/>union-find on (size, any hash)<br/>hard-link collapse · conflict guard"]
-        REPORT["report.py<br/>waste · NOT COMPLETE warnings ·<br/>cloud-only · un-comparable pairs"]
-        PLAN["planner.py<br/>choose keeper → plan.csv"]
-        EXEC["executor.py<br/>re-verify · quarantine ·<br/>undo · purge"]
-        CONS["consolidate.py<br/>copy uniques → verify ·<br/>bit-rot check"]
-        CM["cloudmaster.py<br/>upload missing content ·<br/>re-list + verify · restore"]
-        CLI["cli.py — keepone"]
-    end
-
-    HUMAN(("You<br/>review plan.csv"))
-
-    LOCAL --> SCAN --> CAT
-    SCAN --> HASH --> CAT
-    REMOTE -->|"rclone lsjson --hash"| CLOUD --> CAT
-    CAT --> MATCH
-    MATCH --> REPORT
-    MATCH --> PLAN --> HUMAN -->|"edited plan.csv"| EXEC
-    EXEC -->|"rename into .keepone-quarantine/"| LOCAL
-    EXEC -->|"journal"| CAT
-    EXEC -->|"--files-from lists"| REMOTE
-    CAT --> CONS -->|"copy + SHA-256 check"| LOCAL
-    CAT --> CM -->|"rclone copy --files-from-raw<br/>then lsjson --hash"| REMOTE
-    REMOTE -->|"restore: rclone copy<br/>then hash + compare"| CM
-    CLI -.-> CM
-    CLI -.-> SCAN & CLOUD & REPORT & PLAN & EXEC & CONS
+    CLI -.-> SCAN & REPORT & PLAN & XFER & TAGS & ORG
+    CLOUD --> RC
+    Stores --> SCAN --> CAT --> MATCH
+    MATCH --> REPORT & PLAN & XFER & TAGS
+    PLAN --> HUMAN --> EXEC --> Stores
+    RULES --> TAGS & ORG
+    TAGS --> ORG --> HUMAN --> OEXEC -->|"Store.move()"| Stores
+    XFER --> Stores
+    EXEC & OEXEC -->|"journal"| CAT
 ```
 
 ## 3. How two files are proven identical across places
@@ -129,7 +124,7 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Inventory: scan / import-rclone / hash
+    [*] --> Inventory: scan / hash
     Inventory --> Analyse: report
     Analyse --> UploadToCloud: consolidate --to master
     UploadToCloud --> VerifyCloud: re-list, every hash present?
@@ -149,126 +144,137 @@ stateDiagram-v2
 
 ```
 src/keepone/
-  quickxor.py    OneDrive QuickXorHash (pure Python, fast block-folding)
-  hashing.py     one read pass → sha256, md5, sha1, quickxor
-  catalog.py     SQLite schema + queries (sources, files, journal)
-  scanner.py     incremental walk of local sources; skips OS junk
-  cloud.py       import `rclone lsjson --hash` output
-  matching.py    union-find over shared hashes → duplicate groups
-  planner.py     pick keeper per group, write reviewable CSV plan
-  executor.py    re-verify, quarantine, journal, undo, purge
-  consolidate.py copy uniques to a Master *drive* with post-copy verification
-  cloudmaster.py upload to / restore from a *cloud* Master, with verification
-  cli.py         `keepone` command
-  report.py      summaries: waste, NOT COMPLETE warnings, cloud-only content
-tests/           pytest suite (temp folders + fake rclone, never real data)
+  cli.py             `keepone` command: argument parser and output
+  catalog.py         SQLite schema and queries
+  stores/base.py     Store interface, StoreCapabilities
+  stores/local.py    LocalDiskStore, SSDStore, HDDStore
+  stores/volume.py   file system and read-only checks (macOS diskutil, statvfs elsewhere)
+  stores/cloud.py    RcloneCloudStore, GoogleDriveStore, OneDriveStore, GenericRcloneStore
+  stores/registry.py provider name → Store class
+  cloud.py           runs rclone, parses `rclone lsjson --hash`
+  scanner.py         scan any Store; hash local Stores
+  hashing.py         one read pass → sha256, md5, sha1, quickxor
+  quickxor.py        OneDrive QuickXorHash in pure Python
+  matching.py        union-find over shared hashes → duplicate groups
+  report.py          summaries and NOT COMPLETE warnings
+  csv_plan.py        read and write plan CSVs safely (spreadsheet formulas, Excel)
+  planner.py         pick the copy to keep, write plan.csv
+  executor.py        re-verify, Quarantine, undo, purge, cloud delete lists
+  transfer.py        Transfer: consolidate and restore between any Stores, verified
+  tags.py            Content Keys, manual Tags, key promotion
+  tags_auto.py       kind, year, month, found-on; applies tag rules
+  tags_rules.py      [tags.*] in rules.toml
+  tags_suggest.py    starter rules from folder names
+  tags_query.py      find, --where, summary
+  tags_io.py         tags.jsonl export and import
+  organize_rules.py  [layout] templates and [[override]]
+  organize.py        organise plan: Atomic Folders, Sidecars, _Review → organize.csv
+  organize_exec.py   apply and undo an organise plan
+tests/               pytest suite (temp folders + fake rclone, never real data)
 ```
 
-Dependencies: the core (catalog, dedupe, cloud Master, restore) stays Python ≥ 3.10
-standard library only, plus the external rclone tool. The v0.3 organiser is an
-optional extra (`pip install "keepone[organize]"` → pyexiftool, mutagen, guessit,
-plus the ExifTool program from Homebrew/apt), so people who only dedupe install
-nothing more.
+KeepOne needs Python 3.11 or newer and only the standard library, plus the external rclone
+tool for cloud Stores.
 
-## 7. Data model (catalog.db)
+## 7. Data model (catalog.db, schema version 4)
 
 ```mermaid
 erDiagram
-    SOURCES ||--o{ FILES : contains
+    STORES ||--o{ FILES : contains
     RUNS ||--o{ JOURNAL : records
     FILES ||--o{ JOURNAL : "acted on"
-    SOURCES {
+    STORES {
         int id PK
-        text name UK "ssd, hdd, gdrive, onedrive, master"
-        text kind "local | rclone"
-        text root "/media/u/SSD or gdrive:KeepOne Library"
-        int priority "higher = preferred keeper; >=100 protected Master"
+        text name UK "ssd, hdd, gdrive, master"
+        text provider "ssd | hdd | gdrive | onedrive | rclone"
+        text root "/Volumes/SSD or gdrive:KeepOne Library"
+        int priority "higher = preferred copy; >=100 = Master"
+        real added_at
     }
     FILES {
         int id PK
-        int source_id FK
-        text rel_path "path inside the source"
+        int store_id FK
+        text rel_path "path inside the Store; unique per Store"
         int size "-1 = no content (Google Docs)"
         real mtime
         int device "local only: detects hard links"
         int inode
-        text sha256 "computed locally"
+        text sha256 "local or Google"
         text md5 "local or Google"
         text sha1 "local or Google"
         text quickxor "local or OneDrive"
-        int present "0 = gone since last scan"
+        real hashed_at
+        real seen_at
+        int present "0 = gone since last scan, or in Quarantine"
     }
     RUNS {
-        text id PK "20261211-153000-apply"
-        text kind
+        text id PK "20261211-153000-apply or -organize"
+        text kind "apply | organize"
         real created_at
+        text note
     }
     JOURNAL {
         int id PK
         text run_id FK
         int file_id FK
-        text action "quarantine | ..."
+        text action "quarantine | move"
         text original_path
-        text quarantine_path
-        text keeper_path
+        text quarantine_path "quarantine only"
+        text keeper_path "quarantine only"
+        text dest_path "move only"
         text sha256
-        text status "done | skipped | restored | purged"
+        text status "pending | done | undoing | restored | purged | skipped | failed"
+        text detail "why it was skipped or failed"
+        real at
+    }
+    TAGS {
+        text content_key PK "sha256:..., else md5, sha1, quickxor"
+        text facet PK
+        text value
+        text value_norm PK "case-folded value"
+        text origin "auto | rule | manual"
+        text status "active | removed"
+        real updated_at
+    }
+    META {
+        text key PK
+        text value "schema_version"
     }
 ```
 
-*Identity is content, not path:* two `FILES` rows are "the same file" when
-they have the same `size` and share any fingerprint. Linking is transitive
-(union-find, `matching.py`).
+*The journal is written ahead.* An entry is committed as `pending` before a file moves and as `done`
+after, together with the file's new catalog path. `undoing` marks a move back in the same way. A run that
+stops halfway leaves one such entry, and the next `apply` or `undo` settles it by looking at the disk. So does
+a cloud move whose outcome is unknown because the connection dropped. An entry that cannot be settled yet
+stays open and is reported as a warning. Until it is settled, no other file moves to or from its two paths.
+
+*Identity is content, not path:* two `files` rows are "the same file" when
+they have the same `size` and share any hash. Linking is transitive
+(union-find, `matching.py`). Files whose hashes conflict are never acted on.
+
+`tags` has no foreign key to `files`. It joins through the
+[Content Key](../GLOSSARY.md), so Tags outlive moved or missing files. When a stronger hash
+becomes known, Tags move to the stronger key. A `removed` row remembers a Tag
+you removed, so `tags auto` does not add it again.
 
 ## 8. Planned components (designed, not built)
 
-### Slice 0: Unified Store & Transfer Foundation ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md))
-
 ```mermaid
-flowchart TB
-    CLI["CLI (keepone)<br/>add-store · scan · hash · consolidate · verify · plan/apply"]
-    subgraph Stores["stores/ — Single-Location Contract (ABC + Capabilities)"]
-        BASE["Store (ABC)<br/>capabilities · is_available · list_entries · hash_entries ·<br/>free_bytes · move · quarantine · verify"]
-        LOCAL["LocalDiskStore<br/>SSDStore · HDDStore"]
-        VOL["VolumeInspector (OS seam)<br/>MacOSVolumeInspector now<br/>(Linux / Windows later)"]
-        RCLONE["RcloneCloudStore<br/>GoogleDriveStore · OneDriveStore ·<br/>GenericRcloneStore"]
-        BASE --> LOCAL --> VOL
-        BASE --> RCLONE
-    end
-    XFER["Transfer Coordinator<br/>Local→Local copy+SHA256 ·<br/>rclone fast-path streaming ·<br/>post-transfer verification"]
-    CAT[("Catalog (SQLite)<br/>stores · files · runs · journal")]
-    CLI --> Stores & XFER
-    XFER --> Stores
-    Stores --- CAT
-    XFER --- CAT
-```
-
-### Slices 1–4: v0.3 Tagging & Organising ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md))
-
-```mermaid
-flowchart TB
-    subgraph Built["Foundation (v0.2 + Slice 0)"]
+flowchart LR
+    subgraph Built["Built (Slices 0–2)"]
         CAT[("catalog.db")]
-        MATCH["matching.py<br/>Content Keys & groups"]
-        STORES["Store.move()"]
+        TAGS["tags*.py"]
+        ORG["organize*.py"]
+        RULES[/"rules.toml"/]
     end
-    subgraph Planned["Planned (v0.3 Slices 1–4)"]
-        TAGS["Slice 1: tags.py (stdlib)<br/>Content Key index · auto · suggest ·<br/>add/remove/show/summary · find · tags.jsonl"]
-        RULES[/"unified rules.toml<br/>[tags.*] + [layout] + [[override]]"/]
-        ORG["Slice 2: organize.py (stdlib)<br/>Atomic Folders · organize.csv ·<br/>journal · undo · _Review · prune"]
-        META["Slice 3: metadata.py (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
-        XMP[/"Slice 4: tags export-xmp<br/>XMP sidecars (companion moves)"/]
-        UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
-    end
-    CAT --> MATCH --> TAGS
-    RULES --> TAGS & ORG
+    META["Slice 3: media metadata (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
+    XMP[/"Slice 4: tags export-xmp<br/>writes Sidecars"/]
+    UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
     META -.-> TAGS
-    TAGS --> ORG --> STORES
-    TAGS --> XMP
-    UI <--> CAT & RULES & ORG
+    TAGS -.-> XMP
+    UI <-.-> CAT & RULES & ORG
 ```
 
-New table planned (schema v3): `tags(content_key, facet, value, value_norm, origin, status, updated_at)`. The
-**Content Key** prefers `sha256:…` (falling back to `md5:…`, `sha1:…`, or `quickxor:…`
-for cloud-only files and auto-promoting when linked), so tags follow the
-content through moves, renames and copies without mutating originals.
+Slice 3 will ship as an optional extra, `keepone[organize]`, so that the core keeps
+no Python dependencies. Slice status is in
+[PLAN.md section 0](PLAN.md#0-current-status-and-next-steps-december-2026).

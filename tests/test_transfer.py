@@ -243,7 +243,7 @@ def test_consolidate_local_detects_changed_source_during_copy(catalog, tmp_path)
 
     # Simulate corruption / modification on source after hashing (same size, different bytes)
     p.write_bytes(b"B" * 100)
-    res = Transfer(catalog).consolidate(src, dst)
+    res = Transfer(catalog).consolidate(src, dst, refresh=False)  # changed after the re-scan
     assert not res.complete
     assert len(res.failed) == 1
     assert res.failed[0][0] == "src/doc.bin"
@@ -491,14 +491,14 @@ def test_restore_cloud_missing_file_and_safe_resume(cloud_setup, tmp_path, fake_
     r1 = tx.restore(master, target)
     assert not r1.complete and r1.warnings and r1.verified == 2 and len(r1.failed) == 2
 
-    # Sentinel file matching an already restored path should not be overwritten on resume
+    # The owner edited a restored file: resuming reports it and keeps the edit.
     existing = sorted(p for p in new.rglob("*") if p.is_file())[0]
-    sentinel_mtime = existing.stat().st_mtime
+    existing.write_bytes(b"edited by the owner")
 
     fake_rclone.delenv("FAKE_RCLONE_FAIL_AFTER")
     r2 = tx.restore(master, target)
-    assert r2.complete and r2.verified == 4 and not r2.failed
-    assert existing.stat().st_mtime == sentinel_mtime
+    assert r2.verified == 3 and len(r2.failed) == 1
+    assert existing.read_bytes() == b"edited by the owner"
 
 
 def test_restore_cloud_free_space_and_force(cloud_setup, tmp_path, monkeypatch):

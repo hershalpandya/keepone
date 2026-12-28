@@ -13,7 +13,7 @@ from keepone.organize import (
     ORGANIZE_PLAN_FIELDS,
     build_organize_plan,
     read_organize_plan,
-    resolve_target_store,
+    resolve_organize_store,
     write_organize_plan,
 )
 from keepone.organize_rules import (
@@ -85,24 +85,24 @@ def _put_tag(
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_target_store_defaults_to_highest_priority_master(tmp_path: Path) -> None:
+def test_resolve_organize_store_defaults_to_highest_priority_master(tmp_path: Path) -> None:
     with _make_catalog(tmp_path, with_master=False) as cat:
         cat.add_store("ssd1", str(tmp_path / "ssd1"), priority=10)
         cat.add_store("master1", str(tmp_path / "m1"), priority=100)
         cat.add_store("master2", str(tmp_path / "m2"), priority=150)
 
-        assert resolve_target_store(cat).name == "master2"
-        assert resolve_target_store(cat, "ssd1").name == "ssd1"
+        assert resolve_organize_store(cat).name == "master2"
+        assert resolve_organize_store(cat, "ssd1").name == "ssd1"
 
         with pytest.raises(ValueError, match="unknown store"):
-            resolve_target_store(cat, "nonexistent")
+            resolve_organize_store(cat, "nonexistent")
 
 
-def test_resolve_target_store_raises_without_master(tmp_path: Path) -> None:
+def test_resolve_organize_store_raises_without_master(tmp_path: Path) -> None:
     with _make_catalog(tmp_path, with_master=False) as cat:
         cat.add_store("ssd1", str(tmp_path / "ssd1"), priority=50)
         with pytest.raises(ValueError, match="priority >= 100"):
-            resolve_target_store(cat)
+            resolve_organize_store(cat)
 
 
 # ---------------------------------------------------------------------------

@@ -93,7 +93,8 @@ assert_plan "mixed" $'bash tests/pre-commit-scope.sh\nruff check src tests\nmypy
 reset_index
 
 # Privacy guard (P8): staging private catalogs, plans, or cloud listings fails.
-for private_file in catalog.db plan-2026.csv cloud-delete-gdrive.txt gdrive.lsjson; do
+for private_file in catalog.db plan-2026.csv Cleanup.CSV organize.csv tags.jsonl rules.toml \
+  cloud-delete-gdrive.txt gdrive.lsjson; do
   touch "$private_file"
   git add -f "$private_file"
   if bash "$pre_commit" --dry-run >/dev/null 2>&1; then

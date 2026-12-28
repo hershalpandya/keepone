@@ -4,41 +4,61 @@ Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 **PLAN.md** (this file: strategy and phases) ·
 **[ARCHITECTURE.md](ARCHITECTURE.md)** (diagrams) ·
 **[STORAGE.md](STORAGE.md)** (how each drive and cloud account is connected) ·
+**[USAGE.md](USAGE.md)** (every command) ·
 **[GLOSSARY.md](../GLOSSARY.md)** · **[ADRs](adr/)**
 
 ## 0. Current status and next steps (December 2026)
 
-**Built and tested (v0.2, 83 tests):** catalog across drives and clouds;
-fingerprints without cloud downloads; duplicate report; reviewable clean-up
-with quarantine, undo and purge; consolidation into a drive or **cloud Master**
-with verification; **restore** onto wiped drives with verification; health checks.
-Not yet run against a real Google Drive or OneDrive: tests use a stand-in for
-rclone.
+**Built and tested:** Slices 0, 1 and 2, on top of v0.2. That covers cataloguing, duplicate
+reports, clean-up with Quarantine, consolidation, restore, Tags, `find`,
+and organising with undo. [USAGE.md](USAGE.md) explains every command.
 
-**Designed, not built:** tags (Phase 6a) and organising (Phase 6), below.
+**Not yet tried on real clouds.** All cloud tests use a stand-in for rclone. The
+smoke test below comes before any real data.
 
-**Decisions locked (Dec 2026):** Google One 2 TB as Cloud Master
-(`gdrive:KeepOne Library/`), starting on the **Mac**, top-level Library layout
-confirmed, Immich/Paperless-ngx **out of scope**, Cloud Master is the central
-home for now (drives emptied; manual backup/download later). Drive formats
-(likely FAT/FAT32) TBD later.
+**Not built:** Slices 2.1 to 5.
+
+**Decisions:** see [REQUIREMENTS.md §7](REQUIREMENTS.md#7-decisions-resolved-december-2026).
 
 ### Next steps for the owner (no code needed)
-1. Confirm how each drive is formatted when plugged in (`diskutil info /Volumes/<name>`,
-   line "File System Personality").
-2. Measure the home **upload** speed (decides how many days uploading takes;
-   [STORAGE.md §3.5](STORAGE.md)).
+1. Confirm how each drive is formatted when plugged in: add it as a Store and run
+   `keepone stores`, or run `diskutil info /Volumes/<name>`.
+2. Measure the home **upload** speed ([STORAGE.md §3.5](STORAGE.md#35-upload-speed-is-the-real-bottleneck)).
 3. Install rclone on the Mac and connect Google Drive and OneDrive (`rclone config`).
-4. Run the **read-only** inventory (Phase 1) and `keepone report`.
+4. Run the **real rclone smoke test** on a small throwaway Google Drive folder:
+   `scan`, `consolidate`, `verify`, `organize plan`, `apply` and `undo`.
+5. Run the **read-only** inventory (Phase 1) and `keepone report`.
 
-### Next development steps (vertical slices)
-1. **Slice 0 — Unified Store & Transfer foundation:** `Store` ABC + `StoreCapabilities`, `LocalDiskStore` (`SSDStore`/`HDDStore` + `VolumeInspector` with `MacOSVolumeInspector`), `RcloneCloudStore` (`GoogleDriveStore`/`OneDriveStore`/`GenericRcloneStore`), `Transfer` coordinator, clean `Store` schema/CLI (`add-store`, unified `scan`), shared Store contract tests ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)).
-2. **Real rclone smoke test** on a small throwaway Google Drive folder.
-3. **Slice 1 — Core Tags (stdlib only, Python ≥ 3.11):** **Content Key** (`sha256` → `md5` → `sha1` → `quickxor` + auto-promotion), `tags` table (schema v3), `tags suggest` → unified `rules.toml` (`[tags.<facet>]`), `tags auto/add/remove/show/summary`, `find`, portable `tags.jsonl` export/import ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)).
-4. **Slice 2 — Organiser (stdlib only):** **Atomic Folders** (code repos / `.keepone-bundle` highest priority), unified `rules.toml` templates (`manual` beats `rule`/`auto`; optional placeholders collapse; missing required or ambiguous → `_Review/`), sub-path trimming, `organize plan/apply/undo` via `Store.move()`, empty-dir pruning.
-5. **Slice 3 — Rich Media Metadata (`keepone[organize]` extra):** `ExifTool` (EXIF/GPS), `mutagen`, `guessit`, cloud header-only reads (`rclone cat --head`).
-6. **Slice 4 — Photo App Export:** explicit `tags export-xmp` sidecars with companion-move support.
-7. **Slice 5 — Companion UI (`keepone ui`, v0.4):** lightweight local web dashboard (`localhost`) sharing `catalog.db`, `rules.toml`, and CSV plans with the CLI/agent — 4 focused views: **Stores & Stats** (with duplicate markers), **Rule Studio** (click-to-build rules from suggestions), **Review Desk** (`plan.csv`, `organize.csv`, `_Review/` inbox), and **Facet Search** (`find` + reveal in Finder/Drive). Not a file-explorer clone.
+### Development slices
+
+| Slice | Status | What it delivers |
+|-------|--------|------------------|
+| **Slice 0: Store & Transfer foundation** | ✅ Shipped (#8, #9, #10) | `Store` classes, `Transfer` coordinator, `add-store`, one `scan` for drives and clouds ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)) |
+| **Slice 1: Core Tags** | ✅ Shipped (#19, #20, #21) | Content Keys, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
+| **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, Atomic Folders, `_Review/`, Sidecars that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
+| **Slice 2.1: Placement memory** | 📐 Next | **Do this before the first real `organize apply`.** Keep every path a file has had, and let tag rules and `[[override]]` match those paths too. Today organising removes the very folder names the rules matched, so a second run sends those files to `_Review/`, and re-scanning a wiped drive drops its rule Tags |
+| **Slice 2.2: Whole projects everywhere** | ❓ Owner decision first | **Do this before a real `consolidate` or wiping a drive.** Two projects that share a file (`LICENSE`) both arrive complete, and Sidecars are never dropped. Decision: copy Atomic Folders and Sidecars whole, even when some files are duplicates (recommended), or keep "every unique file exactly once" (M1) |
+| **Slice 2.3: Real rclone** | 📐 Designed | Run the Store contract tests against real rclone, first with a local-folder remote, then with a throwaway Drive folder. Settle what the stand-in only assumes: exit codes 3 and 4, `lsjson` on folders, `moveto` onto an existing file, `--max-transfer`, Google Docs, two Drive files with the same name in one folder. Fewer rclone calls per moved file |
+| **Slice 3: Rich media metadata** | 📐 Designed | Optional `keepone[organize]` extra: ExifTool (EXIF dates, GPS), `mutagen`, `guessit`; header-only cloud reads (`rclone cat --head`) |
+| **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason` |
+| **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, and give clean-up and organise one shared journal module |
+
+Every slice ends with a `harden` pass (the skill in `.agents/skills/harden/`). The first one covered
+Slices 0–2; its [change list](audits/2026-12-hardening.md) says what was fixed and what became the slices above.
+
+### Known gaps, not in a slice yet
+* **Photos with only a folder year go to `_Review/`**, because the default `photo` template
+  requires `{month}`. [USAGE.md §8](USAGE.md#8-rulestoml) shows a template that does not.
+* **Moving the catalog to another computer** needs a way to change a Store's root
+  (`keepone set-root`).
+* `purge`, both `undo` commands and `tags auto` have no `--dry-run`.
+* `consolidate` accepts a QuickXorHash match as "already in the Master". It is a checksum, not proof
+  against a deliberately forged file.
+* Between checking that a destination is free and moving there, another program could create it. A
+  rename that refuses to replace needs a platform-specific call.
+* **After an interrupted `organize` run, run `organize undo` before you move files by hand.** To settle the
+  file it stopped at, KeepOne checks only that a file exists at one of the two paths, not that it is the same file. If
+  you put another file there first, `undo` moves that one. A size and date check would close this.
 
 ## 1. The core idea: identify files by *content*, never by metadata
 
@@ -129,11 +149,9 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
 
 1. Upload every unique file to the cloud Master. Re-list it with rclone and
    check that every local SHA-256/MD5 now exists in the cloud.
-2. Wipe the **SSD** only. The HDD still holds the originals, so two copies
-   exist throughout. Copy the library down from the cloud and run
-   `keepone verify ssd`.
-3. Now cloud + SSD both hold verified copies. Wipe the **HDD**, copy, and
-   verify.
+2. Wipe the **SSD** only. The HDD still holds the originals. Add the empty drive as a
+   new Store and run `keepone restore --from master --to ssd-new`, which checks every file.
+3. Now cloud + SSD both hold verified copies. Wipe the **HDD** and restore it the same way.
 4. Keep the cloud copy. That is the 3-2-1 rule: 3 copies, 2 kinds of
    media, 1 off-site.
 
@@ -166,7 +184,7 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
   Dell as the worker. If the family later wants a private home cloud, add
   Nextcloud (or plain Samba file sharing, which is simpler) on a big internal
   disk in the Dell as an *extra* copy. KeepOne treats it as just another
-  rclone source.
+  rclone Store.
 
 ### Alternative: a new local disk
 
@@ -180,8 +198,8 @@ NTFS, KeepOne can index them but cannot quarantine files on them from a Mac.
 
 ## 4. Safety rules (built into the software, not just good intentions)
 
-1. **Read-only by default.** `scan`, `hash`, `import-rclone`, `report` and `plan`
-   never change a single file.
+1. **Read-only by default.** `scan`, `hash`, `report`, `plan` and `organize plan`
+   never change your files.
 2. **Plans are files you review.** `plan` writes a CSV listing every proposed
    action, which copy is kept and why. Nothing happens until you run `apply`.
 3. **Re-verification at the moment of action.** `apply` re-reads both the file
@@ -193,24 +211,29 @@ NTFS, KeepOne can index them but cannot quarantine files on them from a Mac.
    rename — no copying, no extra space). Their original paths are journaled.
 5. **Undo.** `undo <run-id>` puts every quarantined file back where it was.
 6. **Purge is separate and deliberate.** Emptying the quarantine is its own
-   command, requires typing a confirmation, and only touches quarantine folders.
+   command, requires typing a confirmation, only touches quarantine folders, and
+   deletes a file only after finding the same content in another copy: a local copy is
+   read again, and a cloud provider is asked again for its SHA-256.
 7. **Never the last copy.** A plan never proposes removing every member of a
-   duplicate group, and the "keeper" must be present on an online source.
+   duplicate group, and the kept copy must be on a plugged-in local drive.
 8. **Hard links / clones are not duplicates.** Two paths pointing at the same
    inode are recorded but never treated as removable duplicates (deleting one
    frees no space).
-9. **Cloud deletions are not automated in v1.** For Google Drive/OneDrive,
-   KeepOne exports a list you can feed to `rclone delete --files-from` (which
-   sends files to the cloud's own trash, recoverable for 30 days).
+9. **KeepOne never deletes cloud files.** `plan --include-cloud`, then
+   `apply --cloud-list-dir DIR`, writes a list for `rclone delete --files-from-raw` (which sends
+   files to the cloud's own trash). The cloud copies are checked against the catalog, not
+   re-read, so read the list first.
+10. **Interrupted runs can be undone.** Each move is written to the journal before it happens
+   and confirmed after, so a crash in between leaves nothing `undo` cannot find.
 
 ## 5. Workflow, step by step
 
 ```
 Phase 0  Setup        install KeepOne + rclone, buy Master drive(s)
-Phase 1  Inventory    index every source (read-only)
+Phase 1  Inventory    index every Store (read-only)
 Phase 2  Analyse      find duplicate groups, see how much space is wasted
 Phase 3  Consolidate  copy one verified copy of every unique file to Master
-Phase 4  Verify       hash-check the Master against the catalog; mirror to Backup
+Phase 4  Verify       hash-check the Master against the catalog
 Phase 5  Clean up     plan → review → apply (quarantine) → wait → purge
 Phase 6  Organise     sort the Master by year / school / job / album … (server-side moves)
 ```
@@ -219,43 +242,43 @@ Phase 6  Organise     sort the Master by year / school / job / album … (server
 
 ```bash
 keepone init                                  # creates ~/.keepone/catalog.db
-keepone add-source ssd   /Volumes/SSD1TB  --priority 20
-keepone add-source hdd   /Volumes/HDD1TB  --priority 10
-keepone add-source gdrive gdrive:         --kind rclone --priority 5
-keepone add-source onedrive onedrive:     --kind rclone --priority 5
+keepone add-store ssd /Volumes/SSD1TB --provider ssd --priority 20
+keepone add-store hdd /Volumes/HDD1TB --provider hdd --priority 10
+keepone add-store gdrive gdrive: --provider gdrive --priority 5
+keepone add-store onedrive onedrive: --provider onedrive --priority 5
 keepone scan ssd                              # fast: names + sizes only
 keepone scan hdd
-keepone import-rclone gdrive                  # runs `rclone lsjson -R --hash`
-keepone import-rclone onedrive
+keepone scan gdrive                           # runs `rclone lsjson -R --hash`
+keepone scan onedrive
 keepone hash ssd                              # hashes files whose size collides
 keepone hash hdd
 ```
 
-**Order matters:** scan/import *every* source before hashing, because "does this
+**Order matters:** scan *every* Store before hashing, because "does this
 size collide?" can only be answered once all sizes are known. If you add a
-source later, just run `hash` again; `keepone report` prints a
-"NOT COMPLETE" warning naming the sources that still need it.
+Store later, just run `hash` again; `keepone report` prints a
+"NOT COMPLETE" warning naming the Stores that still need it.
 
 Scanning is **incremental and resumable**: if a drive is unplugged midway, run
 the command again and already-hashed files (same path, size and mtime) are
 skipped. Drives do not need to be connected at the same time — the catalog
 remembers everything.
 
-*Size-first optimisation:* a file whose size is unique across all sources cannot
+*Size-first optimisation:* a file whose size is unique across all Stores cannot
 have a duplicate, so by default only size-colliding files are hashed. Use
 `hash --all` before consolidation so every file on Master can be verified later.
 
 ### Phase 2 — Analyse
 
 ```bash
-keepone report             # wasted space per source, biggest duplicate groups
+keepone report             # wasted space per Store, biggest duplicate groups
 ```
 
 ### Phase 3–4 — Consolidate into the cloud Master & verify (v0.2)
 
 ```bash
 # the Master is a folder inside Google Drive; priority >= 100 = never cleaned up
-keepone add-source master "gdrive:KeepOne Library" --kind rclone --priority 100
+keepone add-store master "gdrive:KeepOne Library" --provider gdrive --priority 100
 keepone hash ssd --all && keepone hash hdd --all       # every file needs a fingerprint
 keepone consolidate --from ssd --to master --dry-run    # what would be uploaded
 keepone consolidate --from ssd --to master --max-transfer 700G
@@ -267,12 +290,13 @@ keepone verify master                                   # re-list, compare with 
 
 What `consolidate` does to a cloud Master:
 
-1. It re-lists the Master, so the decisions use fresh data.
+1. It re-lists the Master (or re-scans a Master on a drive) and re-scans a source drive, so the
+   decisions use fresh data. A file it could not see on the Master does not count as copied.
 2. It uploads only content the Master does not already have. "Same content"
    is decided by fingerprints, never by names, so a photo already uploaded
    from the SSD is skipped when it is found again on the HDD under another
    name. The upload keeps the folder layout as
-   `<Master>/<source name>/<original path>`.
+   `<Master>/<Store name>/<original path>`.
 3. It **never overwrites**. If a different file already has that name, the
    new file is uploaded as `name (2).ext`.
 4. It re-lists the Master and checks that every upload has the right size
@@ -293,7 +317,7 @@ After the Master is complete and verified, follow the wipe order in section 3:
 
 ```bash
 # format the SSD yourself (Disk Utility / Ubuntu Disks), then:
-keepone add-source ssd-new /Volumes/SSD --priority 50
+keepone add-store ssd-new /Volumes/SSD --provider ssd --priority 50
 keepone restore --from master --to ssd-new --dry-run     # size check
 keepone restore --from master --to ssd-new               # copy + hash + verify every file
 # library bigger than the drive? restore part of it:
@@ -313,9 +337,9 @@ keepone undo <run-id>              # if anything looks wrong
 keepone purge <run-id>             # weeks later, when you are sure
 ```
 
-Which copy is kept is decided by, in order: source priority (Master highest),
-files not in obvious junk locations (`Trash`, `Copy of`, `(1)`, temp folders),
-shallower/shorter path, older modification time.
+Which copy is kept: a copy on a local drive if there is one, then the highest
+priority, then a path that does not look like junk (`Trash`, `Copy of`, `(1)`, temp folders),
+then the shorter path, then the older file. The Master is never cleaned up, whichever copy is kept.
 
 ### Phase 6a — Tags: many ways to find a file, one place to keep it
 
@@ -324,7 +348,7 @@ lives in `Photos/2014/2014-07 Paris trip/` and is *also* tagged
 `person: Mom`, `person: Raj`, `location: Paris, France`, `event: Paris trip 2014`,
 `year: 2014`, `found-on: hdd`. The folder is the main organisation; tags
 cover all the others and make the Master searchable:
-`keepone find person:Mom location:Paris`.
+`keepone find person:Mom "location:Paris, France"`.
 
 #### Where tags live, so they survive moves, renames, copies and operating systems
 
@@ -339,12 +363,12 @@ cover all the others and make the Master searchable:
 So:
 
 1. **Source of truth:** the `tags` table in the catalog, keyed by content
-   (`sha256:…`). It is exported as **`.keepone/tags.jsonl` inside the Master
-   library itself**: plain text, one line per file with its fingerprints,
-   known paths and tags. It travels and is backed up with the library, any
+   (`sha256:…`). `keepone tags export FILE` writes it as plain text, one line per file with its fingerprints,
+   known paths and tags. To keep it with a cloud Library, copy it there:
+   `rclone copyto tags.jsonl "gdrive:KeepOne Library/.keepone/tags.jsonl"`. Any
    program can read it, and `keepone tags import` rebuilds tags on another
    computer (for example a family member's) by matching fingerprints.
-2. **Export for photo apps** (v0.3b): XMP sidecars with hierarchical keywords
+2. **Export for photo apps** (Slice 4): XMP sidecars with hierarchical keywords
    (`Person|Mom`, `School|UCLA`). Lightroom, digiKam, darktable and Immich
    read these, and Immich prefers the sidecar over embedded tags. Originals
    are never rewritten.
@@ -357,15 +381,16 @@ recorded with its **origin** so you can see why a file got a tag:
 | Facet | Automatic sources (now) | Later sources |
 |-------|-------------------------|---------------|
 | `kind` | file extension (photo, video, music, document, code, archive, software, email) | — |
-| `year`, `month` | date in the file name (`IMG_20120513`) → year in the innermost folder name (skipping "Backup 2012"-style folders) → oldest file date on any copy | EXIF date via **ExifTool** |
+| `year`, `month` | date in the file name (`IMG_20120513`) → year in the innermost folder name (a month only from `YYYY/YYYY-MM`; skipping "Backup 2012"-style folders) → oldest file date on any copy | EXIF date via **ExifTool** |
 | `found-on` | which drive or cloud each copy was found on | — |
-| `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file | `location` from GPS via **reverse_geocoder** (offline); `person` from **Immich** face recognition (joined by SHA-1, which Immich stores); document topics from **Paperless-ngx** |
+| `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file | `location` from GPS via **reverse_geocoder** (offline) |
 
 The trick that makes this work at 20-year scale: **every copy contributes.**
 The same photo may be `Camera Roll/IMG_1234.jpg` on OneDrive (says nothing) and
 `Backup 2012/Paris Trip 2014/IMG_1234.jpg` on the HDD (says a lot). Because
 KeepOne knows both are the same content, the best folder names from *all*
-copies are used.
+copies are used. Only copies still in the catalog count, so until Slice 2.1 do not re-scan a wiped
+drive under its old Store name: Tags that came only from its folders disappear at the next `tags auto`.
 
 **Suggestions do most of the work.** `keepone tags suggest` mines every
 folder name across all drives and clouds. It drops generic names (`DCIM`,
@@ -410,16 +435,16 @@ flowchart LR
     end
     Copies --> AUTO["tags auto<br/>name dates · folder years ·<br/>rules · found-on · kind"]
     RULES[/"rules.toml<br/>(started from tags suggest)"/] --> AUTO
-    LATER["later: ExifTool · GPS →<br/>reverse_geocoder · Immich faces ·<br/>Paperless-ngx"] -.-> AUTO
+    LATER["later: ExifTool · GPS →<br/>reverse_geocoder"] -.-> AUTO
     AUTO --> T[("tags table<br/>sha256:… →<br/>year 2014 · event Paris trip 2014 ·<br/>person Mom · person Raj ·<br/>found-on hdd, ssd, onedrive")]
     USER(("You: tags add / remove")) --> T
     T --> FIND["keepone find person:Mom year:2014"]
-    T --> JSONL[/".keepone/tags.jsonl<br/>inside the Master"/]
+    T --> JSONL[/"tags.jsonl<br/>(tags export)"/]
     T --> XMP[/"XMP sidecars<br/>(photo apps)"/]
     T --> ORG["organiser templates<br/>Photos/{year}/{event}"]
 ```
 
-### Phase 6 — Organise the final library (design for v0.3)
+### Phase 6 — Organise the final library (Slice 2 built; metadata in Slice 3)
 
 Goal: the Master ends up sorted by the dimension that suits each kind of
 data, for example photos by year, music by artist and album, documents by
@@ -428,14 +453,14 @@ school or job, and code by project.
 #### Principles
 
 1. **Upload first, organise in place afterwards.** Files go up as
-   `<source>/<original path>` (v0.2), then are *moved inside* the Master.
+   `<Store name>/<original path>`, then are *moved inside* the Master.
    On Google Drive a move inside the same Drive happens on Google's side
-   (`rclone moveto`): instant, nothing re-uploaded, and it does not count
-   against the 750 GB/day limit. So we can refine the rules and re-run as
+   (`rclone moveto`): nothing is re-uploaded, and it does not count
+   against the 750 GB/day limit. Each file takes several rclone calls, so a large Library takes hours. So we can refine the rules and re-run as
    often as we like.
 2. **Same safety pattern as cleanup.** `keepone organize plan` writes
    `organize.csv` (current path → proposed path → rule and reason). You
-   review and edit it, `apply` performs the moves, and `undo RUN_ID` moves
+   review and edit it, `apply` performs the moves, and `organize undo RUN_ID` moves
    everything back. It never overwrites: a clash becomes `name (2).ext`.
 3. **Organise before refilling the drives.** `restore` then copies the
    organised layout onto the wiped SSD/HDD.
@@ -445,24 +470,20 @@ school or job, and code by project.
    is kept as a fallback date. That is usually closer to the truth than
    any single copy's date.
 5. **Unsure means a review folder, never a guess.** Files no rule can place
-   go to `_Review/<source>/<original path>`, keeping their old structure.
+   go to `_Review/<Store name>/<original path>`, keeping their old structure.
 
-#### Proposed top-level layout (to confirm with you)
+#### Library layout
+
+The built-in templates and what goes to `_Review/` are in
+[USAGE.md §7](USAGE.md#7-organise-the-library). Two parts of the agreed layout wait for
+Slice 3, which can recognise films and shows:
 
 ```
-Library/
-  Photos/{year}/{year}-{month} {event}/          camera photos, phone pictures, scans
-  Videos/Home/{year}/{year}-{month} {event}/     home videos (have camera metadata)
-  Videos/Movies/{title} ({year})/                films (recognised from the file name)
-  Videos/TV/{show}/Season {nn}/
-  Music/{album artist}/{album} ({year})/{nn} {title}
-  Documents/School/{school}/{…original sub-folders}
-  Documents/Work/{employer}/{…original sub-folders}
-  Documents/Personal/{topic}/{year}/             finance, medical, house, cars, …
-  Code/{project}/                                whole project folders, never split
-  Software/                                      installers, ISOs, drivers
-  _Review/                                       anything no rule could place
+Videos/Movies/{title} ({year})/
+Videos/TV/{show}/Season {nn}/
 ```
+
+Until then every video uses the `Videos/Home/` template.
 
 #### How each kind of data is recognised and placed
 
@@ -473,8 +494,8 @@ Library/
 | Movies / TV | video **without** camera metadata, name looks like a release | title / year / season / episode parsed from the file name | **guessit** (Python) |
 | Music | mp3, m4a, flac, ogg, wma | ID3 / MP4 / Vorbis tags: album artist, album, year, track | **mutagen** for reading tags; **beets** (MusicBrainz) optionally to fix badly tagged albums before they move |
 | Documents | pdf, doc(x), xls(x), ppt(x), txt, pages… | **your rules** (below) + original folder names + oldest mtime | — |
-| Code projects | a folder containing `.git`, `setup.py`, `package.json`, `*.sln`, `pom.xml`, `Makefile`… | the whole project root moves as one unit | — |
-| Software | dmg, exe, msi, iso, pkg | — | — |
+| Code projects | a folder containing `.git`, `setup.py`, `package.json`, `*.sln`, `pom.xml`, `Makefile`… | the whole project root moves as one unit in `organize`. `consolidate` still copies shared files only once (Slice 2.2) | — |
+| Software | dmg, exe, msi, pkg, deb… (`.iso` counts as an archive) | — | — |
 
 #### "By school, by job": your rules file
 
@@ -482,8 +503,8 @@ No file metadata says "this belongs to my university" or "this belongs to
 my job at X". The old folder names usually do, scattered across 20 years
 of copies. So:
 
-1. `keepone organize suggest` lists the most frequent folder names in the
-   whole catalog, with counts and examples (`UCLA` 1,204 files, `Acme
+1. `keepone tags suggest` lists the most frequent folder names in the
+   whole catalog, with counts (`UCLA` 1,204 files, `Acme
    Corp` 310, `Resume` 45 …).
 2. You turn those into a small, readable unified rules file (`rules.toml`, see [ADR-0004](adr/0004-unified-rules-toml.md)):
 
@@ -512,6 +533,8 @@ of copies. So:
 
 #### Where the metadata is read
 
+*Planned for Slice 3.*
+
 * **Local drives:** in the same pass that computes the fingerprints, so the
   drive is read only once. ExifTool's batch mode gives about one process
   per folder, not one per file.
@@ -524,14 +547,14 @@ of copies. So:
 flowchart LR
     CAT[("catalog<br/>files + hashes")] --> META["metadata pass<br/>ExifTool · mutagen · guessit<br/>(local read or rclone cat --head)"]
     META --> MT[("media table<br/>per SHA-256: date, camera,<br/>artist, album, title…")]
-    RULES[/"keepone-rules.toml<br/>school · job · topics"/] --> ORG
+    RULES[/"rules.toml<br/>school · job · topics"/] --> ORG
     MT --> ORG["organize plan<br/>type → template → rules →<br/>_Review fallback"]
     CAT --> ORG
     ORG --> CSV[/"organize.csv<br/>old → new · rule · reason"/]
     CSV --> YOU(("You review"))
     YOU --> APPLY["organize apply<br/>rclone moveto (server-side)<br/>never overwrite · journal"]
     APPLY --> MASTER[("Master<br/>Library/…")]
-    APPLY -.->|"undo RUN_ID"| MASTER
+    APPLY -.->|"organize undo RUN_ID"| MASTER
 ```
 
 #### Tools considered and not used as the engine
@@ -587,9 +610,9 @@ and write code only for the glue none of them provide.
 | `sqlite3` (stdlib) | **Use** for the catalog: one file, zero setup, robust. (DuckDB considered; unnecessary at this scale.) |
 | `pytest` | **Use** for tests (dev dependency). |
 | `send2trash` | Not used: our same-drive quarantine is journaled and supports `undo`. |
-| `exiftool` + `pyexiftool` | **v0.3 organiser**: photo/video dates and camera metadata (the reference tool; Phockup/Elodie/sortphotos wrap it). |
-| `mutagen` | **v0.3 organiser**: music tags (artist, album, year, track). Pure Python. |
-| `guessit` | **v0.3 organiser**: movie/TV title, year, season and episode from file names. |
+| `exiftool` + `pyexiftool` | **Slice 3**: photo/video dates and camera metadata (the reference tool; Phockup/Elodie/sortphotos wrap it). |
+| `mutagen` | **Slice 3**: music tags (artist, album, year, track). Pure Python. |
+| `guessit` | **Slice 3**: movie/TV title, year, season and episode from file names. |
 | `beets` | Optional, before organising: fix bad music tags via MusicBrainz. |
 | `imagehash`, `osxphotos` | Later: similar-photo report; exporting an Apple Photos library with its albums. |
 | Existing PyPI "dupe finder" packages (dup-file-finder, fscatalog, hoardy, dedrive…) | Small/young projects, local-only or single-cloud; none matches across local + Google + OneDrive with a safety journal. |
@@ -614,21 +637,12 @@ connects is in **[STORAGE.md](STORAGE.md)**.
 
 ## 9. Roadmap
 
-* v0.1 ✅ catalog, scan, hash, rclone import, matching, report, plan,
-  apply/undo/purge, consolidate to a drive, verify.
-* v0.2 ✅ consolidate into a **cloud Master** with re-list + hash verification
-  (byte check for cloud→cloud without a shared hash), never-overwrite, resumable,
-  free-space check, `--max-transfer`; `restore` onto a wiped drive (whole or
-  `--only` a folder) with full verification; cloud `verify`; nested sources
-  (Master folder inside `gdrive:`) not double counted; Masters (priority ≥ 100)
-  protected from cleanup; hashing progress with ETA.
-* v0.3a: **tags**: content-keyed tag index, `tags suggest` (mines folder names
-  across every copy, writes a starter rules file), `tags auto` (file-name dates,
-  folder years, file dates, kind, found-on, rules), manual add/remove that `auto`
-  respects, `find`, portable `tags.jsonl` export/import.
-* v0.3b: **organiser** (Phase 6): metadata pass (ExifTool, mutagen, guessit;
-  header-only reads for cloud files), per-content media table, `organize
-  suggest`, rules file, `organize plan/apply/undo` with server-side moves,
-  XMP sidecar export, EXIF/GPS (ExifTool + reverse_geocoder), Immich people import;
-  a real-rclone smoke test against a throwaway Google Drive folder.
-* v0.4 (**Slice 5**): **Companion UI** (`keepone ui` local web cockpit sharing `catalog.db`, `rules.toml`, and CSV plans with the CLI/agent: Stores & Stats with duplicate markers, Rule Studio, Review Desk for `plan.csv`/`organize.csv`/`_Review/`, Facet Search); `report --html`; perceptual photo similarity report; optional Claude-assisted suggestions for `_Review`.
+Shipped and planned slices are listed once, in [section 0](#0-current-status-and-next-steps-december-2026).
+Before the slices:
+
+* v0.1 ✅ catalog, scan, hash, cloud listing, matching, report, plan, apply/undo/purge,
+  consolidate to a drive, verify.
+* v0.2 ✅ consolidate into a cloud Master, `restore`, cloud `verify`, Master protection.
+
+Later, not in a slice yet: `report --html`; a similar-photo report; optional Claude-assisted
+suggestions for `_Review/`.

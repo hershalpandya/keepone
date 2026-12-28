@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -120,38 +119,16 @@ def rclone_available() -> bool:
     return shutil.which("rclone") is not None
 
 
-def import_rclone(catalog: Catalog, store: StoreRecord, json_file: str | Path | None = None) -> ImportStats:
-    """Import a listing. With ``json_file``, read a saved ``rclone lsjson`` dump;
-    otherwise run rclone against the store's remote (e.g. ``gdrive:``)."""
-    if store.is_local:
-        raise ValueError(f"store {store.name!r} is not a cloud store")
-    if json_file:
-        with open(json_file, encoding="utf-8") as fh:
-            return import_entries(catalog, store, iter_lsjson(fh))
-    if not rclone_available():
-        raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
-    cmd = ["rclone", "lsjson", "-R", "--files-only", "--hash", "--no-mimetype", store.root]
-    started = time.time()
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as errf:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True, encoding="utf-8")
-        assert proc.stdout is not None
-        try:
-            stats = import_entries(catalog, store, iter_lsjson(proc.stdout), started=started, mark_missing=False)
-        finally:
-            proc.stdout.close()
-            proc.wait()
-        if proc.returncode != 0:
-            errf.seek(0)
-            # a partial listing must not mark anything as missing
-            raise RuntimeError(f"rclone failed ({proc.returncode}): {errf.read().strip()[-2000:]}")
-    stats.missing = catalog.mark_missing(store.id, started)
-    catalog.commit()
-    return stats
+def has_line_break(path: str) -> bool:
+    return "\n" in path or "\r" in path
 
 
 def write_files_from(paths: Iterable[str], out: Path) -> int:
-    """Write a list usable with ``rclone ... --files-from``."""
+    """Write a list usable with ``rclone ... --files-from-raw`` (one path per line)."""
     paths = sorted(set(paths))
+    for p in paths:
+        if has_line_break(p):
+            raise ValueError(f"file name contains a line break and cannot be listed: {p!r}")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(p + "\n" for p in paths), encoding="utf-8")
     return len(paths)

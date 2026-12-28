@@ -88,6 +88,7 @@ _FULL_DATE_RE = re.compile(
     r"(?<!\d)(\d{4})([-_.])(\d{2})\2(\d{2})(?!\d)|(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)"
 )
 _YEAR_MONTH_RE = re.compile(r"(?<!\d)(\d{4})([-_.])(\d{2})(?!\2\d{2}|\d)")
+_FOLDER_MONTH_RE = re.compile(r"(\d{4})-(\d{2})(?![\d-])")
 _YEAR_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -175,15 +176,24 @@ def _extract_filename_date(name: str, max_year: int) -> tuple[int, int, int] | N
     return best
 
 
-def _extract_folder_year(rel_path: str, max_year: int) -> int | None:
-    for part in reversed(PurePosixPath(rel_path).parent.parts):
+def _extract_folder_date(rel_path: str, max_year: int) -> tuple[int, int | None] | None:
+    """``(year, month)`` of the innermost dated folder. Only the organiser's own
+    ``2014/2014-07 Event`` form gives a month: a lone ``2010-11`` may be a school year."""
+    parts = PurePosixPath(rel_path).parent.parts
+    for i in range(len(parts) - 1, -1, -1):
+        part = parts[i]
         if part in ("", ".", "/"):
             continue
         if _is_backup_folder(part):
             continue
+        named = _FOLDER_MONTH_RE.match(part)
+        if named and i > 0 and parts[i - 1] == named.group(1):
+            y, mo = int(named.group(1)), int(named.group(2))
+            if _MIN_YEAR <= y <= max_year and 1 <= mo <= 12:
+                return y, mo
         years = [int(y) for y in _YEAR_RE.findall(part) if _MIN_YEAR <= int(y) <= max_year]
         if years:
-            return min(years)
+            return min(years), None
     return None
 
 
@@ -193,7 +203,7 @@ def extract_date(
     """Derive ``(year, month)`` across copies using strict 3-tier precedence.
 
     1. Filename date (``YYYY[-_.]MM[-_.]DD``, ``YYYYMMDD``, or ``YYYY[-_.]MM``)
-    2. Innermost non-backup folder 4-digit year (no month guessed)
+    2. Innermost non-backup folder: ``YYYY/YYYY-MM``, else a 4-digit year (no month guessed)
     3. Oldest UTC ``mtime`` across copies
 
     Oldest valid date wins ties within the same tier.
@@ -211,14 +221,11 @@ def extract_date(
     if best_t1 is not None:
         return f"{best_t1[0]:04d}", f"{best_t1[1]:02d}"
 
-    # Tier 2: innermost non-backup folder year (no month guessed)
-    best_t2: int | None = None
-    for path in paths:
-        year = _extract_folder_year(path, max_year)
-        if year is not None and (best_t2 is None or year < best_t2):
-            best_t2 = year
-    if best_t2 is not None:
-        return f"{best_t2:04d}", None
+    # Tier 2: innermost non-backup folder date. A folder with a month beats one without.
+    folder_dates = [d for p in paths if (d := _extract_folder_date(p, max_year)) is not None]
+    if folder_dates:
+        year, month = min(folder_dates, key=lambda d: (d[0], d[1] is None, d[1] or 0))
+        return f"{year:04d}", f"{month:02d}" if month is not None else None
 
     # Tier 3: oldest UTC mtime across copies
     mtimes = [m.mtime for m in members if m.mtime is not None and m.mtime >= 0]
