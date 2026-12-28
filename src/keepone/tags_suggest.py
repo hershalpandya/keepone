@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .catalog import Catalog
+from .catalog import Catalog, normalize_known_path
 from .tags_rules import default_rules_path, load_rules, matches_segment, tokenize
 
 FACET_ORDER: tuple[str, ...] = ("school", "job", "event", "topic")
@@ -203,11 +203,16 @@ def suggest_rules(
     else:
         existing_rules = load_rules(default_rules_path(catalog.path), required=False)
 
+    from .tags import _build_content_index, known_paths_by_key
+
     counts: Counter[str] = Counter()
     casings: dict[str, Counter[str]] = defaultdict(Counter)
+    seen_paths: set[tuple[str | None, str, str]] = set()
+    stores_by_id = {s.id: s.name for s in catalog.stores()}
+    idx = _build_content_index(catalog)
 
-    for row in catalog.files(present_only=True):
-        parts = PurePosixPath(row["rel_path"].replace("\\", "/")).parent.parts
+    def _mine_path(norm_rel: str) -> None:
+        parts = PurePosixPath(norm_rel).parent.parts
         seen_in_path: set[str] = set()
         for raw_seg in parts:
             if raw_seg in ("", ".", "/"):
@@ -221,6 +226,29 @@ def suggest_rules(
             seen_in_path.add(norm)
             counts[norm] += 1
             casings[norm][seg] += 1
+
+    for row in catalog.files(present_only=True):
+        norm_rel = normalize_known_path(row["rel_path"])
+        if norm_rel is None:
+            continue
+        store_name = stores_by_id[row["store_id"]]
+        canonical = idx.path_to_canonical.get((row["store_id"], row["rel_path"]))
+        dedup_key: tuple[str | None, str, str] = (canonical, store_name, norm_rel)
+        if dedup_key in seen_paths:
+            continue
+        seen_paths.add(dedup_key)
+        _mine_path(norm_rel)
+
+    for content_key, known_list in known_paths_by_key(catalog, _index=idx).items():
+        for kp in known_list:
+            norm_rel = normalize_known_path(kp.rel_path)
+            if norm_rel is None:
+                continue
+            dedup_key = (content_key, kp.store_name, norm_rel)
+            if dedup_key in seen_paths:
+                continue
+            seen_paths.add(dedup_key)
+            _mine_path(norm_rel)
 
     grouped: dict[str, list[FolderSuggestion]] = defaultdict(list)
     for norm, count in counts.items():

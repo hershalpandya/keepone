@@ -351,3 +351,198 @@ def test_import_error_handling(tmp_path):
 
         # No partial writes from line 1
         assert list(cat.db.execute("SELECT * FROM tags")) == []
+
+
+def test_export_includes_historical_known_paths_deduplicated_and_sorted(tmp_path):
+    src_db = tmp_path / "src.db"
+    out_file = tmp_path / "tags.jsonl"
+
+    with Catalog(src_db) as src:
+        ssd = src.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=20)
+        src.upsert_file(
+            ssd.id,
+            "library/new_name.jpg",
+            1234,
+            10.0,
+            device=1,
+            inode=7,
+            hashes={"sha256": "sha_h", "md5": "md5_h"},
+        )
+        src.upsert_file(
+            ssd.id,
+            "library/new_alias.jpg",
+            1234,
+            10.0,
+            device=1,
+            inode=7,
+            hashes={"sha256": "sha_h", "md5": "md5_h"},
+        )
+        src.commit()
+
+        add_tags(src, "ssd:library/new_name.jpg", ["person:Mom"], now=5.0)
+        # Historical Known Paths: one moved file, one wiped/missing store, one duplicate of current
+        assert src.record_known_path("sha256:sha_h", "old_hdd", "archive/orig.jpg", mtime=1.0)
+        assert src.record_known_path("sha256:sha_h", "ssd", "inbox/before_move.jpg", mtime=2.0)
+        assert src.record_known_path("sha256:sha_h", "ssd", "library/new_name.jpg", mtime=3.0)
+        # Stale weaker key Known Path should merge under canonical sha256 key on export
+        assert src.record_known_path("md5:md5_h", "phone", "DCIM/IMG_0001.jpg", mtime=4.0)
+        src.commit()
+
+        exp = export_tags(src, out_file)
+        assert exp.exported_keys == 1
+
+    rec = json.loads(out_file.read_text(encoding="utf-8").strip())
+    assert rec["paths"] == [
+        "old_hdd:archive/orig.jpg",
+        "phone:DCIM/IMG_0001.jpg",
+        "ssd:inbox/before_move.jpg",
+        "ssd:library/new_alias.jpg",
+        "ssd:library/new_name.jpg",
+    ]
+
+
+def test_import_restores_known_paths_for_matched_and_unmatched_keys(tmp_path):
+    in_file = tmp_path / "tags.jsonl"
+    records = [
+        {
+            "content_key": "md5:m_match",
+            "hashes": {"md5": "m_match"},
+            "size": 100,
+            "paths": [
+                "old_drive:photos/trip.jpg",
+                "gdrive:backup/trip.jpg",
+                "no_colon_ignored",
+                "   :empty_store.jpg",
+            ],
+            "tags": [
+                {"facet": "event", "value": "Trip", "origin": "manual", "status": "active", "updated_at": 1.0}
+            ],
+        },
+        {
+            "content_key": "sha256:s_unmatched",
+            "hashes": {"sha256": "s_unmatched"},
+            "size": 200,
+            "paths": ["archive:docs/tax.pdf"],
+            "tags": [
+                {"facet": "topic", "value": "Tax", "origin": "manual", "status": "active", "updated_at": 2.0}
+            ],
+        },
+    ]
+    in_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        ssd = dst.add_store("ssd", str(tmp_path / "ssd"), provider="ssd")
+        dst.upsert_file(
+            ssd.id,
+            "renamed.jpg",
+            100,
+            5.0,
+            hashes={"sha256": "s_match", "md5": "m_match"},
+        )
+        dst.commit()
+
+        imp = import_tags(dst, in_file)
+        assert imp.matched_local == 1
+        assert imp.unmatched_preserved == 1
+
+        kps = [
+            (kp.content_key, kp.store_name, kp.rel_path, kp.mtime)
+            for kp in dst.get_known_paths()
+        ]
+        assert sorted(kps) == [
+            ("sha256:s_match", "gdrive", "backup/trip.jpg", None),
+            ("sha256:s_match", "old_drive", "photos/trip.jpg", None),
+            ("sha256:s_match", "ssd", "renamed.jpg", 5.0),
+            ("sha256:s_unmatched", "archive", "docs/tax.pdf", None),
+        ]
+
+
+def test_import_normalizes_and_excludes_known_paths(tmp_path):
+    in_file = tmp_path / "tags.jsonl"
+    record = {
+        "content_key": "sha256:s1",
+        "hashes": {"sha256": "s1"},
+        "size": 50,
+        "paths": [
+            "gdrive:_Review/photos/a.jpg",
+            "gdrive:_Review/_Review/docs/b.pdf",
+            "gdrive:_Review/",
+            "ssd:.keepone-quarantine/run1/c.jpg",
+            "ssd:.keepone/state.json",
+            "ssd:dir/d.jpg.__keepone_tmp_run1_0",
+        ],
+        "tags": [],
+    }
+    in_file.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        import_tags(dst, in_file)
+        kps = [(kp.store_name, kp.rel_path) for kp in dst.get_known_paths()]
+        assert sorted(kps) == [
+            ("gdrive", "docs/b.pdf"),
+            ("gdrive", "photos/a.jpg"),
+        ]
+
+
+def test_import_dry_run_does_not_write_known_paths(tmp_path):
+    in_file = tmp_path / "tags.jsonl"
+    record = {
+        "content_key": "sha256:s1",
+        "paths": ["old_ssd:photos/a.jpg"],
+        "tags": [
+            {"facet": "note", "value": "Keep", "origin": "manual", "status": "active", "updated_at": 1.0}
+        ],
+    }
+    in_file.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        res = import_tags(dst, in_file, dry_run=True)
+        assert res.dry_run is True
+        assert dst.get_known_paths() == []
+
+
+def test_import_paths_backward_compat_and_validation(tmp_path):
+    compat_file = tmp_path / "compat.jsonl"
+    compat_records = [
+        {"content_key": "sha256:omitted", "tags": []},
+        {"content_key": "sha256:null_paths", "paths": None, "tags": []},
+        {"content_key": "sha256:empty_paths", "paths": [], "tags": []},
+    ]
+    compat_file.write_text(
+        "\n".join(json.dumps(r) for r in compat_records) + "\n",
+        encoding="utf-8",
+    )
+
+    with Catalog(tmp_path / "dst.db") as dst:
+        res = import_tags(dst, compat_file)
+        assert res.records_read == 3
+        assert dst.get_known_paths() == []
+
+        non_list = tmp_path / "non_list.jsonl"
+        valid_line = json.dumps(
+            {
+                "content_key": "sha256:ok",
+                "paths": ["ssd:ok.jpg"],
+                "tags": [
+                    {"facet": "note", "value": "Ok", "origin": "manual", "status": "active", "updated_at": 1.0}
+                ],
+            }
+        )
+        non_list.write_text(
+            valid_line + "\n" + json.dumps({"content_key": "sha256:bad", "paths": "ssd:a.jpg", "tags": []}) + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="line 2"):
+            import_tags(dst, non_list)
+        assert list(dst.db.execute("SELECT * FROM tags")) == []
+        assert dst.get_known_paths() == []
+
+        non_str = tmp_path / "non_str.jsonl"
+        non_str.write_text(
+            valid_line + "\n" + json.dumps({"content_key": "sha256:bad", "paths": ["ssd:a.jpg", 42], "tags": []}) + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="line 2"):
+            import_tags(dst, non_str)
+        assert list(dst.db.execute("SELECT * FROM tags")) == []
+        assert dst.get_known_paths() == []

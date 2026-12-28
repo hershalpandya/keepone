@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from .catalog import Catalog
+from .catalog import Catalog, KnownPath
 from .matching import Member
 from .tags import (
     ResolvedTarget,
@@ -16,6 +16,7 @@ from .tags import (
     _candidate_wins,
     _ContentIndex,
     _row_to_tag,
+    known_paths_by_key,
     reconcile_keys,
 )
 
@@ -144,6 +145,7 @@ def _matches_term(
     tag_keys: set[tuple[str, str]],
     facets: set[str],
     active_tags: Sequence[TagRecord],
+    known_paths: Sequence[KnownPath] = (),
 ) -> bool:
     if term.kind == "tag":
         assert term.facet is not None and term.value_norm is not None
@@ -163,6 +165,8 @@ def _matches_term(
             return True
         if any(needle in alias.casefold() for alias in m.aliases):
             return True
+    if any(needle in kp.rel_path.casefold() for kp in known_paths):
+        return True
     return any(needle in t.value_norm for t in active_tags)
 
 
@@ -183,6 +187,11 @@ def find_items(
         reconcile_keys(catalog, _index=idx)
 
     tags_by_key = _load_active_tags_by_key(catalog, idx, reconcile=reconcile)
+    known_by_key: dict[str, list[KnownPath]] = (
+        known_paths_by_key(catalog, _index=idx)
+        if any(t.kind == "text" for t in parsed)
+        else {}
+    )
     results: list[FindResult] = []
     for ck, ms in idx.group_members.items():
         if store is not None and not any(m.store.name == store for m in ms):
@@ -190,7 +199,11 @@ def find_items(
         active_tags = tags_by_key.get(ck, [])
         tag_keys = {(t.facet, t.value_norm) for t in active_tags}
         facets = {t.facet for t in active_tags}
-        if all(_matches_term(t, ms, tag_keys, facets, active_tags) for t in parsed):
+        item_known_paths = known_by_key.get(ck, ())
+        if all(
+            _matches_term(t, ms, tag_keys, facets, active_tags, item_known_paths)
+            for t in parsed
+        ):
             results.append(
                 FindResult(
                     content_key=ck,

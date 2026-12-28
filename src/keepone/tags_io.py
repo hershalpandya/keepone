@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .catalog import HASH_COLUMNS, Catalog
-from .tags import ORIGIN_RANK, _build_content_index, _candidate_wins, reconcile_keys
+from .tags import (
+    ORIGIN_RANK,
+    _build_content_index,
+    _candidate_wins,
+    known_paths_by_key,
+    reconcile_keys,
+)
 
 _VALID_STATUSES = ("active", "removed")
 
@@ -53,6 +59,7 @@ class _ParsedRecord:
     content_key: str
     hashes: dict[str, str]
     size: int | None
+    paths: tuple[str, ...]
     tags: list[_ParsedTag]
 
 
@@ -61,6 +68,7 @@ def export_tags(catalog: Catalog, out_path: str | Path) -> ExportResult:
     path = Path(out_path)
     idx = _build_content_index(catalog)
     reconciled = reconcile_keys(catalog, _index=idx)
+    kp_by_key = known_paths_by_key(catalog, _index=idx)
 
     rows = catalog.db.execute(
         "SELECT content_key, facet, value, value_norm, origin, status, updated_at"
@@ -99,8 +107,10 @@ def export_tags(catalog: Catalog, out_path: str | Path) -> ExportResult:
                         hashes[col] = val
 
             size = ms[0].size if ms else None
+            kps = kp_by_key.get(ck, [])
             paths = sorted(
                 {f"{m.store.name}:{p}" for m in ms for p in (m.rel_path, *m.aliases)}
+                | {f"{kp.store_name}:{kp.rel_path}" for kp in kps}
             )
             tag_dicts = grouped[ck]
             exported_tags += len(tag_dicts)
@@ -194,12 +204,20 @@ def _parse_record(line: str, line_no: int) -> _ParsedRecord:
     else:
         size = size_raw
 
+    paths_raw = raw.get("paths")
+    if paths_raw is None:
+        paths: tuple[str, ...] = ()
+    elif not isinstance(paths_raw, list) or not all(isinstance(p, str) for p in paths_raw):
+        raise ValueError(f"line {line_no}: 'paths' must be a list of strings")
+    else:
+        paths = tuple(paths_raw)
+
     tags_raw = raw.get("tags")
     if not isinstance(tags_raw, list):
         raise ValueError(f"line {line_no}: 'tags' must be a list")
     tags = [_parse_tag_entry(entry, line_no) for entry in tags_raw]
 
-    return _ParsedRecord(content_key=content_key, hashes=hashes, size=size, tags=tags)
+    return _ParsedRecord(content_key=content_key, hashes=hashes, size=size, paths=paths, tags=tags)
 
 
 def _candidate_keys(content_key: str, hashes: dict[str, str]) -> list[str]:
@@ -301,6 +319,12 @@ def import_tags(
         if target_ck is None:
             target_ck = _best_fallback_key(record.content_key, record.hashes)
             unmatched_preserved += 1
+
+        if not dry_run:
+            for entry in record.paths:
+                store_name, sep, rel_path = entry.partition(":")
+                if sep and store_name.strip():
+                    catalog.record_known_path(target_ck, store_name.strip(), rel_path, mtime=None)
 
         for tag in record.tags:
             state_key = (target_ck, tag.facet, tag.value_norm)

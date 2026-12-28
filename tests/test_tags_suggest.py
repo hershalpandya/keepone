@@ -227,3 +227,103 @@ def test_render_empty_suggestions_and_write_overwrite_guard(tmp_path):
 
         write_suggested_rules(res, out, force=True)
         assert out.exists()
+
+
+def test_suggest_rules_mines_known_paths_after_files_removed(tmp_path):
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        store = c.add_store("ssd", "/fake/ssd", provider="ssd")
+        for i in range(5):
+            c.upsert_file(
+                store.id,
+                f"Taxes/Receipts/f{i}.pdf",
+                size=100,
+                mtime=10.0,
+                hashes={"sha256": f"{i:064x}"},
+                seen_at=100.0,
+            )
+        # Simulate files being organised/moved and store wiped from files table
+        c.db.execute("DELETE FROM files")
+        c.commit()
+
+        res = suggest_rules(c, min_files=5)
+        by_name = {s.name: s for s in res.suggestions}
+        assert set(by_name) == {"Taxes", "Receipts"}
+        assert by_name["Taxes"].file_count == 5
+        assert by_name["Receipts"].file_count == 5
+
+
+def test_suggest_rules_dedupes_present_files_and_known_paths_with_weaker_key(tmp_path):
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        store = c.add_store("ssd", "/fake/ssd", provider="ssd")
+        for i in range(3):
+            sha = f"{i + 1:064x}"
+            md5 = f"{i + 1:032x}"
+            rel = f"Kyoto Trip/f{i}.jpg"
+            c.upsert_file(
+                store.id,
+                rel,
+                size=200,
+                mtime=20.0,
+                hashes={"sha256": sha, "md5": md5},
+                seen_at=100.0,
+            )
+            # Also insert a weaker unreconciled md5: key for the same path
+            c.record_known_path(f"md5:{md5}", "ssd", rel, mtime=15.0, first_seen_at=50.0)
+        # One additional path that exists only in known_paths
+        c.record_known_path(
+            f"sha256:{99:064x}", "ssd", "Kyoto Trip/f3.jpg", mtime=15.0, first_seen_at=50.0
+        )
+        c.commit()
+
+        res = suggest_rules(c, min_files=3)
+        by_name = {s.name: s for s in res.suggestions}
+        assert by_name["Kyoto Trip"].file_count == 4
+        assert by_name["Kyoto Trip"].facet == "event"
+
+        # suggest_rules must be read-only: weaker md5: key must remain unreconciled
+        raw_keys = {kp.content_key for kp in c.get_known_paths()}
+        assert f"md5:{1:032x}" in raw_keys
+
+
+def test_suggest_rules_counts_unhashed_present_files(tmp_path):
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        _seed_paths(c, "ssd", [f"Woodworking/p{i}.jpg" for i in range(5)], present=True)
+
+        res = suggest_rules(c, min_files=5)
+        assert [s.name for s in res.suggestions] == ["Woodworking"]
+        assert res.suggestions[0].file_count == 5
+
+
+def test_suggest_rules_excludes_protected_temp_and_strips_review_prefix(tmp_path):
+    db = tmp_path / "catalog.db"
+    with Catalog(db) as c:
+        store = c.add_store("ssd", "/fake/ssd", provider="ssd")
+        for i in range(5):
+            sha = f"{i + 10:064x}"
+            c.upsert_file(
+                store.id,
+                f"_Review/Taxes/r{i}.pdf",
+                size=100,
+                mtime=10.0,
+                hashes={"sha256": sha},
+                seen_at=100.0,
+            )
+        # Duplicate known_path already stripped of _Review/ must not double-count
+        c.record_known_path(
+            f"sha256:{10:064x}", "ssd", "Taxes/r0.pdf", mtime=10.0, first_seen_at=90.0
+        )
+        protected_and_temp = (
+            [f".keepone/meta/f{i}.txt" for i in range(5)]
+            + [f".keepone-quarantine/dup/f{i}.txt" for i in range(5)]
+            + [f"TempFolder/file_{i}.__keepone_tmp_run_1" for i in range(5)]
+        )
+        for rel in protected_and_temp:
+            c.upsert_file(store.id, rel, size=10, mtime=1.0, device=1, inode=1, seen_at=100.0)
+        c.commit()
+
+        res = suggest_rules(c, min_files=5)
+        assert [s.name for s in res.suggestions] == ["Taxes"]
+        assert res.suggestions[0].file_count == 5

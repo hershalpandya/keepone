@@ -40,6 +40,7 @@ from .tags import (
     export_tags,
     find_items,
     import_tags,
+    known_paths_by_key,
     remove_tags,
     render_suggested_rules,
     show_tags,
@@ -485,6 +486,7 @@ def cmd_tags_show(args) -> int:
             label = args.target if args.target is not None else " ".join(args.where or [])
             echo(f"No hashed items found for {label}")
             return 0
+        known_by_key = known_paths_by_key(c)
         for entry in items:
             echo(entry.content_key)
             if entry.members:
@@ -497,6 +499,22 @@ def cmd_tags_show(args) -> int:
                     echo(f"  {t.facet}:{t.value} ({t.origin})")
             else:
                 echo("  (no tags)")
+            current_paths = {
+                (m.store.name, p)
+                for m in entry.members
+                for p in (m.rel_path, *m.aliases)
+            }
+            previous_paths = sorted(
+                {
+                    (kp.store_name, kp.rel_path)
+                    for kp in known_by_key.get(entry.content_key, ())
+                    if (kp.store_name, kp.rel_path) not in current_paths
+                }
+            )
+            if previous_paths:
+                echo("  Previously seen at:")
+                for store_name, rel_path in previous_paths:
+                    echo(f"    {store_name}:{rel_path}")
     return 0
 
 

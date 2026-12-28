@@ -283,3 +283,53 @@ def test_tags_summary_counts_sorting_and_facet_filter(catalog, tmp_path):
 
     with pytest.raises(ValueError):
         tags_summary(catalog, facet="   ")
+
+
+def test_find_matches_known_paths_case_insensitive(catalog, tmp_path):
+    ssd = catalog.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=20)
+    catalog.upsert_file(ssd.id, "Library/photo/IMG_0001.jpg", 100, 1.0, hashes={"sha256": "kp1"})
+    catalog.record_known_path("sha256:kp1", "ssd", "Vacation_2019/Paris/old_sunset.jpg", 1.0)
+    catalog.commit()
+
+    results = find_items(catalog, ["vacation_2019"])
+    assert [r.content_key for r in results] == ["sha256:kp1"]
+
+    results_file = find_items(catalog, ["OLD_SUNSET"])
+    assert [r.content_key for r in results_file] == ["sha256:kp1"]
+
+    # JSON output schema remains unchanged (no known_paths key)
+    payload = results[0].to_dict()
+    assert set(payload.keys()) == {
+        "content_key",
+        "size",
+        "copy_count",
+        "primary_copy",
+        "copies",
+        "tags",
+    }
+    assert "known_paths" not in payload
+
+
+def test_find_matches_unreconciled_known_paths_without_mutating(catalog, tmp_path):
+    gdrive = catalog.add_store("gdrive", "gdrive:", provider="gdrive", priority=10)
+    ssd = catalog.add_store("ssd", str(tmp_path / "ssd"), provider="ssd", priority=30)
+
+    catalog.upsert_file(gdrive.id, "Library/clip.mp4", 99, 1.0, hashes={"md5": "md5_kp"})
+    catalog.record_known_path("md5:md5_kp", "gdrive", "Originals/Hawaii_2018/beach_clip.mp4", 1.0)
+    catalog.upsert_file(
+        ssd.id, "Library/clip.mp4", 99, 1.0, hashes={"sha256": "sha_kp", "md5": "md5_kp"}
+    )
+    catalog.commit()
+
+    # reconcile=False still projects weaker Known Path key onto canonical key without mutating DB
+    results = find_items(catalog, ["hawaii_2018"], reconcile=False)
+    assert [r.content_key for r in results] == ["sha256:sha_kp"]
+
+    kp_keys_for_hawaii = {
+        r["content_key"]
+        for r in catalog.db.execute(
+            "SELECT content_key FROM known_paths WHERE rel_path = ?",
+            ("Originals/Hawaii_2018/beach_clip.mp4",),
+        )
+    }
+    assert kp_keys_for_hawaii == {"md5:md5_kp"}

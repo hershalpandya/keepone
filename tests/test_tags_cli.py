@@ -728,3 +728,71 @@ Oops = ["secretbucket"]
     assert "year:2019" not in out
     assert "year:2024 (auto)" in out
     assert "month:05 (auto)" in out
+
+
+def test_find_and_tags_show_cli_display_known_paths(tmp_path, capsys):
+    db = str(tmp_path / "cat.db")
+    ssd = tmp_path / "ssd"
+    master = tmp_path / "master"
+    plan_csv = tmp_path / "organize.csv"
+    rules = tmp_path / "rules.toml"
+    rules.write_text('[layout]\nphoto = "Library/{kind}"\n', encoding="utf-8")
+
+    def run(*a):
+        return main(["--catalog", db, *a])
+
+    shared_bytes = b"known paths cli photo" * 10
+    write(master, "OldTrips/Kyoto_2019/temple.jpg", shared_bytes, 1_700_000_000)
+    write(ssd, "Z_Archive/backup_temple.jpg", shared_bytes, 1_700_000_000)
+
+    assert run("add-store", "master", str(master), "--provider", "ssd", "--priority", "100") == 0
+    assert run("add-store", "ssd", str(ssd), "--provider", "ssd", "--priority", "20") == 0
+    assert run("scan", "master") == 0
+    assert run("hash", "master", "--all") == 0
+    assert run("scan", "ssd") == 0
+    assert run("hash", "ssd", "--all") == 0
+    assert run("tags", "auto", "--rules", str(rules)) == 0
+    capsys.readouterr()
+
+    # Before moving or wiping, all Known Paths match current copies -> no "Previously seen at:"
+    assert run("tags", "show", "master:OldTrips/Kyoto_2019/temple.jpg") == 0
+    out_before = capsys.readouterr().out
+    assert "Previously seen at:" not in out_before
+
+    # Organize moves master file; remove ssd file and rescan
+    assert run("organize", "plan", "--store", "master", "--rules", str(rules), "--out", str(plan_csv)) == 0
+    assert run("organize", "apply", str(plan_csv)) == 0
+    (ssd / "Z_Archive" / "backup_temple.jpg").unlink()
+    assert run("scan", "ssd") == 0
+    capsys.readouterr()
+
+    # find matches historical Known Path (case-insensitive)
+    assert run("find", "kyoto_2019") == 0
+    find_out = capsys.readouterr().out
+    assert "master:Library/photo/temple.jpg" in find_out
+
+    # find --json keeps exact schema without known_paths key
+    assert run("find", "KYOTO_2019", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data) == 1
+    assert set(data[0].keys()) == {
+        "content_key",
+        "size",
+        "copy_count",
+        "primary_copy",
+        "copies",
+        "tags",
+    }
+    assert "known_paths" not in data[0]
+
+    # tags show displays non-current Known Paths sorted deterministically under "Previously seen at:"
+    assert run("tags", "show", "master:Library/photo/temple.jpg") == 0
+    show_out = capsys.readouterr().out
+    assert "  copy: master:Library/photo/temple.jpg" in show_out
+    assert "  Previously seen at:\n" in show_out
+    lines = show_out.splitlines()
+    idx = lines.index("  Previously seen at:")
+    assert lines[idx + 1 : idx + 3] == [
+        "    master:OldTrips/Kyoto_2019/temple.jpg",
+        "    ssd:Z_Archive/backup_temple.jpg",
+    ]
