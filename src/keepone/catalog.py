@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .stores.base import REVIEW_FOLDER, TEMP_MARKER, is_protected_path
 from .stores.registry import KNOWN_PROVIDERS, LOCAL_PROVIDERS, create_store
 
 if TYPE_CHECKING:
     from .stores.base import Store
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -90,9 +91,113 @@ CREATE TABLE IF NOT EXISTS tags (
     PRIMARY KEY (content_key, facet, value_norm)
 );
 CREATE INDEX IF NOT EXISTS ix_tags_facet_value ON tags(facet, value_norm);
+
+CREATE TABLE IF NOT EXISTS known_paths (
+    content_key   TEXT NOT NULL,
+    store_name    TEXT NOT NULL,
+    rel_path      TEXT NOT NULL,
+    mtime         REAL,
+    first_seen_at REAL NOT NULL,
+    PRIMARY KEY (content_key, store_name, rel_path)
+);
+CREATE INDEX IF NOT EXISTS ix_known_paths_store_path ON known_paths(store_name, rel_path);
 """
 
 HASH_COLUMNS = ("sha256", "md5", "sha1", "quickxor")
+
+
+def content_key_for_hashes(hashes: Mapping[str, str | None] | sqlite3.Row) -> str | None:
+    """Return the strongest ``<algo>:<digest>`` Content Key from ``hashes``, or ``None``."""
+    for col in HASH_COLUMNS:
+        value = hashes[col] if isinstance(hashes, sqlite3.Row) else hashes.get(col)
+        if value:
+            return f"{col}:{value}"
+    return None
+
+
+def normalize_known_path(rel_path: str) -> str | None:
+    """Validate and normalise a relative path for ``known_paths``.
+
+    Returns ``None`` for empty/whitespace paths, protected/internal KeepOne paths,
+    temporary swap names, and paths that become empty after stripping repeated
+    leading ``_Review/`` prefixes.
+    """
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return None
+    raw = rel_path.replace("\\", "/")
+    raw_parts = [p for p in raw.split("/") if p]
+    if not raw_parts:
+        return None
+    if is_protected_path(raw) or any(TEMP_MARKER in seg for seg in raw_parts):
+        return None
+    parts = list(raw_parts)
+    while parts and parts[0] == REVIEW_FOLDER:
+        parts.pop(0)
+    if not parts:
+        return None
+    norm = "/".join(parts)
+    if is_protected_path(norm) or any(TEMP_MARKER in seg for seg in parts):
+        return None
+    return norm
+
+
+def _conflicting_file_ids(db: sqlite3.Connection) -> set[int]:
+    """Return ``files.id`` values in hash-conflict groups across all rows (present or not)."""
+    rows = list(
+        db.execute(
+            "SELECT id, size, sha256, md5, sha1, quickxor FROM files"
+            f" WHERE size > 0 AND ({' OR '.join(f'{c} IS NOT NULL' for c in HASH_COLUMNS)})"
+        )
+    )
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    first_with: dict[tuple[str, int, str], int] = {}
+    by_id: dict[int, sqlite3.Row] = {}
+    for r in rows:
+        fid = int(r["id"])
+        by_id[fid] = r
+        find(fid)
+        for col in HASH_COLUMNS:
+            val = r[col]
+            if val:
+                key = (col, int(r["size"]), str(val))
+                if key in first_with:
+                    union(first_with[key], fid)
+                else:
+                    first_with[key] = fid
+
+    groups: dict[int, list[sqlite3.Row]] = {}
+    for fid, r in by_id.items():
+        groups.setdefault(find(fid), []).append(r)
+
+    conflicts: set[int] = set()
+    for ms in groups.values():
+        if any(len({m[col] for m in ms if m[col]}) > 1 for col in HASH_COLUMNS):
+            conflicts.update(int(m["id"]) for m in ms)
+    return conflicts
+
+
+@dataclass(frozen=True)
+class KnownPath:
+    content_key: str
+    store_name: str
+    rel_path: str
+    mtime: float | None
+    first_seen_at: float
 
 
 def default_catalog_path() -> Path:
@@ -149,10 +254,173 @@ class Catalog:
             self.db.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
             )
-        elif int(row["value"]) < SCHEMA_VERSION:
+            return
+        prev_version = int(row["value"])
+        if prev_version < 5:
+            self._backfill_known_paths()
+        if prev_version < SCHEMA_VERSION:
             self.db.execute(
                 "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
             )
+
+    def _backfill_known_paths(self) -> None:
+        conflict_ids = _conflicting_file_ids(self.db)
+        hash_filter = " OR ".join(f"f.{c} IS NOT NULL" for c in HASH_COLUMNS)
+        for r in self.db.execute(
+            f"""
+            SELECT f.id, s.name AS store_name, f.rel_path, f.mtime, f.seen_at,
+                   f.sha256, f.md5, f.sha1, f.quickxor
+            FROM files f
+            JOIN stores s ON s.id = f.store_id
+            WHERE f.size > 0 AND ({hash_filter})
+            """
+        ):
+            if int(r["id"]) in conflict_ids:
+                continue
+            key = content_key_for_hashes(r)
+            if key is not None:
+                self.record_known_path(
+                    key, r["store_name"], r["rel_path"], r["mtime"], first_seen_at=r["seen_at"]
+                )
+
+        for r in self.db.execute(
+            f"""
+            SELECT f.id, s.name AS store_name, j.original_path, f.mtime, f.seen_at, j.at,
+                   f.sha256, f.md5, f.sha1, f.quickxor
+            FROM journal j
+            JOIN files f ON f.id = j.file_id
+            JOIN stores s ON s.id = f.store_id
+            WHERE j.action IN ('move', 'quarantine') AND f.size > 0 AND ({hash_filter})
+            """
+        ):
+            if int(r["id"]) in conflict_ids:
+                continue
+            key = content_key_for_hashes(r)
+            if key is None:
+                continue
+            times = [t for t in (r["at"], r["seen_at"]) if t is not None]
+            first_seen = min(times) if times else None
+            self.record_known_path(
+                key, r["store_name"], r["original_path"], r["mtime"], first_seen_at=first_seen
+            )
+
+    def _has_hash_conflict(
+        self, size: int, hashes: Mapping[str, str | None] | sqlite3.Row
+    ) -> bool:
+        if size <= 0:
+            return False
+        seen: dict[str, set[str]] = {c: set() for c in HASH_COLUMNS}
+        pending: list[tuple[str, str]] = []
+        for col in HASH_COLUMNS:
+            val = hashes[col] if isinstance(hashes, sqlite3.Row) else hashes.get(col)
+            if val:
+                sval = str(val)
+                seen[col].add(sval)
+                pending.append((col, sval))
+        if not pending:
+            return False
+        while pending:
+            clauses = " OR ".join(f"{col} = ?" for col, _ in pending)
+            params: list[object] = [size, *(val for _, val in pending)]
+            pending = []
+            for r in self.db.execute(
+                f"SELECT sha256, md5, sha1, quickxor FROM files WHERE size = ? AND ({clauses})",
+                params,
+            ):
+                for col in HASH_COLUMNS:
+                    val = r[col]
+                    if not val:
+                        continue
+                    sval = str(val)
+                    if sval not in seen[col]:
+                        seen[col].add(sval)
+                        if len(seen[col]) > 1:
+                            return True
+                        pending.append((col, sval))
+        return False
+
+    def record_known_path(
+        self,
+        content_key: str,
+        store_name: str,
+        rel_path: str,
+        mtime: float | None,
+        first_seen_at: float | None = None,
+    ) -> bool:
+        """Upsert a Known Path, preserving oldest non-null ``mtime`` and earliest ``first_seen_at``.
+
+        Returns ``False`` if ``content_key`` is empty or ``rel_path`` is excluded.
+        Does not auto-commit.
+        """
+        if not content_key:
+            return False
+        norm = normalize_known_path(rel_path)
+        if norm is None:
+            return False
+        seen_ts = time.time() if first_seen_at is None else first_seen_at
+        self.db.execute(
+            """
+            INSERT INTO known_paths(content_key, store_name, rel_path, mtime, first_seen_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(content_key, store_name, rel_path) DO UPDATE SET
+                mtime = CASE
+                    WHEN known_paths.mtime IS NULL THEN excluded.mtime
+                    WHEN excluded.mtime IS NULL THEN known_paths.mtime
+                    ELSE MIN(known_paths.mtime, excluded.mtime)
+                END,
+                first_seen_at = MIN(known_paths.first_seen_at, excluded.first_seen_at)
+            """,
+            (content_key, store_name, norm, mtime, seen_ts),
+        )
+        return True
+
+    def record_file_known_path(
+        self,
+        file_id: int,
+        rel_path: str | None = None,
+        *,
+        first_seen_at: float | None = None,
+    ) -> bool:
+        """Record a Known Path for ``file_id`` if hashed, non-empty, and non-conflicting."""
+        row = self.db.execute(
+            "SELECT f.store_id, s.name AS store_name, f.rel_path, f.size, f.mtime, f.seen_at,"
+            " f.sha256, f.md5, f.sha1, f.quickxor"
+            " FROM files f JOIN stores s ON s.id = f.store_id WHERE f.id = ?",
+            (file_id,),
+        ).fetchone()
+        if row is None or int(row["size"]) <= 0:
+            return False
+        key = content_key_for_hashes(row)
+        if key is None or self._has_hash_conflict(int(row["size"]), row):
+            return False
+        target_path = row["rel_path"] if rel_path is None else rel_path
+        seen_ts = row["seen_at"] if first_seen_at is None else first_seen_at
+        return self.record_known_path(key, row["store_name"], target_path, row["mtime"], seen_ts)
+
+    def get_known_paths(self, content_key: str | None = None) -> list[KnownPath]:
+        """Return Known Paths ordered by ``(content_key, store_name, rel_path)``."""
+        if content_key is not None:
+            rows = self.db.execute(
+                "SELECT content_key, store_name, rel_path, mtime, first_seen_at"
+                " FROM known_paths WHERE content_key = ?"
+                " ORDER BY content_key, store_name, rel_path",
+                (content_key,),
+            )
+        else:
+            rows = self.db.execute(
+                "SELECT content_key, store_name, rel_path, mtime, first_seen_at"
+                " FROM known_paths ORDER BY content_key, store_name, rel_path"
+            )
+        return [
+            KnownPath(
+                content_key=r["content_key"],
+                store_name=r["store_name"],
+                rel_path=r["rel_path"],
+                mtime=r["mtime"],
+                first_seen_at=r["first_seen_at"],
+            )
+            for r in rows
+        ]
 
     def close(self) -> None:
         self.db.close()
@@ -234,7 +502,8 @@ class Catalog:
         seen_at = seen_at or time.time()
         hashes = {k: v for k, v in (hashes or {}).items() if k in HASH_COLUMNS}
         row = self.db.execute(
-            "SELECT id, size, mtime FROM files WHERE store_id = ? AND rel_path = ?", (store_id, rel_path)
+            f"SELECT id, size, mtime, {', '.join(HASH_COLUMNS)} FROM files WHERE store_id = ? AND rel_path = ?",
+            (store_id, rel_path),
         ).fetchone()
         if row is None:
             cols = ["store_id", "rel_path", "size", "mtime", "device", "inode", "seen_at", "present"]
@@ -245,9 +514,11 @@ class Catalog:
             if hashes:
                 cols.append("hashed_at")
                 vals.append(seen_at)
-            self.db.execute(
+            cur = self.db.execute(
                 f"INSERT INTO files({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals
             )
+            if size > 0 and any(hashes.values()) and cur.lastrowid is not None:
+                self.record_file_known_path(cur.lastrowid, rel_path, first_seen_at=seen_at)
             return
         changed = row["size"] != size or (mtime is not None and row["mtime"] != mtime)
         sets: dict[str, object] = {
@@ -261,6 +532,11 @@ class Catalog:
             sets["hashed_at"] = seen_at
         assignments = ", ".join(f"{k} = ?" for k in sets)
         self.db.execute(f"UPDATE files SET {assignments} WHERE id = ?", [*sets.values(), row["id"]])
+        has_hash = any(hashes.values()) or (
+            not changed and any(row[k] for k in HASH_COLUMNS)
+        )
+        if size > 0 and has_hash:
+            self.record_file_known_path(int(row["id"]), rel_path, first_seen_at=seen_at)
 
     def set_hashes(self, file_id: int, **hashes: str) -> None:
         hashes = {k: v for k, v in hashes.items() if k in HASH_COLUMNS}
@@ -268,6 +544,8 @@ class Catalog:
         self.db.execute(
             f"UPDATE files SET {assignments}, hashed_at = ? WHERE id = ?", [*hashes.values(), time.time(), file_id]
         )
+        if any(hashes.values()):
+            self.record_file_known_path(file_id)
 
     def mark_missing(self, store_id: int, seen_before: float) -> int:
         cur = self.db.execute(

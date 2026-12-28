@@ -99,9 +99,9 @@ def test_schema_v2_to_v3_migration(tmp_path):
     conn.close()
 
     with Catalog(db_path) as catalog:
-        assert SCHEMA_VERSION == 4
+        assert SCHEMA_VERSION == 5
         ver = catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()["value"]
-        assert ver == "4"
+        assert ver == "5"
 
         tables = {
             r["name"]

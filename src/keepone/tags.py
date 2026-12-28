@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from . import matching
-from .catalog import HASH_COLUMNS, Catalog
+from .catalog import HASH_COLUMNS, Catalog, KnownPath
 from .matching import Member
 
 SINGLE_VALUED_FACETS = frozenset({"kind", "year", "month"})
@@ -162,24 +162,42 @@ def _candidate_wins(
     return cand_updated_at > exist_updated_at
 
 
-def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> int:
-    """Promote stale/weaker Content Keys in ``tags`` to their canonical key.
+def _merge_known_path_mtime(a: float | None, b: float | None) -> float | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
 
-    Collisions on ``(facet, value_norm)`` are merged deterministically by
-    origin precedence (``manual > rule > auto``), breaking same-origin ties by
-    newer ``updated_at``. Returns the number of stale keys migrated.
+
+def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> int:
+    """Promote stale/weaker Content Keys in ``tags`` and ``known_paths`` to their canonical key.
+
+    Collisions in ``tags`` on ``(facet, value_norm)`` are merged deterministically
+    by origin precedence (``manual > rule > auto``), breaking same-origin ties by
+    newer ``updated_at``. Collisions in ``known_paths`` on ``(store_name, rel_path)``
+    preserve the oldest non-null ``mtime`` and earliest ``first_seen_at``. Conflict
+    groups are skipped. Returns the number of distinct stale keys migrated.
     """
     idx = _index if _index is not None else _build_content_index(catalog)
-    existing_keys = [r["content_key"] for r in catalog.db.execute("SELECT DISTINCT content_key FROM tags")]
-    stale_pairs = [
+    tag_keys = [r["content_key"] for r in catalog.db.execute("SELECT DISTINCT content_key FROM tags")]
+    kp_keys = [
+        r["content_key"] for r in catalog.db.execute("SELECT DISTINCT content_key FROM known_paths")
+    ]
+    stale_tag_pairs = [
         (old_key, idx.alias_to_canonical[old_key])
-        for old_key in existing_keys
+        for old_key in tag_keys
         if old_key in idx.alias_to_canonical and idx.alias_to_canonical[old_key] != old_key
     ]
-    if not stale_pairs:
+    stale_kp_pairs = [
+        (old_key, idx.alias_to_canonical[old_key])
+        for old_key in kp_keys
+        if old_key in idx.alias_to_canonical and idx.alias_to_canonical[old_key] != old_key
+    ]
+    if not stale_tag_pairs and not stale_kp_pairs:
         return 0
 
-    for old_key, new_key in stale_pairs:
+    for old_key, new_key in stale_tag_pairs:
         rows = list(catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (old_key,)))
         for row in rows:
             existing = catalog.db.execute(
@@ -216,8 +234,70 @@ def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> 
                 )
         catalog.db.execute("DELETE FROM tags WHERE content_key = ?", (old_key,))
 
+    for old_key, new_key in stale_kp_pairs:
+        kp_rows = list(
+            catalog.db.execute(
+                "SELECT store_name, rel_path, mtime, first_seen_at"
+                " FROM known_paths WHERE content_key = ?",
+                (old_key,),
+            )
+        )
+        for kp_row in kp_rows:
+            catalog.record_known_path(
+                new_key,
+                kp_row["store_name"],
+                kp_row["rel_path"],
+                kp_row["mtime"],
+                first_seen_at=kp_row["first_seen_at"],
+            )
+        catalog.db.execute("DELETE FROM known_paths WHERE content_key = ?", (old_key,))
+
     catalog.commit()
-    return len(stale_pairs)
+    migrated = {old_key for old_key, _ in stale_tag_pairs} | {
+        old_key for old_key, _ in stale_kp_pairs
+    }
+    return len(migrated)
+
+
+def known_paths_by_key(
+    catalog: Catalog, *, _index: _ContentIndex | None = None
+) -> dict[str, list[KnownPath]]:
+    """Return Known Paths grouped by canonical Content Key without mutating the Catalog.
+
+    Stale/weaker keys are projected onto their canonical Content Key in memory;
+    collisions on ``(canonical_key, store_name, rel_path)`` merge by oldest
+    non-null ``mtime`` and earliest ``first_seen_at``. Conflict groups remain
+    under their stored key.
+    """
+    idx = _index if _index is not None else _build_content_index(catalog)
+    merged: dict[tuple[str, str, str], KnownPath] = {}
+    for kp in catalog.get_known_paths():
+        canonical = idx.alias_to_canonical.get(kp.content_key, kp.content_key)
+        slot = (canonical, kp.store_name, kp.rel_path)
+        existing = merged.get(slot)
+        if existing is None:
+            merged[slot] = KnownPath(
+                content_key=canonical,
+                store_name=kp.store_name,
+                rel_path=kp.rel_path,
+                mtime=kp.mtime,
+                first_seen_at=kp.first_seen_at,
+            )
+        else:
+            merged[slot] = KnownPath(
+                content_key=canonical,
+                store_name=kp.store_name,
+                rel_path=kp.rel_path,
+                mtime=_merge_known_path_mtime(existing.mtime, kp.mtime),
+                first_seen_at=min(existing.first_seen_at, kp.first_seen_at),
+            )
+    grouped: dict[str, list[KnownPath]] = defaultdict(list)
+    for kp in merged.values():
+        grouped[kp.content_key].append(kp)
+    return {
+        key: sorted(grouped[key], key=lambda item: (item.store_name, item.rel_path))
+        for key in sorted(grouped)
+    }
 
 
 def resolve_target(
@@ -510,6 +590,7 @@ __all__ = [
     "find_items",
     "guess_facet",
     "import_tags",
+    "known_paths_by_key",
     "load_rules",
     "matches_segment",
     "parse_query",

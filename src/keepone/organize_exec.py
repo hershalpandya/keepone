@@ -728,6 +728,7 @@ class _StoreApply:
         #: every ``(from, to)`` that really happened, including moves back
         self.vacated: list[tuple[str, str]] = []
         self._steps_done: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        self._recorded_sources: set[int] = set()
 
     def run(self) -> None:
         sidecars = _sidecars_by_parent(self.moves)
@@ -755,6 +756,11 @@ class _StoreApply:
         self.result.moved.extend(self.moved.values())
 
     def _move(self, step: _MoveStep) -> None:
+        if step.file_id not in self._recorded_sources:
+            self.catalog.record_file_known_path(
+                step.file_id, self.initial_src[step.file_id]
+            )
+            self._recorded_sources.add(step.file_id)
         link = None if step.parent_file_id is None else f"{_SIDECAR_LINK}{step.parent_file_id}"
         entry_id = self.catalog.journal(
             self.run_id, "move", step.src, "pending",

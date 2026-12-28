@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 QUARANTINE_DIR = ".keepone-quarantine"
 KEEPONE_DIR = ".keepone"
 PROTECTED_TOP_DIRS: frozenset[str] = frozenset({KEEPONE_DIR, QUARANTINE_DIR})
+REVIEW_FOLDER = "_Review"
+#: In the name of a file parked during a swap: ``<name>.__keepone_tmp_<run id>_<n>``.
+TEMP_MARKER = ".__keepone_tmp_"
 
 
 def is_protected_path(rel_path: str) -> bool:

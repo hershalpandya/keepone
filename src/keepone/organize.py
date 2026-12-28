@@ -25,7 +25,13 @@ from .organize_rules import (
     sanitize_segment,
 )
 from .planner import PROTECTED_PRIORITY
-from .stores.base import PROTECTED_TOP_DIRS, UnsupportedOperation, is_protected_path
+from .stores.base import (
+    PROTECTED_TOP_DIRS,
+    REVIEW_FOLDER,
+    TEMP_MARKER,
+    UnsupportedOperation,
+    is_protected_path,
+)
 from .stores.registry import create_store
 from .tags import ORIGIN_RANK, _build_content_index, _ContentIndex
 from .tags_auto import _EXT_TO_KIND
@@ -47,9 +53,6 @@ ACTION_MOVE = "move"
 ACTION_REVIEW = "review"
 ACTION_SKIP = "skip"
 
-REVIEW_FOLDER = "_Review"
-#: In the name of a file parked during a swap: ``<name>.__keepone_tmp_<run id>_<n>``.
-TEMP_MARKER = ".__keepone_tmp_"
 EXCLUDED_TOP_DIRS = PROTECTED_TOP_DIRS
 MASTER_PRIORITY = PROTECTED_PRIORITY
 
