@@ -18,3 +18,4 @@ rules*.toml
 cloud-delete-*.txt
 *.lsjson
 .claude/settings.local.json
+.claude/worktrees/
