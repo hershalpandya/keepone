@@ -1,9 +1,10 @@
 """Automatic tagging using built-in heuristics and ``rules.toml``.
 
-Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``, and
-``found-on``) and user-defined ``rule`` tags from ``[tags.<facet>]`` in
-``rules.toml`` for every non-empty hashed content group in the catalog while
-respecting ``manual > rule > auto`` precedence and ``removed`` tombstones.
+Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``,
+``found-on``, and ``camera`` and ``location`` from cached Media Metadata) and
+user-defined ``rule`` tags from ``[tags.<facet>]`` in ``rules.toml`` for every
+non-empty hashed content group in the catalog while respecting
+``manual > rule > auto`` precedence and ``removed`` tombstones.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog, KnownPath
 from .matching import Member
+from .metadata import metadata_by_key
 from .tags import (
     SINGLE_VALUED_FACETS,
     _build_content_index,
@@ -211,9 +213,11 @@ def extract_date(
     *,
     current_year: int | None = None,
     known_paths: Sequence[KnownPath] = (),
+    taken: tuple[int, int | None] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Derive ``(year, month)`` across copies and Known Paths using strict 3-tier precedence.
+    """Derive ``(year, month)`` across copies and Known Paths using strict 4-tier precedence.
 
+    0. ``taken``, the cached capture ``(year, month)``; its month is never filled from below
     1. Filename date (``YYYY[-_.]MM[-_.]DD``, ``YYYYMMDD``, or ``YYYY[-_.]MM``)
     2. Innermost non-backup folder: ``YYYY/YYYY-MM``, else a 4-digit year (no month guessed)
     3. Oldest UTC ``mtime`` across copies and Known Paths
@@ -222,6 +226,12 @@ def extract_date(
     """
     ref_year = current_year if current_year is not None else datetime.now(UTC).year
     max_year = ref_year + 1
+
+    # Tier 0: capture date read from the content itself
+    if taken is not None and _MIN_YEAR <= taken[0] <= max_year:
+        year, month = taken
+        return f"{year:04d}", f"{month:02d}" if month is not None else None
+
     paths = _union_paths(members, known_paths)
 
     # Tier 1: filename date
@@ -273,6 +283,7 @@ def auto_tag(
     idx = _build_content_index(catalog)
     reconciled = reconcile_keys(catalog, _index=idx)
     known_by_key = known_paths_by_key(catalog, _index=idx)
+    metadata = metadata_by_key(catalog, idx.alias_to_canonical, idx.conflict_keys)
 
     present_files = list(catalog.files(present_only=True))
     skipped_empty = sum(1 for r in present_files if r["size"] == 0)
@@ -298,7 +309,11 @@ def auto_tag(
 
         kind = classify_content_kind(all_paths)
 
-        year, month = extract_date(ms, current_year=current_year, known_paths=kps)
+        meta = metadata.get(ck)
+        taken = None
+        if meta is not None and meta.taken_year is not None:
+            taken = (meta.taken_year, meta.taken_month)
+        year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
         found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
 
         auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
@@ -308,6 +323,10 @@ def auto_tag(
             auto_desired[("month", month.casefold())] = month
         for store_name in found_on:
             auto_desired[("found-on", store_name.casefold())] = store_name
+        if meta is not None:
+            for facet, cached in (("camera", meta.camera), ("location", meta.location)):
+                if cached:
+                    auto_desired[(facet, cached.casefold())] = cached
 
         existing_rows = list(
             catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))

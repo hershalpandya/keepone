@@ -83,6 +83,8 @@ def test_reading_sends_no_write_option_and_leaves_the_file_alone(
     assert asked(log)[0]["args"] == [
         "-j",
         "-n",
+        "-api",
+        "LargeFileSupport=1",
         "-DateTimeOriginal",
         "-CreateDate",
         "-MediaCreateDate",

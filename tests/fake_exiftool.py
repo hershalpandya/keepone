@@ -137,6 +137,11 @@ def _stay_open() -> None:
             stopping = True
         elif line in ("-j", "-n", *_TAG_OPTIONS):
             options.append(line)
+        elif line == "-api":
+            value = os.fsdecode(sys.stdin.buffer.readline().strip())
+            if value != "LargeFileSupport=1":
+                _fail(f"unknown -api value {value!r}")
+            options += [line, value]
         elif line.startswith("-"):
             _fail(f"unknown option {line!r}")
         else:

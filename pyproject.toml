@@ -17,6 +17,7 @@ Repository = "https://github.com/hershalpandya/keepone"
 Issues = "https://github.com/hershalpandya/keepone/issues"
 
 [project.optional-dependencies]
+geo = ["reverse_geocoder>=1.5.1"]
 dev = [
     "pytest>=8",
     "quickxorhash>=1.0.5",

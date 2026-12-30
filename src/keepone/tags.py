@@ -18,7 +18,7 @@ from .catalog import HASH_COLUMNS, Catalog, KnownPath
 from .matching import Member
 from .metadata import get_metadata, merge_metadata, save_metadata
 
-SINGLE_VALUED_FACETS = frozenset({"kind", "year", "month"})
+SINGLE_VALUED_FACETS = frozenset({"kind", "year", "month", "camera"})
 ORIGIN_RANK: dict[str, int] = {"auto": 1, "rule": 2, "manual": 3}
 
 

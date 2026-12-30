@@ -56,10 +56,14 @@ def tagged_jpeg(path: Path, *tags: str) -> Path:
     return plain.rename(path)
 
 
-def minimal_mp4(created: datetime) -> bytes:
-    def box(kind: bytes, payload: bytes) -> bytes:
-        return struct.pack(">I", 8 + len(payload)) + kind + payload
+def box(kind: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
 
+
+FTYP = box(b"ftyp", b"isom\x00\x00\x02\x00isommp42")
+
+
+def moov(created: datetime) -> bytes:
     seconds = int((created - datetime(1904, 1, 1)).total_seconds())
     matrix = struct.pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
     mvhd = (
@@ -68,7 +72,7 @@ def minimal_mp4(created: datetime) -> bytes:
         + matrix
         + struct.pack(">24xI", 1)
     )
-    return box(b"ftyp", b"isom\x00\x00\x02\x00isommp42") + box(b"moov", box(b"mvhd", mvhd))
+    return box(b"moov", box(b"mvhd", mvhd))
 
 
 @pytest.fixture
@@ -100,7 +104,17 @@ def test_photo_date_camera_and_signed_gps(tool: ExifTool, tmp_path: Path) -> Non
 
 
 def test_mp4_create_date(tool: ExifTool, tmp_path: Path) -> None:
-    path = write(tmp_path, "a.mp4", minimal_mp4(datetime(2020, 5, 6, 7, 8, 9)))
+    path = write(tmp_path, "a.mp4", FTYP + moov(datetime(2020, 5, 6, 7, 8, 9)))
+    assert parse_exif(tool.read(path), max_year=2030).taken_at == "2020-05-06T07:08:09"
+
+
+def test_date_after_more_than_4_gb_of_video(tool: ExifTool, tmp_path: Path) -> None:
+    path = tmp_path / "long.mp4"
+    size = 5 * 1024**3
+    with path.open("wb") as handle:  # sparse: takes almost no disk space
+        handle.write(FTYP + struct.pack(">I4sQ", 1, b"mdat", size))
+        handle.seek(len(FTYP) + size)
+        handle.write(moov(datetime(2020, 5, 6, 7, 8, 9)))
     assert parse_exif(tool.read(path), max_year=2030).taken_at == "2020-05-06T07:08:09"
 
 

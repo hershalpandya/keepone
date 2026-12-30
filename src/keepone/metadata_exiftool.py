@@ -36,6 +36,9 @@ _CLOSE_TIMEOUT = 2.0
 _READ_ARGS = (
     "-j",
     "-n",
+    # Before 12.88 ExifTool stops at a block over 4 GB, so a long video would look empty.
+    "-api",
+    "LargeFileSupport=1",
     "-DateTimeOriginal",
     "-CreateDate",
     "-MediaCreateDate",
