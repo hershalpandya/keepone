@@ -36,6 +36,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "real_rclone: tests requiring a real rclone binary on PATH (run in CI)",
+    "real_exiftool: tests requiring a real exiftool binary on PATH (run in CI)",
 ]
 
 [tool.ruff]

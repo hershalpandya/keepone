@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -294,6 +295,22 @@ class FailingPopen:
 
     def wait(self) -> int:
         return self.returncode
+
+
+@pytest.fixture
+def fake_exiftool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put tests/fake_exiftool.py first on PATH as ``exiftool``; return the wrapper."""
+    for name in ("VERSION", "CRASH", "CRASH_ONCE", "HANG", "GARBAGE", "LOG"):
+        monkeypatch.delenv(f"FAKE_EXIFTOOL_{name}", raising=False)
+    bin_dir = tmp_path / "fake-exiftool-bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "exiftool"
+    script = Path(__file__).with_name("fake_exiftool.py")
+    command = shlex.join([sys.executable, "-S", "-E", str(script)])
+    wrapper.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return wrapper
 
 
 @pytest.fixture

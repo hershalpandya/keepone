@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
@@ -119,6 +119,15 @@ def classify_kind(filename: str) -> str:
     """Classify a filename into a coarse ``kind`` facet value by extension."""
     ext = PurePosixPath(filename).suffix.lower()
     return _EXT_TO_KIND.get(ext, "other")
+
+
+def classify_content_kind(paths: Iterable[str]) -> str:
+    """Return the ``kind`` of the first path that has one, else ``"other"``."""
+    for path in paths:
+        kind = classify_kind(PurePosixPath(path).name)
+        if kind != "other":
+            return kind
+    return "other"
 
 
 def _is_backup_folder(segment: str) -> bool:
@@ -287,12 +296,7 @@ def auto_tag(
         kps = known_by_key.get(ck, ())
         all_paths = _union_paths(ms, kps)
 
-        kind = "other"
-        for path in all_paths:
-            classified = classify_kind(PurePosixPath(path).name)
-            if classified != "other":
-                kind = classified
-                break
+        kind = classify_content_kind(all_paths)
 
         year, month = extract_date(ms, current_year=current_year, known_paths=kps)
         found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
