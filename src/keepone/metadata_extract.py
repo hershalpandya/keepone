@@ -166,7 +166,7 @@ def _verified_stat(path: Path, copy: Copy) -> os.stat_result:
     try:
         st = os.lstat(path)
     except OSError as exc:
-        raise _Skip(exc.strerror) from exc
+        raise _Skip(exc.strerror or str(exc)) from exc
     if not stat.S_ISREG(st.st_mode) or st.st_size != copy.size or st.st_mtime != copy.mtime:
         raise _Skip("changed since scan, rescan this store")
     return st
@@ -178,9 +178,13 @@ def _read_copy(tool: ExifTool, copy: Copy) -> dict[str, object]:
     assert isinstance(store, LocalDiskStore)
     try:
         path = store.contained_path(copy.rel_path)
+        before = _verified_stat(path, copy)
+        with path.open("rb") as handle:  # a file that cannot be read has not been inspected
+            handle.read(1)
     except ValueError as exc:
         raise _Skip(str(exc)) from exc
-    before = _verified_stat(path, copy)
+    except OSError as exc:
+        raise _Skip(exc.strerror or str(exc)) from exc
     try:
         raw = tool.read(path)
     except ValueError as exc:  # a line break in the name cannot be passed to ExifTool
@@ -251,7 +255,6 @@ def read_local(
                             raw = _read_copy(tool, copy)  # once more, in a fresh process
                     except _Skip as exc:
                         stats.errors.append(f"{name}: {exc}")
-                        continue
                     except NoAnswerError as exc:
                         stats.errors.append(f"{name}: {exc}")
                         failures = 0
@@ -271,7 +274,7 @@ def read_local(
                         found = parse_exif(raw, max_year=max_year)
                         pending.append((item.content_key, found, time.time()))
                         stats.read += 1
-                    break
+                        break
                 if (
                     len(pending) >= _SAVE_EVERY_FILES
                     or time.monotonic() - saved_at >= _SAVE_EVERY_SECONDS

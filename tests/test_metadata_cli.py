@@ -10,10 +10,12 @@ import pytest
 from conftest import record_rclone_calls, write
 from fake_exiftool import fake_media
 
+from keepone import metadata_extract
 from keepone.catalog import Catalog
 from keepone.cli import main
 from keepone.metadata import MediaMetadata, all_metadata, get_metadata, save_metadata
 from keepone.metadata_exiftool import ExifTool, ExifToolError
+from keepone.stores import LocalDiskStore
 
 GEO_PACKAGE = "reverse_geocoder"
 STUB_GEOCODER = """\
@@ -26,7 +28,7 @@ class RGeocoder:
     def query(self, coords):
         if os.environ.get("STUB_GEO_FAIL"):
             raise OSError("boom")
-        return [{"name": "Paris", "cc": "FR"} for _ in coords]
+        return [{"name": " Pa\\x1bris\\n", "cc": "FR"} for _ in coords]
 """
 
 PARIS = fake_media(
@@ -164,7 +166,7 @@ def test_dry_run_reads_and_writes_nothing(env, fake_rclone, monkeypatch):
 
 
 def test_cloud_stores_are_never_asked(env, fake_rclone, monkeypatch):
-    env.drive("ssd", {"a.jpg": PARIS})
+    env.drive("ssd", {"a.jpg": PARIS, "not-on-gdrive.jpg": photo(2)})
     env.cloud("gdrive", {"a.jpg": PARIS, "only.jpg": photo(1)})
     calls = record_rclone_calls(monkeypatch)
 
@@ -172,10 +174,11 @@ def test_cloud_stores_are_never_asked(env, fake_rclone, monkeypatch):
     assert "left out by --local-only: 1" in out and "cloud header reads: 0" in out
 
     # Naming the cloud store still reads the shared content from the mounted drive.
+    before = len(env.reads())
     out = env.run("metadata", "gdrive", "--refresh")
     assert "cloud header reads: 1 (not read yet: cloud reading is not built)" in out
-    assert env.reads()[-1] == str(env.root / "ssd" / "a.jpg")
-    assert list(env.rows()) == [key(PARIS)]
+    assert env.reads()[before:] == [str(env.root / "ssd" / "a.jpg")]
+    assert set(env.rows()) == {key(PARIS), key(photo(2))}
     assert calls == []
 
 
@@ -187,6 +190,19 @@ def _grow(path):
 
 def _touch(path):
     os.utime(path, (1_600_000_000, 1_600_000_000))
+
+
+def _replace(path):
+    """Another file with the same size and mtime."""
+    st = path.stat()
+    other = path.with_name("other.tmp")
+    other.write_bytes(bytes(st.st_size))
+    os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+    other.replace(path)
+
+
+def _lock(path):
+    path.chmod(0)
 
 
 def _swap_for_link(path):
@@ -201,9 +217,11 @@ def _swap_for_link(path):
         (_grow, False, "changed since scan"),
         (_touch, False, "changed since scan"),
         (_swap_for_link, False, "symbolic link"),
+        (_lock, False, "Permission denied"),
         (_touch, True, "changed since scan"),
+        (_replace, True, "changed while being read"),
     ],
-    ids=["size", "mtime", "symlink", "during-read"],
+    ids=["size", "mtime", "symlink", "unreadable", "touched-during-read", "replaced-during-read"],
 )
 def test_a_copy_that_is_not_the_scanned_file_is_not_used(
     env, monkeypatch, change, while_reading, message
@@ -254,9 +272,63 @@ def test_skips_are_counted(env):
     assert "hash-conflict groups: 1" in out
     assert "unhashed files: 1 (run 'keepone hash ssd --all')" in out
     assert env.rows() == {}
-    with pytest.raises(AssertionError):
-        env.run("metadata", "nowhere")
-    assert "unknown store 'nowhere'" in env.capsys.readouterr().err
+    assert "unknown store 'nowhere'" in env.run("metadata", "nowhere", code=1)
+
+
+def test_an_unreadable_file_or_folder_keeps_cached_values_and_the_run_goes_on(env, monkeypatch):
+    env.drive("ssd", {"a.jpg": PARIS, "bad/b.jpg": photo(1), "c.jpg": photo(2)})
+    env.run("metadata")
+    before = env.rows()
+    (env.root / "ssd" / "a.jpg").chmod(0)
+    contained = LocalDiskStore.contained_path
+
+    def contained_or_denied(store, rel):  # Python 3.11 to 3.13 raise here for a locked folder
+        if rel.startswith("bad/"):
+            raise PermissionError(13, "Permission denied")
+        return contained(store, rel)
+
+    monkeypatch.setattr(LocalDiskStore, "contained_path", contained_or_denied)
+    out = env.run("metadata", "--refresh")
+    assert "Read 1 file(s)" in out and out.count("Permission denied") == 2
+    after = env.rows()
+    for data in (PARIS, photo(1)):
+        assert after[key(data)] == before[key(data)]
+
+
+def test_a_copy_exiftool_cannot_read_gives_way_to_another(env, monkeypatch):
+    env.drive("ssd", {"bad.jpg": PARIS}, priority=20)
+    env.drive("hdd", {"good.jpg": PARIS})
+    monkeypatch.setenv("FAKE_EXIFTOOL_CRASH", "bad.jpg")
+    env.run("metadata")
+    assert env.rows()[key(PARIS)].camera == "Canon EOS 80D"
+
+
+def test_other_names_of_the_same_content_count(env):
+    """A hard link may be the name that is left; a Known Path may be the one that says photo."""
+    env.drive("ssd", {"a.jpg": PARIS, "renamed.jpg": photo(1)})
+    root = env.root / "ssd"
+    os.link(root / "a.jpg", root / "z.jpg")
+    (root / "renamed.jpg").rename(root / "renamed")
+    env.run("scan", "ssd")
+    env.run("hash", "ssd", "--all")
+    (root / "a.jpg").unlink()
+    env.run("metadata")
+    assert set(env.rows()) == {key(PARIS), key(photo(1))}
+
+
+def test_results_are_saved_during_the_run(env, monkeypatch):
+    env.drive("ssd", {"a.jpg": photo(1), "b.jpg": photo(2)})
+    monkeypatch.setattr(metadata_extract, "_SAVE_EVERY_SECONDS", 0.0)
+    read = ExifTool.read
+    saved = []
+
+    def note_saved(tool, path):
+        saved.append(len(env.rows()))
+        return read(tool, path)
+
+    monkeypatch.setattr(ExifTool, "read", note_saved)
+    env.run("metadata")
+    assert saved == [0, 1]
 
 
 def test_a_crash_is_retried_and_a_bad_file_does_not_stop_the_rest(env, monkeypatch):

@@ -132,11 +132,13 @@ def test_a_file_that_is_not_media_answers_with_an_error(tool: ExifTool, tmp_path
     assert parse_exif(answer, max_year=2030) == ExifFields()
 
 
-def test_one_process_and_a_missing_file_gets_no_answer(
+def test_one_process_and_no_answer_for_a_missing_or_unreadable_file(
     tool: ExifTool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first = tagged_jpeg(tmp_path / "a.jpg", "-Model=A")
     second = tagged_jpeg(tmp_path / "b.jpg", "-Model=B")
+    locked = tagged_jpeg(tmp_path / "locked.jpg", "-Model=C")
+    locked.chmod(0)
     started: list[Any] = []
     popen = subprocess.Popen
 
@@ -148,5 +150,7 @@ def test_one_process_and_a_missing_file_gets_no_answer(
     assert tool.read(first)["Model"] == "A"
     with pytest.raises(NoAnswerError):
         tool.read(tmp_path / "gone.jpg")
+    with pytest.raises(NoAnswerError):
+        tool.read(locked)
     assert tool.read(second)["Model"] == "B"
     assert len(started) == 1

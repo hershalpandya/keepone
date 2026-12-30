@@ -31,6 +31,8 @@ MIN_EXIFTOOL = (12, 38)
 
 _VERSION_TIMEOUT = 10.0
 _CLOSE_TIMEOUT = 2.0
+_MAX_ANSWER = 4 * 1024 * 1024
+_MAX_LINE = 64 * 1024
 
 # Read only: never add a write, copy, -struct, -ee, -b or -tagsFromFile option.
 _READ_ARGS = (
@@ -63,7 +65,7 @@ class ExifToolError(RuntimeError):
 
 
 class NoAnswerError(RuntimeError):
-    """ExifTool is alive but gave no JSON entry for this file."""
+    """ExifTool is alive but could not say anything about this file."""
 
 
 @dataclass(frozen=True)
@@ -106,7 +108,7 @@ def find_exiftool() -> ExifToolStatus:
 def _pump(stream: IO[bytes], lines: queue.SimpleQueue[bytes]) -> None:
     """Move output lines to a queue so that a read can time out. b"" marks the end."""
     try:
-        for line in iter(stream.readline, b""):
+        for line in iter(lambda: stream.readline(_MAX_LINE), b""):
             lines.put(line)
     except (OSError, ValueError):
         pass
@@ -153,6 +155,10 @@ class ExifTool:
         if not (isinstance(answer, list) and len(answer) == 1 and isinstance(answer[0], dict)):
             self._kill()
             raise ExifToolError("exiftool gave an answer that could not be understood")
+        # An existing file it cannot open still gets an entry. That says nothing about the content.
+        error = str(answer[0].get("Error", ""))
+        if error.startswith(("Error opening", "Error reading")):
+            raise NoAnswerError(f"exiftool: {clean_text(error)}")
         return answer[0]
 
     def close(self) -> None:
@@ -201,6 +207,7 @@ class ExifTool:
         ready = b"{ready%d}" % self._count
         deadline = time.monotonic() + self._timeout
         output: list[bytes] = []
+        size = 0
         while True:
             try:
                 line = self._lines.get(timeout=max(0.0, deadline - time.monotonic()))
@@ -211,6 +218,9 @@ class ExifTool:
             if line.rstrip(b"\r\n") == ready:
                 return b"".join(output)
             output.append(line)
+            size += len(line)
+            if size > _MAX_ANSWER:
+                raise ExifToolError("exiftool gave an answer that is too long")
 
     def _kill(self) -> None:
         proc, self._proc = self._proc, None
@@ -218,7 +228,9 @@ class ExifTool:
         if proc is None:
             return
         proc.kill()
-        proc.wait()
+        # A process stuck on a failing drive may outlive even this: do not wait for ever.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_CLOSE_TIMEOUT)
         if reader is not None:
             reader.join(timeout=_CLOSE_TIMEOUT)
         # Closing a pipe that the reader is still blocked on would block here too.

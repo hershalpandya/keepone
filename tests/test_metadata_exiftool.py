@@ -113,12 +113,16 @@ def test_a_failed_read_ends_the_process_and_the_next_read_works(
         assert tool.read(good)["Model"] == "X1"
 
 
-def test_a_missing_file_gets_no_answer_and_the_process_lives_on(
+def test_a_missing_or_unreadable_file_gets_no_answer_and_the_process_lives_on(
     tmp_path: Path, fake_exiftool: Path, log: Path
 ) -> None:
     with ExifTool(str(fake_exiftool)) as tool:
         with pytest.raises(NoAnswerError):
             tool.read(tmp_path / "gone.jpg")
+        locked = photo(tmp_path, "locked.jpg")
+        locked.chmod(0)
+        with pytest.raises(NoAnswerError, match="Error opening file"):
+            tool.read(locked)
         assert tool.read(photo(tmp_path, "a.jpg"))["Model"] == "X1"
     assert len({call["pid"] for call in asked(log)}) == 1
 

@@ -237,7 +237,7 @@ def cmd_metadata(args) -> int:
         if args.dry_run:
             waiting = len(rows_to_geocode(c, plan, refresh=args.refresh))
             echo(f"  geocoding lookups: {waiting:,} (cached coordinates; new reads may add more)")
-            echo("Dry run: nothing was read or written.")
+            echo("Dry run: no media file was opened and nothing was saved.")
             return 0
 
         if plan.local and not exiftool.usable:
@@ -730,7 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="STORE",
         help="only content with a copy on this store (it may be read from another mounted store)",
     )
-    a.add_argument("--dry-run", action="store_true", help="show what would be read; read and write nothing")
+    a.add_argument("--dry-run", action="store_true", help="show what would be read; open no media file and save nothing")
     a.add_argument("--refresh", action="store_true", help="inspect again content already inspected")
     a.add_argument("--local-only", action="store_true", help="leave out content with no mounted local copy but a cloud copy")
     a.set_defaults(func=cmd_metadata)

@@ -6,7 +6,8 @@ lines starting "#" ignored, a line starting "-" is an option, anything else is a
 Any option it does not know, or a read without ``-n``, is a loud failure.
 
 Test media are files made by :func:`fake_media`. Any other content answers with an
-``Error`` entry. A file that is not there gets a message on stderr and no JSON entry.
+``Error`` entry, and so does a file that cannot be opened. A file that is not there gets a
+message on stderr and no JSON entry.
 
 Environment switches (the substrings match against the file path):
   FAKE_EXIFTOOL_VERSION=x.yz   version reported (default: 13.68)
@@ -68,6 +69,8 @@ def _entry(path: str, options: list[str]) -> dict[str, object] | None:
     try:
         with open(path, "rb") as handle:
             data = handle.read()
+    except PermissionError:
+        return {"SourceFile": path, "Error": "Error opening file"}
     except OSError:
         sys.stderr.write(f"Error: File not found - {path}\n")
         sys.stderr.flush()
