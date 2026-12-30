@@ -276,6 +276,42 @@ def test_cat_on_directories_returns_zero_empty_stdout(tmp_path: Path, fake_rclon
         assert head.returncode == 0
         assert head.stdout == b""
 
+        tail = subprocess.run(["rclone", "cat", "--tail", "10", str(d)], capture_output=True)
+        assert tail.returncode == 0
+        assert tail.stdout == b""
+
+
+def test_cat_tail_slices_empty_and_missing(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    sample = _write(tmp_path, "sample.bin", b"0123456789abcdef")
+    empty = _write(tmp_path, "empty.bin", b"")
+    missing = tmp_path / "missing.bin"
+
+    for n, expected in (
+        ("5", b"bcdef"),
+        ("16", b"0123456789abcdef"),
+        ("100", b"0123456789abcdef"),
+    ):
+        proc = subprocess.run(["rclone", "cat", "--tail", n, str(sample)], capture_output=True)
+        assert proc.returncode == 0
+        assert proc.stdout == expected
+
+    empty_proc = subprocess.run(["rclone", "cat", "--tail", "10", str(empty)], capture_output=True)
+    assert empty_proc.returncode == 0
+    assert empty_proc.stdout == b""
+
+    default_missing = subprocess.run(
+        ["rclone", "cat", "--tail", "10", str(missing)], capture_output=True
+    )
+    assert default_missing.returncode == 3
+
+    fake_rclone.setenv("FAKE_RCLONE_MISSING_FILE_RC", "4")
+    override_missing = subprocess.run(
+        ["rclone", "cat", "--tail", "10", str(missing)], capture_output=True
+    )
+    assert override_missing.returncode == 4
+
 
 # ---------------------------------------------------------------------------
 # 4. Google Docs fixture
@@ -878,6 +914,8 @@ def test_subprocess_matches_in_process_dispatch(
             "list_hash": ["rclone", "lsjson", "-R", "--hash", str(root)],
             "cat_head_file": ["rclone", "cat", "--head", "5", str(sample)],
             "cat_head_dir": ["rclone", "cat", "--head", "5", str(empty_dir)],
+            "cat_tail_file": ["rclone", "cat", "--tail", "5", str(sample)],
+            "cat_tail_dir": ["rclone", "cat", "--tail", "5", str(empty_dir)],
             "check_two_way": [
                 "rclone",
                 "check",

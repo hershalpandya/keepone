@@ -60,6 +60,7 @@ _VALUE_OPTIONS = frozenset(
         "--cutoff-mode",
         "--max-depth",
         "--head",
+        "--tail",
         "--retries",
         "--transfers",
     }
@@ -566,8 +567,13 @@ def run_main(
             return 0
         data = path.read_bytes()
         head = opt(args, "--head")
+        tail = opt(args, "--tail")
         if head is not None:
-            data = data[: int(head)]
+            n = int(head)
+            data = data[:n] if n > 0 else b""
+        if tail is not None:
+            n = int(tail)
+            data = data[-n:] if n > 0 else b""
         out_stream.write(data)
         out_stream.flush()
         return 0

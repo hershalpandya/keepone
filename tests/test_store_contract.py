@@ -19,6 +19,7 @@ from store_contract_checks import (
     check_move,
     check_prune_empty_dirs,
     check_quarantine,
+    check_read_bytes,
     check_read_text,
     check_verify,
 )
@@ -260,6 +261,8 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
     with pytest.raises(UnsupportedOperation):
         s.quarantine("a.txt", "run-1")
     with pytest.raises(UnsupportedOperation):
+        s.read_bytes("a.txt")
+    with pytest.raises(UnsupportedOperation):
         s.read_text("a.txt")
     with pytest.raises(UnsupportedOperation):
         s.prune_empty_dirs(["a"])
@@ -487,6 +490,29 @@ def test_contract_verify(any_store: StoreFixture) -> None:
     check_verify(any_store)
 
 
+def test_contract_read_bytes(any_store: StoreFixture) -> None:
+    check_read_bytes(any_store)
+
+
+def test_local_read_bytes_rejects_symlinks(local_store: StoreFixture, tmp_path: Path) -> None:
+    root = local_store.root
+    write(root, "real/file.bin", b"inside-bytes")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret-bytes")
+
+    os.symlink(root / "real/file.bin", root / "link.bin")
+    os.symlink(root / "real", root / "linkdir")
+    os.symlink(outside, root / "escape_link.bin")
+
+    for from_end in (False, True):
+        with pytest.raises(FileNotFoundError):
+            local_store.store.read_bytes("link.bin", max_bytes=6, from_end=from_end)
+        with pytest.raises(FileNotFoundError):
+            local_store.store.read_bytes("linkdir/file.bin", max_bytes=6, from_end=from_end)
+        with pytest.raises(ValueError):
+            local_store.store.read_bytes("escape_link.bin", max_bytes=6, from_end=from_end)
+
+
 def test_contract_read_text(any_store: StoreFixture) -> None:
     check_read_text(any_store)
 
@@ -687,6 +713,91 @@ def test_cloud_holds_rejects_dir_and_not_found(tmp_path: Path, fake_rclone, monk
             ),
         )
         assert store.holds("file.txt", digest) is False
+
+
+def test_cloud_read_bytes_dir_raises_not_found_without_cat(
+    tmp_path: Path, fake_rclone, monkeypatch
+) -> None:
+    root = tmp_path / "cloud"
+    (root / "docs/empty_dir").mkdir(parents=True)
+    write(root, "docs/nonempty_dir/child.bin", b"child")
+
+    def fail_cat(*args, **kwargs):
+        raise AssertionError("rclone cat must not be invoked for directories")
+
+    monkeypatch.setattr("keepone.stores.cloud.run_rclone_bytes", fail_cat)
+
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+    for folder in ("docs/empty_dir", "docs/nonempty_dir"):
+        for size in (0, 16):
+            for from_end in (False, True):
+                with pytest.raises(FileNotFoundError):
+                    store.read_bytes(folder, max_bytes=size, from_end=from_end)
+
+
+def test_cloud_read_bytes_refuses_known_duplicates_without_cat(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    root = tmp_path / "cloud"
+    write(root, "dup.bin", b"0123456789")
+    write(root, "clean.bin", b"abcdefghij")
+    (root / ".fake-rclone-duplicates").write_text("dup.bin\n")
+
+    def fail_cat(*args, **kwargs):
+        raise AssertionError("rclone cat must not be invoked for duplicate cloud paths")
+
+    # Case 1: after list_entries()
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    list(store.list_entries())
+    assert store.duplicate_paths == frozenset({"dup.bin"})
+    with fake_rclone.context() as mp:
+        mp.setattr(cloud_mod, "run_rclone_bytes", fail_cat)
+        for from_end in (False, True):
+            with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+                store.read_bytes("dup.bin", max_bytes=4, from_end=from_end)
+
+    # Case 2: inside batch_listing() on a fresh store instance
+    fresh = GoogleDriveStore(id=2, name="gd-fresh", provider="gdrive", root=str(root))
+    with fresh.batch_listing():
+        with fake_rclone.context() as mp:
+            mp.setattr(cloud_mod, "run_rclone_bytes", fail_cat)
+            for from_end in (False, True):
+                with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+                    fresh.read_bytes("dup.bin", max_bytes=4, from_end=from_end)
+        # Clean file still reads normally inside batch_listing().
+        assert fresh.read_bytes("clean.bin", max_bytes=4, from_end=True) == b"ghij"
+
+
+def test_cloud_read_bytes_dispatches_head_vs_tail_and_skips_cat_for_zero(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    import keepone.stores.cloud as cloud_mod
+
+    root = tmp_path / "cloud"
+    write(root, "sample.bin", b"0123456789abcdef")
+
+    real_run_bytes = cloud_mod.run_rclone_bytes
+    cat_calls: list[list[str]] = []
+
+    def spy_run_bytes(args: list[str], *, check: bool = True):
+        cat_calls.append(list(args))
+        return real_run_bytes(args, check=check)
+
+    fake_rclone.setattr(cloud_mod, "run_rclone_bytes", spy_run_bytes)
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+
+    assert store.read_bytes("sample.bin", max_bytes=5, from_end=False) == b"01234"
+    assert cat_calls[-1][:3] == ["cat", "--head", "5"]
+
+    assert store.read_bytes("sample.bin", max_bytes=5, from_end=True) == b"bcdef"
+    assert cat_calls[-1][:3] == ["cat", "--tail", "5"]
+
+    cat_calls.clear()
+    assert store.read_bytes("sample.bin", max_bytes=0, from_end=False) == b""
+    assert store.read_bytes("sample.bin", max_bytes=0, from_end=True) == b""
+    assert cat_calls == []
 
 
 def test_cloud_read_text_dir_raises_not_found_without_cat(

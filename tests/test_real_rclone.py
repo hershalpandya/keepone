@@ -28,13 +28,14 @@ from store_contract_checks import (
     check_move,
     check_prune_empty_dirs,
     check_quarantine,
+    check_read_bytes,
     check_read_text,
     check_verify,
 )
 
 from keepone.catalog import Catalog, remote_join
 from keepone.cli import main as cli_main
-from keepone.cloud import parse_modtime, run_rclone
+from keepone.cloud import parse_modtime, run_rclone, run_rclone_bytes
 from keepone.organize import ORGANIZE_PLAN_FIELDS
 from keepone.organize_exec import apply_organize_plan, undo_organize_run
 from keepone.stores.cloud import RcloneCloudStore
@@ -94,6 +95,10 @@ def test_real_rclone_quarantine(real_store: StoreFixture) -> None:
 
 def test_real_rclone_verify(real_store: StoreFixture) -> None:
     check_verify(real_store)
+
+
+def test_real_rclone_read_bytes(real_store: StoreFixture) -> None:
+    check_read_bytes(real_store)
 
 
 def test_real_rclone_read_text(real_store: StoreFixture) -> None:
@@ -200,6 +205,53 @@ def test_probe_exit_codes_missing_dir_vs_file(tmp_path: Path, real_rclone_config
 
     for label, rc, expected_rc in results:
         assert rc == expected_rc, f"{label}: expected rc={expected_rc}, got {rc}"
+
+
+def test_probe_cat_tail_contract(tmp_path: Path, real_rclone_config: Path) -> None:
+    del real_rclone_config
+    root = tmp_path / "remote"
+    payload = bytes(range(256))
+    write(root, "sample.bin", payload)
+    write(root, "empty.bin", b"")
+    (root / "empty_dir").mkdir()
+    write(root, "nonempty_dir/child.bin", b"child")
+
+    # Positive --tail smaller than file, equal to file, and larger than file (clamping).
+    for n, expected in (
+        (10, payload[-10:]),
+        (len(payload), payload),
+        (len(payload) + 50, payload),
+    ):
+        proc = run_rclone_bytes(["cat", "--tail", str(n), _remote(root, "sample.bin")], check=False)
+        print(f"PROBE cat_tail [n={n}]: rc={proc.returncode} len={len(proc.stdout)}")
+        assert proc.returncode == 0
+        assert proc.stdout == expected
+
+    # Positive --tail on empty file.
+    empty_proc = run_rclone_bytes(["cat", "--tail", "10", _remote(root, "empty.bin")], check=False)
+    print(f"PROBE cat_tail [empty]: rc={empty_proc.returncode} len={len(empty_proc.stdout)}")
+    assert empty_proc.returncode == 0
+    assert empty_proc.stdout == b""
+
+    # --tail on missing file returns exit code 3.
+    missing_proc = run_rclone_bytes(
+        ["cat", "--tail", "10", _remote(root, "missing.bin")], check=False
+    )
+    print(
+        f"PROBE cat_tail [missing]: rc={missing_proc.returncode} "
+        f"stderr={missing_proc.stderr.strip()!r}"
+    )
+    assert missing_proc.returncode == 3
+
+    # --tail on directories returns exit code 0 and empty stdout.
+    for rel in ("empty_dir", "nonempty_dir"):
+        dir_proc = run_rclone_bytes(["cat", "--tail", "10", _remote(root, rel)], check=False)
+        print(
+            f"PROBE cat_tail [dir={rel}]: rc={dir_proc.returncode} "
+            f"stdout={dir_proc.stdout!r}"
+        )
+        assert dir_proc.returncode == 0
+        assert dir_proc.stdout == b""
 
 
 def test_probe_lsjson_stat_shapes(tmp_path: Path, real_rclone_config: Path) -> None:

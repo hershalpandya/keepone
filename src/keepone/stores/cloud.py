@@ -546,18 +546,23 @@ class RcloneCloudStore(Store):
                 raise
         return dst_norm
 
-    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+    def read_bytes(
+        self, rel_path: str, *, max_bytes: int = 262144, from_end: bool = False
+    ) -> bytes:
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
         self._require_available()
         rel_norm = self._validate_rel_path(rel_path)
+        if self.is_duplicate(rel_norm):
+            raise DuplicateCloudPathError(duplicate_path_message(rel_norm))
         entry = self._stat_path(rel_norm)
         if entry is None or entry.get("IsDir"):
             raise FileNotFoundError(f"file not found: {rel_path}")
         if max_bytes == 0:
-            return ""
+            return b""
+        flag = "--tail" if from_end else "--head"
         proc = run_rclone_bytes(
-            ["cat", "--head", str(max_bytes), remote_join(self.root, rel_norm)],
+            ["cat", flag, str(max_bytes), remote_join(self.root, rel_norm)],
             check=False,
         )
         if proc.returncode != 0:
@@ -568,7 +573,7 @@ class RcloneCloudStore(Store):
             ):
                 raise FileNotFoundError(f"file not found: {rel_path}")
             raise RuntimeError(f"rclone cat failed ({proc.returncode}): {detail}")
-        return proc.stdout[:max_bytes].decode("utf-8", errors="replace")
+        return proc.stdout[-max_bytes:] if from_end else proc.stdout[:max_bytes]
 
     @contextmanager
     def _open_lsjson(
