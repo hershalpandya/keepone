@@ -16,22 +16,22 @@ speeds) are explained in [STORAGE.md](STORAGE.md).
 ```mermaid
 flowchart LR
     subgraph Home["Home"]
-        subgraph Dell["Old Dell PC · Ubuntu (KeepOne workstation)"]
+        subgraph Hub["Linux PC · Ubuntu (optional KeepOne workstation)"]
             CLI["keepone CLI<br/>(Python stdlib)"]
             DB[("catalog.db<br/>SQLite")]
             RC["rclone"]
             CLI --- DB
             CLI -->|"subprocess"| RC
         end
-        SSD[["SSD 1 TB<br/>USB"]]
-        HDD[["HDD 1 TB<br/>USB"]]
-        MAC["Mac<br/>(optional: run KeepOne here too)"]
+        SSD[["SSD (e.g. 1 TB)<br/>USB"]]
+        HDD[["HDD (e.g. 1 TB)<br/>USB"]]
+        MAC["Laptop<br/>(optional: run KeepOne here too)"]
     end
     subgraph Cloud["Cloud (off-site)"]
-        GD[("Google Drive<br/>Google One 2 TB<br/>= cloud Master<br/>MD5 · SHA-1 · SHA-256")]
+        GD[("Google Drive<br/>= cloud Master<br/>MD5 · SHA-1 · SHA-256")]
         OD[("OneDrive<br/>QuickXorHash")]
     end
-    NC[("Nextcloud on Dell<br/>(optional, later)")]
+    NC[("Nextcloud on hub<br/>(optional, later)")]
 
     CLI -->|"read / hash / quarantine"| SSD
     CLI -->|"read / hash / quarantine"| HDD

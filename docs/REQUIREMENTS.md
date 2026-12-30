@@ -19,11 +19,11 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| S1 | Cover **20 years** of personal data spread over: **1 TB SSD** (USB, ~70 % full), **1 TB HDD** (USB, ~70 % full), **Google Drive**, **OneDrive**. | ✅ all four can be catalogued |
+| S1 | Cover a large personal archive (e.g. decades of files) spread over external drives (**1 TB SSD**, **1 TB HDD**), **Google Drive**, and **OneDrive**. | ✅ all four can be catalogued |
 | S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe works on any type · 🟡 organising: music, films and shows need Slice 3 metadata |
-| S3 | Work with **very limited space on the laptop** (~30 GB free on the Mac). Never require downloading everything to one place. | ✅ catalog only; cloud fingerprints read without download; uploads stream from the drive |
+| S3 | Work with **very limited free space on a laptop** (e.g. ~30 GB free). Never require downloading everything to one place. | ✅ catalog only; cloud fingerprints read without download; uploads stream from the drive |
 | S4 | New storage may be **bought**: extra cloud storage as a "playground" and as the **final consolidated location**. | ✅ Google One 2 TB (chosen) |
-| S5 | An **old Dell PC** (wiped, Ubuntu) may be used as part of the setup. | 📐 start on Mac; Dell optional later |
+| S5 | An **always-on Linux PC** (e.g. Ubuntu) may be used as a hub as part of the setup. | 📐 start on laptop; dedicated hub optional later |
 | S6 | **Nextcloud** may be considered. | 📐 optional later, as an extra copy only (not off-site) |
 
 ## 2. Finding duplicates
@@ -87,7 +87,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 |----|-------------|--------|
 | P1 | **Python** based. | ✅ Python ≥ 3.11; the core uses only the standard library |
 | P2 | A **proper repository with proper tests**. | ✅ pytest suite; fake drives, fake `rclone`, and CI `@pytest.mark.real_rclone` tests against a pinned `rclone` local-folder remote (never real data) |
-| P3 | **Private** Git repository. | ✅ github.com/hershalpandya/keepone (private); GitHub Actions runs the checks |
+| P3 | **Git repository with CI** on GitHub. | ✅ github.com/hershalpandya/keepone; GitHub Actions runs the checks |
 | P4 | **Reuse existing tools and libraries**; build only what is missing. | ✅ rclone for every cloud operation; research recorded in PLAN.md §7 |
 | P5 | Eventually usable by **family members**. | 📐 simple CLI now; local web page / GUI later (v0.4) |
 | P6 | Architecture documented with **diagrams** (Mermaid). | ✅ ARCHITECTURE.md |
@@ -100,7 +100,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Decision | Resolution |
 |----|----------|------------|
 | Q1 | Which cloud to buy as the Master? | ✅ **Google One 2 TB** (`gdrive:KeepOne Library/`). |
-| Q2 | Hub computer? | ✅ **Start on Mac** (Dell optional later). |
+| Q2 | Hub computer? | ✅ **Start on laptop (macOS)** (dedicated Linux hub optional later). |
 | Q3 | Format of SSD/HDD & storage API. | ❓ Drive formats (likely FAT/FAT32) to be confirmed; `keepone stores` shows them. ✅ Common `Store` base class built. |
 | Q4 | Top-level library layout (`Photos / Videos / Music / Documents / Code / Software / Bundles / _Review` inside `gdrive:KeepOne Library/`). | ✅ Confirmed; `Bundles` was added in Slice 2. |
 | Q5 | Run Immich and/or Paperless-ngx? | ✅ **Out of scope.** |

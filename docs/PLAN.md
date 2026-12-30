@@ -1,4 +1,4 @@
-# KeepOne — plan for consolidating 20 years of files
+# KeepOne — consolidation and organisation plan
 
 Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 **PLAN.md** (this file: strategy and phases) ·
@@ -27,7 +27,7 @@ and OneDrive OAuth smoke testing remains for the owner before any real data.
 1. Confirm how each drive is formatted when plugged in: add it as a Store and run
    `keepone stores`, or run `diskutil info /Volumes/<name>`.
 2. Measure the home **upload** speed ([STORAGE.md §3.5](STORAGE.md#35-upload-speed-is-the-real-bottleneck)).
-3. Install rclone on the Mac and connect Google Drive and OneDrive (`rclone config`).
+3. Install rclone locally and connect Google Drive and OneDrive (`rclone config`).
 4. Run the **real Google Drive smoke test** on a small throwaway folder using the checklist in
    [USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist).
 5. Run the **read-only** inventory (Phase 1) and `keepone report`.
@@ -86,7 +86,7 @@ which copy to keep* — never to decide *whether* two files are the same.
 
 ## 2. You do not need to download everything
 
-The trick that makes this work with ~30 GB free on the laptop:
+The trick that makes this work even with limited free space on a laptop (e.g. ~30 GB):
 
 | Location            | How we get a content fingerprint                  | Download needed? |
 |---------------------|---------------------------------------------------|------------------|
@@ -115,9 +115,11 @@ reported separately and left alone.
 **Consolidating** (ending up with one clean, organised copy of everything)
 needs a destination big enough for the unique data:
 
+For example, with two partially full 1 TB drives plus cloud storage:
+
 * SSD ~700 GB used + HDD ~700 GB used + Google Drive + OneDrive.
 * Worst case (nothing is a duplicate) that is 1.4 TB plus whatever is in the cloud.
-* Realistically, 20 years of copies usually shrink by 30–60 % after dedupe.
+* Realistically, decades of copies usually shrink by 30–60 % after dedupe.
 
 ### Chosen direction (Dec 2026): a cloud Master, then refill the old drives
 
@@ -132,8 +134,8 @@ HDD and copy the clean library back onto them.
   downloading, so KeepOne can prove each upload is byte-identical.
 * Part of the data is already there, so it does not need uploading again.
 * The family can browse it (Photos, Drive app, sharing) with no extra tools.
-* Uploads go straight from the USB drive to the cloud, so the laptop's
-  ~30 GB free space is never used for staging.
+* Uploads go straight from the USB drive to the cloud, so a laptop's
+  limited free space is never used for staging.
 * Limit: Google caps uploads at about **750 GB per day**, so 1.4 TB takes
   2–3 days of uploading. That is fine.
 
@@ -166,35 +168,35 @@ bigger than about 900 GB, one old 1 TB drive cannot hold a full copy. Run
 4. Keep the cloud copy. That is the 3-2-1 rule: 3 copies, 2 kinds of
    media, 1 off-site.
 
-### The old Dell PC (Ubuntu) and Nextcloud
+### An always-on Linux PC (Ubuntu) and Nextcloud
 
-**Recommended use: make the Dell the always-on "KeepOne workstation".**
+**Recommended use: make a dedicated Ubuntu PC the always-on "KeepOne workstation".**
 
-* Hashing about 1.4 TB over USB and uploading for 2–3 days would tie up the
-  Mac. The Dell can do it unattended, with the external drives plugged into
+* Hashing ~1.4 TB over USB and uploading for 2–3 days would tie up a
+  laptop. A dedicated Linux hub can do it unattended, with external drives plugged into
   it.
-* **Linux reads and writes NTFS drives**, which macOS cannot. If the old
-  drives are NTFS, only the Dell can quarantine files on them.
+* **Linux reads and writes NTFS drives**, which macOS cannot. If any old
+  drives are NTFS, a Linux hub can quarantine files on them.
 * KeepOne uses only the Python standard library plus rclone, so it runs on
-  Ubuntu as-is. The catalog lives on the Dell's internal disk.
+  Ubuntu as-is. The catalog lives on the hub's internal disk.
 * Check for **USB 3** ports (blue). Old USB 2 tops out around 35 MB/s, which
   means about 11 hours per full read of a 1.4 TB set. A cheap USB 3 PCIe card
   fixes that in a desktop.
-* An old desktop often has free 3.5" bays. An internal 4 TB HDD is cheaper
+* A desktop often has free 3.5" bays. An internal 4 TB HDD is cheaper
   than an external one and gives a real local Master or Backup.
 
-**Nextcloud on the Dell: possible, but not as the only "final" copy.**
+**Nextcloud on a home server: possible, but not as the only "final" copy.**
 
 * Good: a private Google-Drive-like web UI and app for the family, no
   subscription, and rclone supports it with MD5/SHA-1 checksums.
-* But it sits in your house. Fire, theft or a dead old PC takes it and any
+* But it sits in your house. Fire, theft or a dead PC takes it and any
   drives next to it, so it is **not off-site**. It also needs upkeep
   (updates, backups of its database, and care if exposed to the internet).
-  Its storage is only as big as the disks inside the Dell.
-* Verdict: start without it. Use Google One as the off-site Master and the
-  Dell as the worker. If the family later wants a private home cloud, add
+  Its storage is only as big as the disks inside the machine.
+* Verdict: start without it. Use Google One as the off-site Master and a
+  Linux hub as the worker. If you later want a private home cloud, add
   Nextcloud (or plain Samba file sharing, which is simpler) on a big internal
-  disk in the Dell as an *extra* copy. KeepOne treats it as just another
+  disk as an *extra* copy. KeepOne treats it as just another
   rclone Store.
 
 ### Alternative: a new local disk
@@ -400,7 +402,7 @@ recorded with its **origin** so you can see why a file got a tag:
 | `found-on` | which drive or cloud each copy was found on | — |
 | `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file | `location` from GPS via **reverse_geocoder** (offline) |
 
-The trick that makes this work at 20-year scale: **every copy contributes.**
+The trick that makes this work at multi-decade scale: **every copy contributes.**
 The same photo may be `Camera Roll/IMG_1234.jpg` on OneDrive (says nothing) and
 `Backup 2012/Paris Trip 2014/IMG_1234.jpg` on the HDD (says a lot). Because
 KeepOne knows both are the same content, the best folder names from *all*
@@ -481,7 +483,7 @@ school or job, and code by project.
    organised layout onto the wiped SSD/HDD.
 4. **Metadata belongs to the content.** Dates and tags are stored per
    SHA-256, not per path. All copies of a photo share them, and the
-   *oldest* modification time seen on *any* copy across 20 years of drives
+   *oldest* modification time seen on *any* copy across all scanned drives
    is kept as a fallback date. That is usually closer to the truth than
    any single copy's date.
 5. **Unsure means a review folder, never a guess.** Files no rule can place
@@ -515,7 +517,7 @@ Until then every video uses the `Videos/Home/` template.
 #### "By school, by job": your rules file
 
 No file metadata says "this belongs to my university" or "this belongs to
-my job at X". The old folder names usually do, scattered across 20 years
+my job at X". The old folder names usually do, scattered across years
 of copies. So:
 
 1. `keepone tags suggest` lists the most frequent folder names in the
@@ -621,7 +623,7 @@ and write code only for the glue none of them provide.
 | Library | Decision |
 |---------|----------|
 | `hashlib` (stdlib) | **Use** for SHA-256 / MD5 / SHA-1. Hashing is limited by USB-disk speed (≈100–150 MB/s for the HDD), not CPU, so faster hashes (BLAKE3, xxHash) buy nothing and would not match the cloud hashes anyway. |
-| `quickxorhash` (PyPI, C extension) | **Test-only cross-check.** Our pure-Python version gives identical digests and measured ~3× faster on this Mac (346 vs 114 MB/s), and avoids a compiled dependency for family installs. |
+| `quickxorhash` (PyPI, C extension) | **Test-only cross-check.** Our pure-Python version gives identical digests and measured ~3× faster in local benchmarks (346 vs 114 MB/s), and avoids a compiled dependency for end-user installs. |
 | `sqlite3` (stdlib) | **Use** for the catalog: one file, zero setup, robust. (DuckDB considered; unnecessary at this scale.) |
 | `pytest` | **Use** for tests (dev dependency). |
 | `send2trash` | Not used: our same-drive quarantine is journaled and supports `undo`. |
