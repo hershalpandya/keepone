@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from store_contract_checks import check_rclone_cat
 
 from keepone.cloud import rclone_available
 
@@ -256,61 +257,24 @@ def test_lsjson_recursive_emits_empty_dirs_unless_files_only(
 
 
 # ---------------------------------------------------------------------------
-# 3. cat on directory
+# 3. cat
 # ---------------------------------------------------------------------------
 
 
-def test_cat_on_directories_returns_zero_empty_stdout(tmp_path: Path, fake_rclone: Any) -> None:
+def test_cat_matches_shared_rclone_contract(tmp_path: Path, fake_rclone: Any) -> None:
     del fake_rclone
-    empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    non_empty_dir = tmp_path / "nonempty"
-    _write(non_empty_dir, "file.bin", b"0123456789abcdef")
-
-    for d in (empty_dir, non_empty_dir):
-        plain = subprocess.run(["rclone", "cat", str(d)], capture_output=True)
-        assert plain.returncode == 0
-        assert plain.stdout == b""
-
-        head = subprocess.run(["rclone", "cat", "--head", "10", str(d)], capture_output=True)
-        assert head.returncode == 0
-        assert head.stdout == b""
-
-        tail = subprocess.run(["rclone", "cat", "--tail", "10", str(d)], capture_output=True)
-        assert tail.returncode == 0
-        assert tail.stdout == b""
+    root = tmp_path / "remote"
+    check_rclone_cat(root, str(root))
 
 
-def test_cat_tail_slices_empty_and_missing(
+def test_cat_missing_file_exit_code_override(
     tmp_path: Path, fake_rclone: pytest.MonkeyPatch
 ) -> None:
-    sample = _write(tmp_path, "sample.bin", b"0123456789abcdef")
-    empty = _write(tmp_path, "empty.bin", b"")
-    missing = tmp_path / "missing.bin"
-
-    for n, expected in (
-        ("5", b"bcdef"),
-        ("16", b"0123456789abcdef"),
-        ("100", b"0123456789abcdef"),
-    ):
-        proc = subprocess.run(["rclone", "cat", "--tail", n, str(sample)], capture_output=True)
-        assert proc.returncode == 0
-        assert proc.stdout == expected
-
-    empty_proc = subprocess.run(["rclone", "cat", "--tail", "10", str(empty)], capture_output=True)
-    assert empty_proc.returncode == 0
-    assert empty_proc.stdout == b""
-
-    default_missing = subprocess.run(
-        ["rclone", "cat", "--tail", "10", str(missing)], capture_output=True
-    )
-    assert default_missing.returncode == 3
-
     fake_rclone.setenv("FAKE_RCLONE_MISSING_FILE_RC", "4")
-    override_missing = subprocess.run(
-        ["rclone", "cat", "--tail", "10", str(missing)], capture_output=True
+    proc = subprocess.run(
+        ["rclone", "cat", "--tail", "10", str(tmp_path / "missing.bin")], capture_output=True
     )
-    assert override_missing.returncode == 4
+    assert proc.returncode == 4
 
 
 # ---------------------------------------------------------------------------
