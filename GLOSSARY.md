@@ -36,6 +36,10 @@ _Avoid_: Path history, original path, old path, provenance
 A `facet:value` label attached to a **Content Key** (such as `person:Mom` or `school:UCLA`) with a recorded origin (`auto`, `rule`, or `manual`) so a file lives in one folder in the **Library** but is searchable in many ways.
 _Avoid_: Label, keyword, metadata
 
+**Media Metadata**:
+Embedded or filename-derived facts about a media file (such as capture date, camera, GPS coordinates, music artist or album, or movie and TV release details) cached per **Content Key** in the **Catalog** and projected into **Tags** without modifying the original file.
+_Avoid_: EXIF cache, media tags, file properties
+
 **Atomic Folder**:
 A directory whose files belong together as a single indivisible unit (such as a code repository or a folder marked with `.keepone-bundle`) and must be consolidated, protected from duplicate cleanup, and moved intact in the **Library** rather than split by file type.
 _Avoid_: Project folder, bundle, package
