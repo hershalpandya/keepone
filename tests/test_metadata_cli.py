@@ -394,6 +394,16 @@ def test_without_exiftool_it_says_so_and_still_geocodes(env, monkeypatch, add_ge
     assert key(photo(1)) not in env.rows()
 
 
+def test_an_unsafe_exiftool_is_reported_and_never_given_a_file(env, monkeypatch):
+    env.drive("ssd", {"a.jpg": PARIS})
+    monkeypatch.setenv("FAKE_EXIFTOOL_VERSION", "12.37")
+    out = env.run("metadata")
+    assert "Nothing inspected: exiftool 12.37 is not supported: before 12.38" in out
+    assert "can make it run commands" in out
+    assert env.reads() == []
+    assert env.rows() == {}
+
+
 def test_geocoding_later_needs_no_drive(env, add_geocoder):
     env.drive("ssd", {"a.jpg": PARIS})
     add_geocoder(data_file=False)  # importing it would download the city data

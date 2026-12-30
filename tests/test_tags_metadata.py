@@ -4,7 +4,11 @@ import json
 import subprocess
 from datetime import UTC, datetime
 
+import pytest
+
+from keepone.catalog import Catalog
 from keepone.metadata import MediaMetadata, save_metadata
+from keepone.organize import build_organize_plan
 from keepone.tags import add_tags, export_tags, find_items, import_tags, remove_tags, show_tags
 from keepone.tags_auto import auto_tag
 
@@ -19,8 +23,8 @@ def _add(catalog, rel_path, store="ssd", size=10, **hashes):
     catalog.upsert_file(catalog.store(store).id, rel_path, size, MTIME, hashes=hashes)
 
 
-def _cache(catalog, content_key="sha256:a", **values):
-    save_metadata(catalog, MediaMetadata(content_key, **values))
+def _cache(catalog, content_key="sha256:a", *, exif_checked=1, **values):
+    save_metadata(catalog, MediaMetadata(content_key, exif_checked=exif_checked, **values))
     catalog.commit()
 
 
@@ -146,3 +150,118 @@ def test_projection_reads_only_the_catalog_and_round_trips_as_tags(catalog, tmp_
     import_tags(catalog, out)
     assert _tags(catalog)["camera"] == ["Acme One (auto)"]
     assert _tags(catalog)["location"] == ["Springfield, US (auto)"]
+
+
+@pytest.fixture
+def imported(catalog, tmp_path):
+    """Send content ``a``, tagged from its metadata, to a new Catalog that has not inspected it."""
+    others = []
+
+    def send(*, path="Camera/IMG_1.jpg", other_path=DATED, tag_first=False, **cached):
+        _add(catalog, path, sha256="a")
+        _cache(catalog, **cached)
+        _auto(catalog)
+        out = tmp_path / "tags.jsonl"
+        export_tags(catalog, out)
+
+        other = Catalog(tmp_path / "other.db")
+        others.append(other)
+        (tmp_path / "hdd").mkdir()
+        other.add_store("hdd", str(tmp_path / "hdd"), provider="hdd", priority=1)
+        _add(other, other_path, store="hdd", sha256="a")
+        if tag_first:
+            _auto(other)
+        import_tags(other, out)
+        return other
+
+    yield send
+    for other in others:
+        other.close()
+
+
+ELSEWHERE = {
+    "taken_year": 2015, "taken_month": 7, "camera": "Acme One", "location": "Springfield, US"
+}
+
+
+def _planned(catalog):
+    (row,) = build_organize_plan(catalog, store_name="hdd").rows
+    return row.dst_path
+
+
+@pytest.mark.parametrize("tag_first", [False, True], ids=["fresh", "already tagged from its name"])
+def test_imported_metadata_tags_last_until_the_content_is_inspected_here(imported, tag_first):
+    other = imported(tag_first=tag_first, **ELSEWHERE)
+
+    for _ in range(2):
+        _auto(other)
+        tags = _tags(other)
+        assert _date(other) == (["2015 (auto)"], ["07 (auto)"])
+        assert tags["camera"] == ["Acme One (auto)"]
+        assert tags["location"] == ["Springfield, US (auto)"]
+        assert tags["found-on"] == ["hdd (auto)", "ssd (auto)"]  # still computed
+        assert _planned(other).startswith("Photos/2015/2015-07")
+
+    _cache(other, taken_year=2016, taken_month=8, camera="Acme Two")
+    _auto(other)
+    tags = _tags(other)
+    assert _date(other) == (["2016 (auto)"], ["08 (auto)"])
+    assert tags["camera"] == ["Acme Two (auto)"]
+    assert "location" not in tags
+    assert _planned(other).startswith("Photos/2016/2016-08")
+
+
+@pytest.mark.parametrize(
+    ("taken", "expected"),
+    [
+        ({"taken_year": 2015, "taken_month": 7}, (["2015 (auto)"], ["07 (auto)"])),
+        ({}, (["2018 (auto)"], ["01 (auto)"])),  # the sender dated it from its name
+    ],
+)
+def test_an_imported_date_replaces_the_one_guessed_here_before(imported, taken, expected):
+    other = imported(
+        path=DATED, other_path="x.jpg", tag_first=True, camera="Acme One", **taken
+    )
+    assert _date(other)[0] == sorted(["2021 (auto)", *expected[0]])  # both, until settled
+    for _ in range(2):
+        _auto(other)
+        assert _date(other) == expected
+
+
+def test_inspecting_and_finding_nothing_removes_imported_metadata_tags(imported):
+    other = imported(**ELSEWHERE)
+    _cache(other)
+    _auto(other)
+    assert _date(other) == (["2018 (auto)"], ["01 (auto)"])
+    assert not {"camera", "location"} & _tags(other).keys()
+
+
+@pytest.mark.parametrize("known", ["camera", "location"])
+def test_either_tag_marks_imported_metadata_even_beside_an_uninspected_row(imported, known):
+    other = imported(taken_year=2015, taken_month=7, **{known: ELSEWHERE[known]})
+    _cache(other, exif_checked=0, audio_checked=1, geo_checked=1)  # another extractor's row
+    _auto(other)
+    assert _date(other) == (["2015 (auto)"], ["07 (auto)"])
+    assert _tags(other)[known] == [f"{ELSEWHERE[known]} (auto)"]
+
+
+def test_manual_rule_and_removed_tags_beat_imported_metadata_tags(imported, tmp_path):
+    other = imported(**ELSEWHERE)
+    add_tags(other, "sha256:a", ["year:1999"])
+    remove_tags(other, "sha256:a", ["location:springfield, us"])
+    rules = tmp_path / "rules.toml"
+    rules.write_text('[tags.month]\n"12" = ["2019-03 Trip"]\n')
+    _auto(other, rules_path=rules)
+    assert _date(other) == (["1999 (manual)"], ["12 (rule)"])
+    assert _tags(other)["camera"] == ["Acme One (auto)"]
+    assert "location" not in _tags(other)
+
+
+def test_a_second_import_replaces_the_camera(imported, catalog, tmp_path):
+    other = imported(**ELSEWHERE)
+    _cache(catalog, **{**ELSEWHERE, "camera": "Acme Two"})
+    _auto(catalog)
+    export_tags(catalog, tmp_path / "again.jsonl")
+    import_tags(other, tmp_path / "again.jsonl")
+    _auto(other)
+    assert _tags(other)["camera"] == ["Acme Two (auto)"]

@@ -101,7 +101,11 @@ def find_exiftool() -> ExifToolStatus:
         return ExifToolStatus(exe, None, "exiftool could not run")
     if (int(match[1]), int(match[2])) < MIN_EXIFTOOL:
         need = ".".join(str(part) for part in MIN_EXIFTOOL)
-        return ExifToolStatus(exe, version, f"exiftool {version} is too old, need {need}+")
+        problem = (
+            f"exiftool {version} is not supported: before {need}, a crafted file or file name"
+            " can make it run commands"
+        )
+        return ExifToolStatus(exe, version, problem)
     return ExifToolStatus(exe, version, None)
 
 

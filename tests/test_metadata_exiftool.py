@@ -130,7 +130,11 @@ def test_a_missing_or_unreadable_file_gets_no_answer_and_the_process_lives_on(
 @pytest.mark.parametrize(
     ("version", "problem"),
     [
-        ("12.37", "exiftool 12.37 is too old, need 12.38+"),
+        (
+            "12.37",
+            "exiftool 12.37 is not supported: before 12.38, a crafted file or file name"
+            " can make it run commands",
+        ),
         ("12.38", None),
         ("perl: broken", "exiftool could not run"),
     ],

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog, KnownPath
 from .matching import Member
-from .metadata import metadata_by_key
+from .metadata import MediaMetadata, metadata_by_key
 from .tags import (
     SINGLE_VALUED_FACETS,
     _build_content_index,
@@ -30,6 +31,7 @@ from .tags_rules import default_rules_path, load_rules
 from .units import PHOTO_EXTS, VIDEO_EXTS
 
 _MIN_YEAR = 1970
+_METADATA_FACETS = frozenset({"year", "month", "camera", "location"})
 
 _EXT_TO_KIND: dict[str, str] = {}
 for _kind, _exts in (
@@ -267,6 +269,57 @@ def extract_date(
     return None, None
 
 
+def _imported_metadata_tags(
+    rows: Sequence[sqlite3.Row], meta: MediaMetadata | None
+) -> list[sqlite3.Row]:
+    """Active ``auto`` date, camera and location rows that were read in another Catalog.
+
+    Only Media Metadata gives an ``auto`` camera or location, so on content that was
+    never inspected here they came from an import, and the date with them.
+    """
+    if meta is not None and meta.exif_checked:
+        return []
+    found = [
+        r
+        for r in rows
+        if r["origin"] == "auto" and r["status"] == "active" and r["facet"] in _METADATA_FACETS
+    ]
+    return found if any(r["facet"] in ("camera", "location") for r in found) else []
+
+
+def _settle_imported(
+    rows: Sequence[sqlite3.Row],
+    *,
+    computed: tuple[str | None, str | None],
+    own: tuple[str | None, str | None],
+) -> dict[tuple[str, str], str]:
+    """Keep the imported values, but only one for a single-valued facet.
+
+    A date this Catalog would not derive itself was read from the content and wins. Next
+    is ``computed``, then ``own``, which is derived without the imported Known Paths.
+    The newest value settles a tie.
+    """
+    guess_rank = {
+        (facet, value): rank
+        for rank, date_tags in ((2, own), (1, computed))
+        for facet, value in zip(("year", "month"), date_tags, strict=True)
+    }
+    ranked = sorted(
+        rows,
+        key=lambda r: (
+            guess_rank.get((r["facet"], r["value"]), 0), -r["updated_at"], r["value_norm"]
+        ),
+    )
+    kept: dict[tuple[str, str], str] = {}
+    settled: set[str] = set()
+    for r in ranked:
+        if r["facet"] in SINGLE_VALUED_FACETS and r["facet"] in settled:
+            continue
+        settled.add(r["facet"])
+        kept[(r["facet"], r["value_norm"])] = r["value"]
+    return kept
+
+
 def auto_tag(
     catalog: Catalog,
     *,
@@ -309,28 +362,36 @@ def auto_tag(
 
         kind = classify_content_kind(all_paths)
 
+        existing_rows = list(
+            catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))
+        )
+        found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
+
+        auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
+        for store_name in found_on:
+            auto_desired[("found-on", store_name.casefold())] = store_name
+
         meta = metadata.get(ck)
         taken = None
         if meta is not None and meta.taken_year is not None:
             taken = (meta.taken_year, meta.taken_month)
         year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
-        found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
+        imported = _imported_metadata_tags(existing_rows, meta)
+        if imported:
+            # An earlier run may have dated this content from its own paths alone.
+            own = extract_date(ms, current_year=current_year)
+            auto_desired.update(_settle_imported(imported, computed=(year, month), own=own))
+        else:
+            projected = {
+                "year": year,
+                "month": month,
+                "camera": meta.camera if meta is not None else None,
+                "location": meta.location if meta is not None else None,
+            }
+            for facet, projected_value in projected.items():
+                if projected_value:
+                    auto_desired[(facet, projected_value.casefold())] = projected_value
 
-        auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
-        if year is not None:
-            auto_desired[("year", year.casefold())] = year
-        if month is not None:
-            auto_desired[("month", month.casefold())] = month
-        for store_name in found_on:
-            auto_desired[("found-on", store_name.casefold())] = store_name
-        if meta is not None:
-            for facet, cached in (("camera", meta.camera), ("location", meta.location)):
-                if cached:
-                    auto_desired[(facet, cached.casefold())] = cached
-
-        existing_rows = list(
-            catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))
-        )
         existing_by_key = {(r["facet"], r["value_norm"]): r for r in existing_rows}
         tombstones = {
             (r["facet"], r["value_norm"])
