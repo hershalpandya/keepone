@@ -371,27 +371,6 @@ def auto_tag(
         for store_name in found_on:
             auto_desired[("found-on", store_name.casefold())] = store_name
 
-        meta = metadata.get(ck)
-        taken = None
-        if meta is not None and meta.taken_year is not None:
-            taken = (meta.taken_year, meta.taken_month)
-        year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
-        imported = _imported_metadata_tags(existing_rows, meta)
-        if imported:
-            # An earlier run may have dated this content from its own paths alone.
-            own = extract_date(ms, current_year=current_year)
-            auto_desired.update(_settle_imported(imported, computed=(year, month), own=own))
-        else:
-            projected = {
-                "year": year,
-                "month": month,
-                "camera": meta.camera if meta is not None else None,
-                "location": meta.location if meta is not None else None,
-            }
-            for facet, projected_value in projected.items():
-                if projected_value:
-                    auto_desired[(facet, projected_value.casefold())] = projected_value
-
         existing_by_key = {(r["facet"], r["value_norm"]): r for r in existing_rows}
         tombstones = {
             (r["facet"], r["value_norm"])
@@ -418,6 +397,30 @@ def auto_tag(
                         continue
                     rule_single_facets.add(facet)
                 rule_desired[key] = value
+
+        meta = metadata.get(ck)
+        taken = None
+        if meta is not None and meta.taken_year is not None:
+            taken = (meta.taken_year, meta.taken_month)
+        year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
+        projected = {"year": year, "month": month}
+        imported = _imported_metadata_tags(existing_rows, meta)
+        if imported:
+            # An earlier run may have dated this content from its own paths alone.
+            own = extract_date(ms, current_year=current_year)
+            kept = _settle_imported(imported, computed=(year, month), own=own)
+            facets = {facet for facet, _ in kept}
+            if "year" in facets | manual_single_facets | rule_single_facets:
+                projected = {}
+            else:
+                # Without a year the imported month says little: derive the whole date here.
+                kept = {key: value for key, value in kept.items() if key[0] != "month"}
+            auto_desired.update(kept)
+        elif meta is not None:
+            projected |= {"camera": meta.camera, "location": meta.location}
+        for facet, projected_value in projected.items():
+            if projected_value:
+                auto_desired[(facet, projected_value.casefold())] = projected_value
 
         # Precedence: manual > rule > auto
         desired: dict[tuple[str, str], tuple[str, str]] = {}
@@ -471,7 +474,9 @@ def auto_tag(
                 )
                 tags_pruned += 1
 
-    # Prune stale active auto/rule tags for content keys no longer active/non-empty
+    # Prune stale active auto/rule tags for content keys no longer active/non-empty.
+    # Imported metadata tags wait for content that is not hashed here yet: unlike the
+    # others, they cannot be derived again.
     managed_keys = [
         r["content_key"]
         for r in catalog.db.execute(
@@ -480,13 +485,23 @@ def auto_tag(
         )
     ]
     for ck in managed_keys:
-        if ck not in active_non_empty:
-            cur = catalog.db.execute(
-                "DELETE FROM tags WHERE content_key = ?"
-                " AND origin IN ('auto', 'rule') AND status = 'active'",
-                (ck,),
-            )
-            tags_pruned += cur.rowcount
+        if ck in active_non_empty:
+            continue
+        rows = catalog.db.execute(
+            "SELECT * FROM tags WHERE content_key = ?"
+            " AND origin IN ('auto', 'rule') AND status = 'active'",
+            (ck,),
+        ).fetchall()
+        waiting: list[sqlite3.Row] = []
+        if ck not in idx.group_members and ck not in idx.conflict_keys:
+            waiting = _imported_metadata_tags(rows, metadata.get(ck))
+        for row in rows:
+            if row not in waiting:
+                catalog.db.execute(
+                    "DELETE FROM tags WHERE content_key = ? AND facet = ? AND value_norm = ?",
+                    (ck, row["facet"], row["value_norm"]),
+                )
+                tags_pruned += 1
 
     catalog.commit()
     return AutoTagResult(

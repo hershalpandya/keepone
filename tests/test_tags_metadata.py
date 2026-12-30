@@ -157,10 +157,12 @@ def imported(catalog, tmp_path):
     """Send content ``a``, tagged from its metadata, to a new Catalog that has not inspected it."""
     others = []
 
-    def send(*, path="Camera/IMG_1.jpg", other_path=DATED, tag_first=False, **cached):
+    def send(
+        *, path="Camera/IMG_1.jpg", other_path=DATED, tag_first=False, rules=None, **cached
+    ):
         _add(catalog, path, sha256="a")
         _cache(catalog, **cached)
-        _auto(catalog)
+        _auto(catalog, rules_path=rules)
         out = tmp_path / "tags.jsonl"
         export_tags(catalog, out)
 
@@ -168,7 +170,8 @@ def imported(catalog, tmp_path):
         others.append(other)
         (tmp_path / "hdd").mkdir()
         other.add_store("hdd", str(tmp_path / "hdd"), provider="hdd", priority=1)
-        _add(other, other_path, store="hdd", sha256="a")
+        if other_path is not None:
+            _add(other, other_path, store="hdd", sha256="a")
         if tag_first:
             _auto(other)
         import_tags(other, out)
@@ -265,3 +268,90 @@ def test_a_second_import_replaces_the_camera(imported, catalog, tmp_path):
     import_tags(other, tmp_path / "again.jsonl")
     _auto(other)
     assert _tags(other)["camera"] == ["Acme Two (auto)"]
+
+
+def test_imported_metadata_tags_wait_for_content_that_is_not_hashed_here_yet(imported):
+    other = imported(other_path=None, **ELSEWHERE)
+    _auto(other)
+    facets = {r["facet"] for r in other.db.execute("SELECT facet FROM tags")}
+    assert facets == {"camera", "location", "year", "month"}  # kind and found-on are recomputed
+
+    _add(other, DATED, store="hdd", sha256="a")
+    _auto(other)
+    assert _date(other) == (["2015 (auto)"], ["07 (auto)"])
+    assert _planned(other).startswith("Photos/2015/2015-07")
+
+
+@pytest.mark.parametrize("why", ["inspected here", "conflicting hashes", "empty"])
+def test_other_automatic_tags_go_when_the_content_does(imported, why):
+    other = imported(**ELSEWHERE)
+    if why == "inspected here":
+        _cache(other, **ELSEWHERE)
+        other.mark_missing(other.store("hdd").id, seen_before=float("inf"))
+    elif why == "empty":
+        _add(other, DATED, store="hdd", size=0, sha256="a")
+    else:
+        _add(other, "x.jpg", store="hdd", sha256="a", md5="same")
+        _add(other, "y.jpg", store="hdd", sha256="b", md5="same")
+    _auto(other)
+    assert other.db.execute("SELECT * FROM tags").fetchall() == []
+
+
+def _sender_rule(other, tmp_path):
+    pass  # the sender's rule Tags have no rule here
+
+
+def _own_rule(other, tmp_path):
+    rules = tmp_path / "own.toml"
+    rules.write_text('[tags.year]\n"2001" = ["2019-03 Trip"]\n')
+    _auto(other, rules_path=rules)
+    assert _date(other) == (["2001 (rule)"], ["07 (auto)"])
+
+
+def _by_hand(other, tmp_path):
+    add_tags(other, "sha256:a", ["year:1999"])
+    _auto(other)
+    assert _date(other) == (["1999 (manual)"], ["07 (auto)"])
+    remove_tags(other, "sha256:a", ["year:1999"])
+
+
+@pytest.mark.parametrize("lose_year", [_sender_rule, _own_rule, _by_hand])
+def test_without_an_imported_year_the_whole_date_is_derived_here(imported, tmp_path, lose_year):
+    rules = None
+    if lose_year is _sender_rule:
+        rules = tmp_path / "sender.toml"
+        rules.write_text('[tags.year]\n"2001" = ["Camera"]\n')
+    other = imported(rules=rules, **ELSEWHERE)
+    lose_year(other, tmp_path)
+    for _ in range(2):
+        _auto(other)
+        assert _date(other) == (["2018 (auto)"], ["01 (auto)"])
+        assert _tags(other)["camera"] == ["Acme One (auto)"]
+        assert _planned(other).startswith("Photos/2018/2018-01")
+
+
+@pytest.mark.parametrize("marker", [None, "rule", "removed"])
+def test_a_date_is_kept_only_beside_an_active_automatic_camera_or_location(
+    catalog, tmp_path, marker
+):
+    _add(catalog, DATED, sha256="a")
+    rules = tmp_path / "rules.toml"
+    rules.write_text('[tags.camera]\n"Rule Cam" = ["2019-03 Trip"]\n' if marker == "rule" else "")
+    if marker == "removed":
+        catalog.db.execute(
+            "INSERT INTO tags VALUES ('sha256:a', 'camera', 'X', 'x', 'auto', 'removed', 0)"
+        )
+    _auto(catalog, rules_path=rules)
+    catalog.db.execute("UPDATE files SET rel_path = 'IMG_20170304.jpg'")
+    _auto(catalog, rules_path=rules)
+    assert _date(catalog) == (["2017 (auto)"], ["03 (auto)"])
+
+
+def test_every_imported_location_is_kept(imported, catalog, tmp_path):
+    other = imported(**ELSEWHERE)
+    _cache(catalog, **{**ELSEWHERE, "location": "Shelbyville, US"})
+    _auto(catalog)
+    export_tags(catalog, tmp_path / "again.jsonl")
+    import_tags(other, tmp_path / "again.jsonl")
+    _auto(other)
+    assert _tags(other)["location"] == ["Shelbyville, US (auto)", "Springfield, US (auto)"]
