@@ -357,7 +357,9 @@ class LocalDiskStore(Store):
                 return True
         return False
 
-    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+    def read_bytes(
+        self, rel_path: str, *, max_bytes: int = 262144, from_end: bool = False
+    ) -> bytes:
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
         self._require_available()
@@ -377,7 +379,10 @@ class LocalDiskStore(Store):
             if not stat.S_ISREG(st.st_mode):
                 raise FileNotFoundError(f"file not found: {rel_path}")
             if max_bytes == 0:
-                return ""
+                return b""
+            if from_end:
+                offset = max(0, st.st_size - max_bytes)
+                os.lseek(fd, offset, os.SEEK_SET)
             chunks: list[bytes] = []
             remaining = max_bytes
             while remaining > 0:
@@ -386,7 +391,7 @@ class LocalDiskStore(Store):
                     break
                 chunks.append(chunk)
                 remaining -= len(chunk)
-            return b"".join(chunks).decode("utf-8", errors="replace")
+            return b"".join(chunks)
         finally:
             os.close(fd)
 

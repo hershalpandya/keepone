@@ -60,6 +60,7 @@ _VALUE_OPTIONS = frozenset(
         "--cutoff-mode",
         "--max-depth",
         "--head",
+        "--tail",
         "--retries",
         "--transfers",
     }
@@ -562,13 +563,17 @@ def run_main(
         if not path.exists():
             _write_text(err_stream, f"object not found: {path}\n")
             return _missing_rc(path, active_env, default=3)
-        if path.is_dir():
-            return 0
-        data = path.read_bytes()
-        head = opt(args, "--head")
-        if head is not None:
-            data = data[: int(head)]
-        out_stream.write(data)
+        # Like real rclone: a folder prints every file below it, --head/--tail limit each file
+        # separately, and 0 means no limit. Real rclone's order across folders is not fixed.
+        head = int(opt(args, "--head") or 0)
+        tail = int(opt(args, "--tail") or 0)
+        for file in [p for _, p in sorted(walk(path))] if path.is_dir() else [path]:
+            data = file.read_bytes()
+            if head > 0:
+                data = data[:head]
+            if tail > 0:
+                data = data[-tail:]
+            out_stream.write(data)
         out_stream.flush()
         return 0
 

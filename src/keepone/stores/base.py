@@ -61,7 +61,7 @@ class UnsupportedOperation(Exception):
 
 
 class DuplicateCloudPathError(RuntimeError):
-    """Raised when a cloud move touches an ambiguous duplicate path."""
+    """Raised when a cloud operation touches an ambiguous duplicate path."""
 
 
 class EmptyDirError(RuntimeError):
@@ -197,10 +197,15 @@ class Store(ABC):
             f"store {self.name!r} ({self.provider}) does not support quarantine"
         )
 
-    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+    def read_bytes(
+        self, rel_path: str, *, max_bytes: int = 262144, from_end: bool = False
+    ) -> bytes:
         raise UnsupportedOperation(
-            f"store {self.name!r} ({self.provider}) does not support reading text"
+            f"store {self.name!r} ({self.provider}) does not support reading bytes"
         )
+
+    def read_text(self, rel_path: str, max_bytes: int = 4096) -> str:
+        return self.read_bytes(rel_path, max_bytes=max_bytes).decode("utf-8", errors="replace")
 
     def _empty_dirs(self, src_dir: str) -> list[str]:
         """Return leaf empty directories relative to ``src_dir`` (none by default)."""
