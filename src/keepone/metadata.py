@@ -6,13 +6,31 @@ last inspected the content; 0 means never.
 
 from __future__ import annotations
 
+import importlib.util
 import sqlite3
 from collections.abc import Collection, Mapping
 from dataclasses import astuple, dataclass, fields, replace
+from importlib.machinery import ModuleSpec
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .catalog import Catalog
+
+# Capture dates start at 1970, but albums and films are older.
+_MIN_RELEASE_YEAR = 1900
+
+
+def valid_release_year(year: int | None, max_year: int) -> int | None:
+    """``year`` if an album or film can be from it, else None."""
+    return year if year is not None and _MIN_RELEASE_YEAR <= year <= max_year else None
+
+
+def find_extra(package: str) -> ModuleSpec | None:
+    """Find an optional package without importing it. None when it is not installed."""
+    try:
+        return importlib.util.find_spec(package)
+    except (ImportError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)

@@ -6,10 +6,10 @@ The package and its city data are local; nothing is sent over the network.
 from __future__ import annotations
 
 import importlib
-import importlib.util
 from collections.abc import Sequence
 from pathlib import Path
 
+from .metadata import find_extra
 from .metadata_exiftool import clean_text
 
 # Bump when a change here should make `keepone metadata` look places up again.
@@ -26,10 +26,7 @@ class GeocoderError(RuntimeError):
 
 def geocoder_problem() -> str | None:
     """Why geocoding cannot run, or None. Does not import the package."""
-    try:
-        spec = importlib.util.find_spec(_PACKAGE)
-    except (ImportError, ValueError):
-        spec = None
+    spec = find_extra(_PACKAGE)
     if spec is None or spec.origin is None:
         return "not installed"
     if not (Path(spec.origin).parent / _DATA_FILE).is_file():
