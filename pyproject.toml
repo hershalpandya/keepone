@@ -7,8 +7,14 @@ name = "keepone"
 version = "0.2.0"
 description = "Safely find and clean up byte-identical files across drives, Google Drive and OneDrive."
 readme = "README.md"
+license = {text = "GPL-3.0-or-later"}
 requires-python = ">=3.11"
 dependencies = []  # standard library only; rclone is an external tool for cloud Stores
+
+[project.urls]
+Homepage = "https://github.com/hershalpandya/keepone"
+Repository = "https://github.com/hershalpandya/keepone"
+Issues = "https://github.com/hershalpandya/keepone/issues"
 
 [project.optional-dependencies]
 dev = [
