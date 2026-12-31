@@ -277,6 +277,31 @@ def test_cat_missing_file_exit_code_override(
     assert proc.returncode == 4
 
 
+@pytest.mark.parametrize(("switch", "code"), [("CAT_FAIL", 1), ("CAT_SHORT", 0)])
+def test_cat_partial_output_switches_and_served_log(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch, switch: str, code: int
+) -> None:
+    _write(tmp_path, "cut.bin", b"0123456789")
+    _write(tmp_path, "whole.bin", b"0123456789")
+    log = tmp_path / "served.log"
+    fake_rclone.setenv(f"FAKE_RCLONE_{switch}", "cut")
+    fake_rclone.setenv("FAKE_RCLONE_SERVED_LOG", str(log))
+
+    def cat(name: str) -> tuple[int, bytes, bytes]:
+        proc = subprocess.run(
+            ["rclone", "cat", "--head", "8", str(tmp_path / name)], capture_output=True
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    rc, out, err = cat("cut.bin")
+    assert (rc, out, bool(err)) == (code, b"0123", bool(code))
+    assert cat("whole.bin") == (0, b"01234567", b"")
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        {"path": str(tmp_path / "cut.bin"), "bytes": 4},
+        {"path": str(tmp_path / "whole.bin"), "bytes": 8},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 4. Google Docs fixture
 # ---------------------------------------------------------------------------

@@ -1,11 +1,12 @@
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import write
-from fake_exiftool import AWKWARD_NAMES, fake_media
+from fake_exiftool import AWKWARD_NAMES, fake_media, fake_movie
 
 from keepone.metadata_exiftool import (
     ExifFields,
@@ -14,6 +15,7 @@ from keepone.metadata_exiftool import (
     NoAnswerError,
     find_exiftool,
     parse_exif,
+    read_buffer,
 )
 
 
@@ -125,6 +127,79 @@ def test_a_missing_or_unreadable_file_gets_no_answer_and_the_process_lives_on(
             tool.read(locked)
         assert tool.read(photo(tmp_path, "a.jpg"))["Model"] == "X1"
     assert len({call["pid"] for call in asked(log)}) == 1
+
+
+def test_a_buffer_gives_its_tags_and_writes_no_file(
+    tmp_path: Path, fake_exiftool: Path, log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folders = [tmp_path / "cwd", tmp_path / "tmp"]
+    for folder in folders:
+        folder.mkdir(mode=0o500)  # creating even a short-lived file here would fail
+    monkeypatch.chdir(folders[0])
+    monkeypatch.setenv("TMPDIR", str(folders[1]))
+    monkeypatch.setattr(tempfile, "tempdir", str(folders[1]))
+    data = fake_media({"Model": "X1"}, size=512 * 1024)
+    assert read_buffer(str(fake_exiftool), data) == {"SourceFile": "-", "Model": "X1"}
+    assert [list(folder.iterdir()) for folder in folders] == [[], []]
+    assert [(call["file"], call["bytes"]) for call in asked(log)] == [("-", 512 * 1024)]
+
+
+@pytest.mark.parametrize(("data", "error"), [(b"noise", "File format error"), (b"", "empty")])
+def test_an_error_entry_is_an_answer_although_the_exit_status_is_1(
+    data: bytes, error: str, fake_exiftool: Path
+) -> None:
+    assert error in str(read_buffer(str(fake_exiftool), data)["Error"])
+
+
+@pytest.mark.parametrize("switch", ["CRASH", "HANG", "GARBAGE"])
+def test_a_failed_buffer_read_leaves_no_process(
+    switch: str, fake_exiftool: Path, log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(f"FAKE_EXIFTOOL_{switch}", "bad")
+    reason = {"CRASH": "stopped", "HANG": "no reply", "GARBAGE": "understood"}[switch]
+    with pytest.raises(ExifToolError, match=reason):
+        read_buffer(str(fake_exiftool), fake_media({"Model": "bad"}), timeout=2)
+    assert_gone(asked(log)[0]["pid"])
+
+
+def test_a_buffer_read_refuses_a_missing_program_and_an_endless_answer(
+    tmp_path: Path, fake_exiftool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ExifToolError, match="could not run"):
+        read_buffer(str(tmp_path / "gone"), b"")
+    monkeypatch.setattr("keepone.metadata_exiftool._MAX_ANSWER", 10)
+    with pytest.raises(ExifToolError, match="too long"):
+        read_buffer(str(fake_exiftool), fake_media())
+
+
+def test_a_buffer_that_cannot_be_read_gets_no_answer(tmp_path: Path, fake_exiftool: Path) -> None:
+    with pytest.raises(NoAnswerError, match="Error reading"):
+        read_buffer(str(fake_exiftool), fake_media({"Error": "Error reading file"}))
+    silent = write(tmp_path, "silent", b"#!/bin/sh\nexit 0\n")
+    silent.chmod(0o755)
+    # It never reads its input, so writing this much breaks the pipe.
+    with pytest.raises(NoAnswerError, match="no answer"):
+        read_buffer(str(silent), bytes(1024 * 1024))
+
+
+def test_the_fake_reads_a_movie_only_with_its_whole_moov(
+    tmp_path: Path, fake_exiftool: Path
+) -> None:
+    tags = {"Model": "X1"}
+    late = fake_movie(tags, mdat=1000, pad=300)
+    early = fake_movie(tags, mdat=1000, moov_first=True)
+    ftyp, moov_at = late[:24], late.index(b"moov") - 4
+    for data, model in [
+        (late, "X1"),
+        (ftyp + late[moov_at:], "X1"),
+        (early[:-500], "X1"),  # cut in the media data, after the moov
+        (late[:500], None),  # cut in the media data, before the moov
+        (late[:-1], None),  # cut in the moov
+    ]:
+        assert read_buffer(str(fake_exiftool), data).get("Model") == model
+        with ExifTool(str(fake_exiftool)) as tool:
+            answer = tool.read(write(tmp_path, "a.mp4", data))
+        assert (answer.get("Model"), "Error" in answer) == (model, False)
 
 
 @pytest.mark.parametrize(

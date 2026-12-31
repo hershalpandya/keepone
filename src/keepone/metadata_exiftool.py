@@ -1,6 +1,8 @@
 """Read Media Metadata from photo and video files with ExifTool (https://exiftool.org).
 
-One ``exiftool -stay_open`` process serves many files. It is only ever asked to read.
+One ``exiftool -stay_open`` process serves many local files. Bytes held in memory, such as the
+head of a cloud file, go to a one-shot process on stdin and are never written to disk.
+ExifTool is only ever asked to read.
 """
 
 from __future__ import annotations
@@ -109,6 +111,51 @@ def find_exiftool() -> ExifToolStatus:
     return ExifToolStatus(exe, version, None)
 
 
+def _parse_answer(output: bytes) -> dict[str, object]:
+    """The tags in ExifTool's JSON answer about one file."""
+    if not output.strip():
+        raise NoAnswerError("exiftool gave no answer for this file")
+    try:
+        answer = json.loads(output.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        answer = None
+    if not (isinstance(answer, list) and len(answer) == 1 and isinstance(answer[0], dict)):
+        raise ExifToolError("exiftool gave an answer that could not be understood")
+    # An existing file it cannot open still gets an entry. That says nothing about the content.
+    error = str(answer[0].get("Error", ""))
+    if error.startswith(("Error opening", "Error reading")):
+        raise NoAnswerError(f"exiftool: {clean_text(error)}")
+    return answer[0]
+
+
+def read_buffer(executable: str, data: bytes, *, timeout: float = 60.0) -> dict[str, object]:
+    """Return the tags ExifTool reports for content held in memory.
+
+    One process per call, with ``data`` on its stdin.
+    """
+    try:
+        # run() kills the process on a timeout or Ctrl-C, and ignores a broken pipe: ExifTool
+        # may answer without reading all of its input.
+        proc = subprocess.run(
+            [executable, "-config", "", *_READ_ARGS, "-"],
+            input=data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ExifToolError(f"exiftool gave no reply in {timeout:g}s") from None
+    except OSError as exc:
+        raise ExifToolError(f"exiftool could not run: {exc}") from exc
+    if len(proc.stdout) > _MAX_ANSWER:
+        raise ExifToolError("exiftool gave an answer that is too long")
+    # The exit status is 1 for content with an Error entry, so only silence makes it matter.
+    if proc.returncode != 0 and not proc.stdout.strip():
+        raise ExifToolError("exiftool stopped unexpectedly")
+    return _parse_answer(proc.stdout)
+
+
 def _pump(stream: IO[bytes], lines: queue.SimpleQueue[bytes]) -> None:
     """Move output lines to a queue so that a read can time out. b"" marks the end."""
     try:
@@ -150,20 +197,11 @@ class ExifTool:
             # Also on Ctrl-C: a half-read answer must not be taken for the next file's.
             self._kill()
             raise
-        if not output.strip():
-            raise NoAnswerError("exiftool gave no answer for this file")
         try:
-            answer = json.loads(output.decode("utf-8", errors="replace"))
-        except (ValueError, RecursionError):
-            answer = None
-        if not (isinstance(answer, list) and len(answer) == 1 and isinstance(answer[0], dict)):
+            return _parse_answer(output)
+        except ExifToolError:
             self._kill()
-            raise ExifToolError("exiftool gave an answer that could not be understood")
-        # An existing file it cannot open still gets an entry. That says nothing about the content.
-        error = str(answer[0].get("Error", ""))
-        if error.startswith(("Error opening", "Error reading")):
-            raise NoAnswerError(f"exiftool: {clean_text(error)}")
-        return answer[0]
+            raise
 
     def close(self) -> None:
         """Stop the process. Never raises."""

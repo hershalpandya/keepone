@@ -16,6 +16,7 @@ from .catalog import Catalog, default_catalog_path, normalize_known_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
 from .metadata_audio import AudioLibraryError, audio_problem
+from .metadata_cloud import CloudReader, download_limit, read_cloud, read_cloud_music
 from .metadata_exiftool import MIN_EXIFTOOL, ExifToolStatus, find_exiftool
 from .metadata_extract import (
     MetadataPlan,
@@ -205,13 +206,14 @@ def _print_extractors(exiftool: ExifToolStatus, geo_problem: str | None) -> None
         echo(f"  {name:<17} {state}")
 
 
-def _print_metadata_plan(plan: MetadataPlan, *, dry_run: bool) -> None:
+def _print_metadata_plan(plan: MetadataPlan) -> None:
     echo("Photos, videos and music:")
     echo(f"  local reads: {len(plan.local):,}")
     echo(f"  local music reads: {len(plan.music):,}")
     echo(f"  video names to classify: {len(plan.names):,}")
-    note = "" if dry_run or not plan.cloud else " (not read yet: cloud reading is not built)"
-    echo(f"  cloud header reads: {plan.cloud:,}{note}")
+    cloud = plan.cloud + plan.cloud_music
+    limit = f" (at most {human(download_limit(cloud))})" if cloud else ""
+    echo(f"  cloud header reads: {len(cloud):,}{limit}")
     echo(f"  already inspected: {plan.inspected:,}")
     for label, count in (
         ("on unplugged drives only", plan.unplugged),
@@ -248,7 +250,7 @@ def _print_skipped_extra(what: str, count: int, package: str, problem: str) -> N
 
 
 def _inspect_photos_and_videos(c: Catalog, plan: MetadataPlan, exiftool: ExifToolStatus) -> None:
-    if not plan.local:
+    if not (plan.local or plan.cloud):
         return
     if not exiftool.usable:
         need = ".".join(str(part) for part in MIN_EXIFTOOL)
@@ -256,6 +258,8 @@ def _inspect_photos_and_videos(c: Catalog, plan: MetadataPlan, exiftool: ExifToo
             f"Photos and videos not inspected: {_safe_inline(str(exiftool.problem))}."
             f" Install ExifTool {need}+ (https://exiftool.org) and run again."
         )
+        return
+    if not plan.local:
         return
     assert exiftool.path is not None
     stats = ReadStats()
@@ -267,11 +271,14 @@ def _inspect_photos_and_videos(c: Catalog, plan: MetadataPlan, exiftool: ExifToo
 
 
 def _inspect_music(c: Catalog, plan: MetadataPlan) -> None:
-    if not plan.music:
+    count = len(plan.music) + len(plan.cloud_music)
+    if not count:
         return
     problem = audio_problem()
     if problem is not None:
-        _print_skipped_extra("Music tags", len(plan.music), "mutagen", problem)
+        _print_skipped_extra("Music tags", count, "mutagen", problem)
+        return
+    if not plan.music:
         return
     stats = ReadStats()
     try:
@@ -280,6 +287,33 @@ def _inspect_music(c: Catalog, plan: MetadataPlan) -> None:
         echo(f"  error: {_safe_inline(str(e))}")
     finally:
         echo(f"Read tags of {stats.read:,} music file(s)")
+        _print_read_errors(stats)
+
+
+def _inspect_cloud(c: Catalog, plan: MetadataPlan, exiftool: ExifToolStatus) -> None:
+    """Read what is only in the cloud. Without its extractor, content causes no traffic."""
+    photos = plan.cloud if exiftool.usable else []
+    music = plan.cloud_music if audio_problem() is None else []
+    if not (photos or music):
+        return
+    stats = ReadStats()
+    try:
+        with CloudReader(photos + music, stats) as cloud:
+            if photos:
+                assert exiftool.path is not None
+                read_cloud(c, photos, cloud, exiftool.path, progress=_progress)
+            if music:
+                try:
+                    read_cloud_music(c, music, cloud, progress=_progress)
+                except AudioLibraryError as e:
+                    echo(f"  error: {_safe_inline(str(e))}")
+    finally:
+        echo(f"Read {stats.read:,} cloud file(s), {human(stats.downloaded)} downloaded")
+        if stats.unfit:
+            echo(
+                f"{stats.unfit:,} cloud file(s) hold metadata outside the part that is read;"
+                " run with --refresh while a drive holding a copy is plugged in to read it in full."
+            )
         _print_read_errors(stats)
 
 
@@ -310,7 +344,7 @@ def cmd_metadata(args) -> int:
         plan = plan_metadata(c, args.store, refresh=args.refresh, local_only=args.local_only)
         if args.dry_run:
             _print_extractors(exiftool, geo_problem)
-        _print_metadata_plan(plan, dry_run=args.dry_run)
+        _print_metadata_plan(plan)
         if args.dry_run:
             waiting = len(rows_to_geocode(c, plan, refresh=args.refresh))
             echo(f"  geocoding lookups: {waiting:,} (cached coordinates; new reads may add more)")
@@ -320,6 +354,7 @@ def cmd_metadata(args) -> int:
         # Names last: they look at the camera that the ExifTool reads found.
         _inspect_photos_and_videos(c, plan, exiftool)
         _inspect_music(c, plan)
+        _inspect_cloud(c, plan, exiftool)
         _inspect_video_names(c, plan)
 
         rows = rows_to_geocode(c, plan, refresh=args.refresh)
@@ -779,7 +814,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Read date, camera and GPS from photos and videos with ExifTool, music tags with"
             " mutagen, and movie or TV details from video file names with guessit, and cache"
-            " them in the catalog. Files are never changed."
+            " them in the catalog. A file with no mounted copy is read from the cloud: at most"
+            " 512 KB of it, never the whole of a larger file. Files are never changed."
         ),
     )
     a.add_argument(

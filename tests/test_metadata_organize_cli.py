@@ -257,12 +257,14 @@ def test_a_drive_that_fails_mid_read_is_no_attempt_and_keeps_cached_values(
     assert env.rows() == before
 
 
-@pytest.mark.parametrize("local_only", [False, True], ids=["all", "local-only"])
+@pytest.mark.parametrize("local_only", [False, True], ids=["no-exiftool", "local-only"])
 def test_names_need_no_drive_and_no_cloud_call(env, fake_rclone, monkeypatch, local_only):
     env.drive("ssd", {"Example.Movie.1942.1080p.mkv": video(1)})
     env.cloud("gdrive", {"Example.Show.S01E02.mkv": video(2)})
     (env.root / "ssd").rename(env.root / "unplugged")
     calls = record_rclone_calls(monkeypatch)
+    if not local_only:
+        monkeypatch.setenv("FAKE_EXIFTOOL_VERSION", "12.37")  # too old to be used
 
     env.run("metadata", *(["--local-only"] if local_only else []))
     kinds = sorted(r.video_type for r in env.rows().values() if r.video_type)

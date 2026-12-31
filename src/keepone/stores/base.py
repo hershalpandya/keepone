@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,6 +162,14 @@ class Store(ABC):
         """Optionally preload a run-scoped snapshot of entries for batch operations."""
         return nullcontext()
 
+    def listed_for_reading(
+        self, rel_paths: Iterable[str]
+    ) -> AbstractContextManager[Mapping[str, StoreEntry]]:
+        """List once to make the following ``read_bytes()`` calls cheaper (cloud only)."""
+        raise UnsupportedOperation(
+            f"store {self.name!r} ({self.provider}) does not support listing for reading"
+        )
+
     def exists(self, rel_path: str) -> bool:
         """Whether a file-system entry (or cloud object) exists at ``rel_path`` right now."""
         raise UnsupportedOperation(
@@ -200,6 +208,16 @@ class Store(ABC):
     def read_bytes(
         self, rel_path: str, *, max_bytes: int = 262144, from_end: bool = False
     ) -> bytes:
+        """At most ``max_bytes`` from the start of a file, or from its end with ``from_end``.
+
+        ``max_bytes=0`` returns ``b""``, but a missing path or a folder still raises
+        ``FileNotFoundError``. A negative value raises ``ValueError``.
+
+        A duplicate cloud path raises ``DuplicateCloudPathError`` only if this Store object
+        already knows about it, from ``list_entries()``, ``batch_listing()`` or
+        ``listed_for_reading()``. The end of a file of unknown size is refused with
+        ``UnsupportedOperation``.
+        """
         raise UnsupportedOperation(
             f"store {self.name!r} ({self.provider}) does not support reading bytes"
         )
