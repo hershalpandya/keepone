@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import struct
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -232,6 +233,39 @@ def test_music_whose_tags_are_out_of_reach_is_counted(cloud, install_extra, tmp_
     row = only_row(cloud)
     assert (row.artist, row.audio_checked) == (None if big else "Art", 1)
     assert ("may hold metadata outside the part" in out) == big
+
+
+@pytest.mark.parametrize("name", ["song.flac", "song.mp3"])
+def test_a_flac_comment_cut_behind_an_id3_tag_is_never_shortened(cloud, install_extra, name):
+    install_extra("mutagen")
+    fields = [b"ARTIST=Art", b"TRACKNUMBER=12", b"ALBUM=A Very Long Album Title Indeed"]
+    comment = struct.pack("<II", 0, len(fields))
+    comment += b"".join(struct.pack("<I", len(field)) + field for field in fields)
+    front = b"ID3\x04\0\0\0\0\0\x0a" + bytes(10) + b"fLaC"
+    front += b"\0" + (34).to_bytes(3, "big") + bytes.fromhex("10001000") + bytes(6)
+    front += bytes.fromhex("0ac442f0") + bytes(20)
+    pad = HEAD_BYTES - len(front) - 8 - len(comment) + 10
+    front += b"\x01" + pad.to_bytes(3, "big") + bytes(pad)
+    flac = front + b"\x84" + len(comment).to_bytes(3, "big") + comment
+    cloud.cloud("gdrive", {name: flac + bytes(1000)})
+
+    out = cloud.run("metadata")
+
+    row = only_row(cloud)
+    assert (row.artist, row.album, row.track, row.audio_checked) == (None, None, None, 1)
+    assert ("may hold metadata outside the part" in out) == (name == "song.flac")
+
+
+def test_a_small_untagged_wav_is_not_counted(cloud, install_extra):
+    install_extra("mutagen")
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 8000, 16000, 2, 16)
+    body = b"WAVE" + fmt + struct.pack("<4sI", b"data", 200) + bytes(200)
+    cloud.cloud("gdrive", {"song.wav": struct.pack("<4sI", b"RIFF", len(body)) + body})
+
+    out = cloud.run("metadata")
+
+    assert only_row(cloud).audio_checked == 1
+    assert "outside the part" not in out
 
 
 def test_each_store_is_listed_once_and_each_file_is_read_once(cloud, install_extra, tmp_path):

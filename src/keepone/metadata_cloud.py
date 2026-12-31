@@ -275,6 +275,7 @@ def _music_fields(
     None when a needed tail could not be read.
     """
     name = PurePosixPath(head.copy.rel_path).name
+    is_mp3 = name.lower().endswith(".mp3")
 
     def parse(data: bytes) -> AudioFields:
         return read_audio(_Named(data, name), max_year=max_year)
@@ -291,16 +292,19 @@ def _music_fields(
     data, fits = content
     # Not after a tail was read for a moov, in an M4A file named .mp3: one tail is the limit.
     only_head = larger and fits and data is head.data
-    if only_head and data.startswith(b"ID3"):
-        data += SILENCE  # the tag can end so late that no whole MPEG frame follows
+    # The tag can end so late that no whole MPEG frame follows. Only for MP3: in a FLAC file with
+    # an ID3 tag in front, a cut album name would run on into the added bytes.
+    if only_head and is_mp3 and data.startswith(b"ID3"):
+        data += SILENCE
     fields = parse(data)
-    if only_head and fields == AudioFields() and name.lower().endswith(".mp3"):
+    if only_head and is_mp3 and fields == AudioFields():
         tail = cloud.tail(head, min(ID3V1_BYTES, head.copy.size - len(head.data)))
         if tail is None:
             return None
         fields = parse(data + tail)
-    # WAV and AIFF can hold their tags after the sound.
-    if larger and fields == AudioFields() and data.startswith((b"RIFF", b"FORM")):
+    # WAV and AIFF can hold their tags after the sound, FLAC behind an ID3 tag that says nothing.
+    may_be_later = data.startswith((b"RIFF", b"FORM")) or (data.startswith(b"ID3") and not is_mp3)
+    if larger and fields == AudioFields() and may_be_later:
         fits = False
     return fields, fits
 
