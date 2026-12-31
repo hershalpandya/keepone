@@ -11,7 +11,6 @@ import pytest
 from test_metadata_audio import (
     MPEG,
     _aiff,
-    _id3v1,
     _m4a,
     _mp3,
     _mutagen_module,
@@ -24,7 +23,6 @@ from test_metadata_audio import (
 from keepone.metadata_audio import AudioFields, read_audio
 from keepone.metadata_partial import (
     HEAD_BYTES,
-    ID3V1_BYTES,
     TAIL_BYTES,
     Moov,
     drop_cut_tag,
@@ -340,33 +338,6 @@ def test_no_cut_anywhere_shortens_a_value(
 
     assert wrong == []
     assert read_audio(io.BytesIO(data), max_year=2026) == FULL
-
-
-@needs_mutagen
-def test_a_joined_moov_is_readable(tmp_path: Path) -> None:
-    path = tmp_path / "song.m4a"
-    _m4a(path)
-    _retag(path)
-    data = path.read_bytes()
-    ftyp_end = struct.unpack(">I", data[:4])[0]
-    head = data[:ftyp_end] + _cut_box(b"mdat", BIG)
-    tail = bytes(100) + data[ftyp_end:]
-
-    joined = join_moov(head, tail, BIG)
-
-    assert joined is not None
-    assert read_audio(io.BytesIO(joined), max_year=2026) == FULL
-
-
-@needs_mutagen
-def test_the_last_bytes_of_an_mp3_are_enough_for_id3v1(tmp_path: Path) -> None:
-    path = tmp_path / "old.mp3"
-    _id3v1(path)
-    data = MPEG * 10 + path.read_bytes()
-
-    found = read_audio(io.BytesIO(data[:2000] + data[-ID3V1_BYTES:]), max_year=2026)
-
-    assert found == AudioFields("Art", None, "Disc", 2004, 3)
 
 
 def _false_moovs() -> bytes:

@@ -102,7 +102,7 @@ def test_values_come_from_a_head_and_at_most_one_tail(
     else:
         assert (row.camera, row.taken_year, row.exif_checked) == ("Pocket 1", 2019, 1)
     sizes = [n for _, n in served(cloud)]
-    assert sizes == [HEAD_BYTES] if moov_first is not False else len(sizes) == 2
+    assert len(sizes) == (2 if moov_first is False else 1)
     assert sizes[0] == HEAD_BYTES and sum(sizes) <= HEAD_BYTES + TAIL_BYTES
     assert f"cloud header reads: 1 (at most {human(min(len(data), HEAD_BYTES + TAIL_BYTES))})" in out
     assert f"Read 1 cloud file(s), {sum(sizes) / 1024:.1f} KB downloaded" in out
@@ -169,6 +169,29 @@ def test_mp3_tags_beyond_the_head(cloud, install_extra, tmp_path, case, fields, 
     assert ((row.artist, row.album), row.audio_checked) == (fields, 1)
     assert [n for _, n in served(cloud)] == cats
     assert ("outside the part" in out) == unfit
+
+
+def test_a_heic_photo_is_not_searched_for_a_moov(cloud):
+    heic = box(b"ftyp", b"heic\0\0\0\0mif1heic") + box(b"meta", bytes(3000))
+    heic += box(b"free", bytes(HEAD_BYTES)) + box(b"mdat", bytes(MDAT))
+    cloud.cloud("gdrive", {"a.heic": heic})
+
+    out = cloud.run("metadata")
+
+    assert only_row(cloud).exif_checked == 1
+    assert [n for _, n in served(cloud)] == [HEAD_BYTES]
+    assert "outside the part" not in out
+
+
+@pytest.mark.parametrize("pad", [0, HEAD_BYTES + TAIL_BYTES], ids=["untagged", "does-not-fit"])
+def test_an_m4a_named_mp3_gets_only_one_tail(cloud, install_extra, pad):
+    install_extra("mutagen")
+    cloud.cloud("gdrive", {"song.mp3": fake_movie(mdat=MDAT, pad=pad)})
+
+    cloud.run("metadata")
+
+    assert only_row(cloud).audio_checked == 1
+    assert [n for _, n in served(cloud)] == [HEAD_BYTES, TAIL_BYTES]
 
 
 def test_each_store_is_listed_once_and_each_file_is_read_once(cloud, install_extra, tmp_path):
@@ -425,6 +448,11 @@ def _no_such_hash(path):
     _marker("hashes", b"quickxor")(path)
 
 
+def _no_such_hash_longer(path):
+    _no_such_hash(path)
+    _longer(path)
+
+
 def _no_such_hash_newer(path):
     _no_such_hash(path)
     os.utime(path, (1_600_000_000, 1_600_000_000))
@@ -436,11 +464,12 @@ def _no_such_hash_newer(path):
         (_longer, "changed since scan, rescan this store"),
         (_same_size, "changed since scan, rescan this store"),
         (_no_such_hash_newer, "changed since scan, rescan this store"),
+        (_no_such_hash_longer, "changed since scan, rescan this store"),
         (_no_such_hash, None),
         (_marker("duplicates", b"a.jpg"), "duplicate cloud filename 'a.jpg'"),
         (Path.unlink, "not found, rescan this store"),
     ],
-    ids=["size", "hash", "no-hash-newer", "no-hash-same-time", "duplicate", "deleted"],
+    ids=["size", "hash", "no-hash-newer", "no-hash-longer", "no-hash-same-time", "duplicate", "deleted"],
 )
 def test_only_the_scanned_file_is_read_and_else_the_next_copy(cloud, change, message):
     cloud.cloud("first", {"a.jpg": PARIS})
@@ -512,6 +541,25 @@ def test_a_store_that_stops_answering_is_dropped(cloud, monkeypatch, answers):
     assert len(tried) == (5 if answers else 3)
     assert out.count("gdrive: stopped answering") == (0 if answers else 1)
     assert set(cloud.rows()) == {key(photo(7)), key(photo(8))}
+
+
+def test_only_failures_in_a_row_count_against_a_store(cloud, monkeypatch):
+    names = ["bad1.jpg", "bad2.jpg", "good1.jpg", "bad3.jpg", "bad4.jpg", "good2.jpg"]
+    cloud.cloud("gdrive", {name: photo(n) for n, name in enumerate(names)})
+    monkeypatch.setenv("FAKE_RCLONE_CAT_FAIL", "bad")
+    monkeypatch.setattr(RcloneCloudStore, "is_available", lambda store: False)
+    read_cloud = metadata_cloud.read_cloud
+
+    def in_name_order(catalog, items, *args, **kwargs):
+        ordered = sorted(items, key=lambda item: names.index(item.copies[0].rel_path))
+        read_cloud(catalog, ordered, *args, **kwargs)
+
+    monkeypatch.setattr("keepone.cli.read_cloud", in_name_order)
+
+    out = cloud.run("metadata")
+
+    assert "stopped answering" not in out
+    assert set(cloud.rows()) == {key(photo(2)), key(photo(5))}
 
 
 @pytest.mark.parametrize("readable", [True, False], ids=["read", "failed"])

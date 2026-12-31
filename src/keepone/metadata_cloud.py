@@ -45,6 +45,7 @@ from .metadata_partial import (
     tag_is_cut,
 )
 from .stores import Store, StoreEntry, UnsupportedOperation, create_store
+from .tags_auto import classify_kind
 
 _Listing = tuple[Store, Mapping[str, StoreEntry]]
 
@@ -133,7 +134,7 @@ class CloudReader:
     ) -> bytes | None:
         """The ``expected`` number of bytes, or None with the failure reported.
 
-        More than expected means that the file has grown since it was listed.
+        More than expected means that a file smaller than the part asked for has grown.
         """
         try:
             data = store.read_bytes(copy.rel_path, max_bytes=max_bytes, from_end=from_end)
@@ -180,7 +181,8 @@ def _changed(listing: _Listing, copy: Copy, content_key: str) -> str | None:
     if now is None:
         # Weaker than a hash: a file replaced with the same size and time goes unnoticed.
         # A missing hash is never a match by hash.
-        same = entry.size == copy.size and entry.mtime == copy.mtime
+        same_time = entry.mtime is not None and entry.mtime == copy.mtime
+        same = entry.size == copy.size and same_time
     else:
         same = entry.size == copy.size and now == digest
     return None if same else "changed since scan, rescan this store"
@@ -192,6 +194,8 @@ def _with_moov(cloud: CloudReader, head: Head) -> tuple[bytes, bool] | None:
     None when the tail was needed and could not be read.
     """
     data, size = head.data, head.copy.size
+    if classify_kind(PurePosixPath(head.copy.rel_path).name) == "photo":
+        return data, True  # HEIC photos are built from the same boxes, but have no moov
     need = moov_missing(data, size)
     if need is Moov.HEAD_IS_ENOUGH:
         return data, True
@@ -285,7 +289,9 @@ def _music_fields(
         return None
     data, fits = content
     fields = parse(data)
-    if larger and fields == AudioFields() and name.lower().endswith(".mp3"):
+    # Not after a tail was read for a moov, in an M4A file named .mp3: one tail is the limit.
+    only_head = fits and data is head.data
+    if larger and only_head and fields == AudioFields() and name.lower().endswith(".mp3"):
         tail = cloud.tail(head, min(ID3V1_BYTES, head.copy.size - len(head.data)))
         if tail is None:
             return None
