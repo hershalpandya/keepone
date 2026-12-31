@@ -79,7 +79,10 @@ def _camera_name(name: str) -> bool:
 
 
 def _int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    """A whole number of at most 4 digits: a name can hold one too large for the Catalog."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999:
+        return value
+    return None
 
 
 def _title(found: Mapping[str, object]) -> str | None:

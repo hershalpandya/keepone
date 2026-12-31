@@ -158,6 +158,7 @@ def test_hostile_tags_and_names_cannot_leave_their_folders(env, flac):
         "a\\b.S01E01.mkv",
         "a\x01\x1bb.S01E01.mkv",
         "..S01E02.mkv",
+        "Show.S99999999999999999999E01.mkv",
         "\u5199" * 80 + " (1942).mkv",
         "\u202egnp e\u0301 (1942).mkv",
     ]

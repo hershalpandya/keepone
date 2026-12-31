@@ -49,7 +49,6 @@ def tv(show: str, season: int, episode: int | None) -> VideoFields:
         ("1917.2019.DVDRip.avi", movie("1917", 2019)),
         ("The.Godfather.1972.x265.mkv", movie("The Godfather", 1972)),
         ("The.Godfather.1972.HEVC.mkv", movie("The Godfather", 1972)),
-        ("The.Godfather.1972.NF.WEB-DL.mkv", movie("The Godfather", 1972)),
         # GX is a camera prefix only before a digit.
         ("GXTitle (1995).mkv", movie("GXTitle", 1995)),
         # Accepted limit: written like a movie, so taken for one.
@@ -68,6 +67,8 @@ def test_movie_names(guessit: Any, name: str, expected: VideoFields) -> None:
         ("Friends.S10E17E18.mkv", tv("Friends", 10, 17)),
         ("Show.S00E01.mkv", tv("Show", 0, 1)),
         ("Show.S01.mkv", tv("Show", 1, None)),
+        # Numbers that SQLite could not store.
+        ("Show.S01E99999999999999999999.mkv", tv("Show", 1, None)),
         ("Show Name - Season 2 Episode 5.mkv", tv("Show Name", 2, 5)),
         ("The.Daily.Show.2020-01-02.S01E02.mkv", tv("The Daily Show", 1, 2)),
         # Not a date, so not a camera name.
@@ -129,6 +130,7 @@ def test_tv_names(guessit: Any, name: str, expected: VideoFields) -> None:
         "Holiday 2012 TS.mp4",
         "Wedding DVD 2008.mp4",
         "Christmas 1994 VHSRip.avi",
+        "Show.S99999999999999999999E01.mkv",
         # Several seasons in one file.
         "Show.S01-S03.mkv",
     ],

@@ -74,7 +74,7 @@ _IMPORTED_RULES = (
 )
 # The facets that name each video type
 _VIDEO_NAMES: dict[str, tuple[str, ...]] = {"movie": ("title",), "tv": ("show", "season")}
-_VIDEO_FACETS = frozenset({"video_type", "title", "show", "season"})
+_VIDEO_FACETS = frozenset({"video_type"}.union(*_VIDEO_NAMES.values()))
 
 _EXT_TO_KIND: dict[str, str] = {}
 for _kind, _exts in (

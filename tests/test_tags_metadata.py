@@ -511,6 +511,27 @@ def test_confirming_an_imported_video_type_keeps_its_names(imported, tmp_path, r
         assert {f: tags[f] for f in names} == {f: [f"{v} (auto)"] for f, v in names.items()}
 
 
+def test_an_imported_movie_with_a_title_by_hand_stays_a_movie(imported):
+    other = imported(**ROWS["movie"]["sent"])
+    add_tags(other, "sha256:a", ["title:My Film"])
+    _auto(other)
+    tags = _tags(other)
+    assert (tags["video_type"], tags["title"]) == (["movie (auto)"], ["My Film (manual)"])
+    assert _date(other) == (["1995 (auto)"], None)
+
+
+def test_an_imported_album_without_an_artist_stays(imported):
+    other = imported(**ROWS["audio"]["sent"] | {"artist": None})
+    _auto(other)
+    assert _projected(other) == {"album": "Record", "year": "1995"}
+
+
+def test_imported_music_tags_do_not_stay_on_a_video(imported):
+    other = imported(**ROWS["audio"]["sent"] | {"other_path": NAMED_CLIP})
+    _auto(other)
+    assert _projected(other) == {"video_type": "home", **NAMED_DATE}
+
+
 def test_every_video_has_a_type_before_any_metadata_is_read(catalog):
     _add(catalog, NAMED_CLIP, sha256="a")
     _auto(catalog)
