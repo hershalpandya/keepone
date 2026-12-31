@@ -92,7 +92,10 @@ def test_cloud_master_from_first_read_to_a_second_catalog(
 
     env.run("metadata", "--dry-run")
     assert env.reads() == [] and env.rows() == {} and cats(calls) == []
+    env.run("metadata", "--local-only")
+    assert set(env.rows()) == {key(mounted)} and cats(calls) == []
     env.run("metadata")
+    assert cats(calls)
     env.run("tags", "auto")
 
     photo, song = f"ssd:{ssd_copy}", f"gdrive:{song_src}"
@@ -111,25 +114,31 @@ def test_cloud_master_from_first_read_to_a_second_catalog(
         out = env.run("find", term)
         assert [key(data) for data in files.values() if key(data) in out] == [key(found)], term
 
-    # A correction by hand and a removal must outlive a second read.
-    env.run("tags", "add", f"gdrive:{clip_src}", "event:Regatta")
+    # A correction by hand, one by rule and a removal must outlive a second read.
+    env.run("tags", "add", f"gdrive:{movie_src}", "title:Better Title")
+    rules = env.root / "rules.toml"  # next to the Catalog, so every command finds it
+    rules.write_text('[tags.album]\n"Family Mix" = ["song"]\n', encoding="utf-8")
     env.run("tags", "remove", photo, "location:Paris, FR")
     reads = len(env.reads())
     env.run("metadata", "--refresh")
     assert len(env.reads()) > reads
     env.run("tags", "auto")
-    assert "event:Regatta (manual)" in tag_lines(env, f"gdrive:{clip_src}")
-    assert not any(line.startswith("location:") for line in tag_lines(env, photo))
+    for target, facet, lines in (
+        (f"gdrive:{movie_src}", "title:", ["title:Better Title (manual)"]),
+        (song, "album:", ["album:Family Mix (rule)"]),
+        (photo, "location:", []),
+    ):
+        assert [line for line in tag_lines(env, target) if line.startswith(facet)] == lines
 
     moves = plan(env)
     assert folders(moves) == {
         photo_src: "Photos/2015/2015-07",
         paired_src: "Photos/2012/2012-11",
         f"{paired_src}.xmp": "Photos/2012/2012-11",
-        clip_src: "Videos/Home/2016/2016-08 Regatta",
-        movie_src: "Videos/Movies/Example Film (1942)",
+        clip_src: "Videos/Home/2016/2016-08",
+        movie_src: "Videos/Movies/Better Title (1942)",
         episode_src: "Videos/TV/Example Show/Season 01",
-        song_src: "Music/Band/Disc (2004)",
+        song_src: "Music/Band/Family Mix (2004)",
     }
     assert moves[f"{paired_src}.xmp"]["dst_path"] == f"{moves[paired_src]['dst_path']}.xmp"
 

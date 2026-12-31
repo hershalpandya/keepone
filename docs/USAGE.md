@@ -188,17 +188,21 @@ Good to know:
   a movie. `Example.Film.1972.mkv` is a home video until you add the Tags yourself:
   `keepone tags add "ssd:Films/Example.Film.1972.mkv" video_type:movie "title:Example Film" year:1972`.
   To turn a wrong movie back, add `video_type:home` and run `tags auto`.
+* A TV episode needs the show and the season in its file name, such as `Example.Show.S01E02.mkv`.
 * A camera recorded in a video, or a camera-like file name (`VID_…`, `IMG_…`, a leading date),
-  means a home video. Old names are remembered, so renaming `VID_0001.mkv` does not change that.
+  means a home video.
 * Only file names count, not folder names: `Season 1/Episode 04.mkv` is a home video.
 * After renaming a video, `scan` (and `hash --all` on a drive), then run
-  `keepone metadata --refresh` to classify it again.
+  `keepone metadata --refresh` to classify it again. Old names are remembered and still count: a
+  better name can make a home video a movie, but renaming does not turn a wrong movie back, nor
+  `VID_0001.mkv` into a movie. Add the Tags yourself for those.
 * Songs without an album artist are filed by artist, so a compilation is split. Add one
   `album_artist` Tag to the whole folder to keep it together.
 * `location` is the nearest known city, even for a photo taken at sea.
 * A video shot near midnight at the end of a month can land in the next or previous month.
 * `tags.jsonl` carries **Tags**, not the cached details. On another computer, run
-  `keepone metadata` there too.
+  `keepone metadata` there too. Until you do, a photo whose camera or place Tag you changed or
+  removed can be dated from its file name there.
 
 ### Add and change Tags
 
@@ -303,7 +307,8 @@ These are the built-in templates:
 These go to `_Review/` until you add a Tag or a rule:
 
 * photos and home videos dated only by a folder year, because they have no month (`photo` template below);
-* music with no `album`, or with neither `artist` nor `album_artist`;
+* music with no `album` or no `album_artist`. `keepone metadata` uses the artist when a song has no
+  album artist, but an `artist` Tag you add yourself does not count;
 * a movie with no `title` or `year` Tag, or a TV episode with no `show` or `season`;
 * documents with no `school`, `job` or `topic` Tag, or with more than one of them;
 * loose code files outside a project;
