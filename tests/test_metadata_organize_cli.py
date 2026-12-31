@@ -17,10 +17,14 @@ from keepone.catalog import Catalog
 from keepone.metadata_audio import AudioLibraryError
 from keepone.metadata_video import VideoLibraryError
 
-pytest.importorskip("mutagen")
-pytest.importorskip("guessit")
-
 __all__ = ["env"]  # the fixture
+
+
+# Not at module level: CI's real-tool jobs allow no skip, not even of a deselected module.
+@pytest.fixture(autouse=True)
+def _packages() -> None:
+    pytest.importorskip("mutagen")
+    pytest.importorskip("guessit")
 
 
 @pytest.fixture
@@ -159,6 +163,7 @@ def test_hostile_tags_and_names_cannot_leave_their_folders(env, flac):
         "a\x01\x1bb.S01E01.mkv",
         "..S01E02.mkv",
         "Show.S99999999999999999999E01.mkv",
+        "Show.S01-S9999999.mkv",
         "\u5199" * 80 + " (1942).mkv",
         "\u202egnp e\u0301 (1942).mkv",
     ]

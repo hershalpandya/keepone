@@ -17,7 +17,7 @@ Repository = "https://github.com/hershalpandya/keepone"
 Issues = "https://github.com/hershalpandya/keepone/issues"
 
 [project.optional-dependencies]
-organize = ["mutagen>=1.47", "guessit>=3.8"]
+organize = ["mutagen>=1.47", "guessit>=4.3"]
 geo = ["reverse_geocoder>=1.5.1"]
 dev = [
     "pytest>=8",

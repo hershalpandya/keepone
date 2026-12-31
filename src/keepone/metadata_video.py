@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import importlib
 import re
-from collections.abc import Iterable, Mapping
+import signal
+import threading
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import PurePosixPath
@@ -29,6 +32,9 @@ _CAMERA_PREFIX = re.compile(
 _LEADING_DATE = re.compile(r"(\d{4})(-?)(\d{2})\2(\d{2})(?!\d)", re.ASCII)
 # Not tags_auto's pattern: importing tags_auto first runs into its cycle with tags.
 _FULL_DATE = re.compile(r"(?<!\d)\d{4}(?:([-_.])\d{2}\1\d{2}|\d{4})(?!\d)", re.ASCII)
+# Seconds of processor time for one name; an ordinary one takes about 0.01. guessit lists
+# every number between two ends, so "S01-S9999999" would take hours and all memory.
+_MAX_SECONDS = 3.0
 _SCREEN_RECORDING = re.compile(r"screen[ ._-]*(?:record|capture|cast)", re.IGNORECASE)
 
 # What guessit must find, and how it must be written, for a name to look like a release.
@@ -76,6 +82,33 @@ def _camera_name(name: str) -> bool:
     except ValueError:
         return False
     return 1900 <= year <= 2099
+
+
+class _TooSlowError(BaseException):
+    """Not an Exception, so that no handler inside guessit swallows it."""
+
+
+@contextmanager
+def _time_limit() -> Iterator[None]:
+    """Raise _TooSlowError in the block once it has used _MAX_SECONDS.
+
+    Python handles signals in the main thread only, and Windows has no such timer:
+    there the block runs without a limit.
+    """
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum: int, frame: object) -> None:
+        raise _TooSlowError
+
+    previous = signal.signal(signal.SIGPROF, stop)
+    try:
+        signal.setitimer(signal.ITIMER_PROF, _MAX_SECONDS)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, previous)
 
 
 def _int(value: object) -> int | None:
@@ -141,11 +174,12 @@ def classify_video(paths: Iterable[str], *, max_year: int) -> VideoFields:
     movie: VideoFields | None = None
     for name in names:
         try:
-            found = library.guessit(name, dict(_OPTIONS))
+            with _time_limit():
+                found = library.guessit(name, dict(_OPTIONS))
             tv = _tv(found)
             if tv is not None:
                 return tv
             movie = movie or _movie(name, found, max_year)
-        except Exception:  # third-party code: this name is no match
+        except (Exception, _TooSlowError):  # third-party code: this name is no match
             continue
     return movie or VideoFields()

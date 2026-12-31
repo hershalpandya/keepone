@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import signal
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from keepone import metadata_video
 from keepone.metadata_video import (
     VideoFields,
     VideoLibraryError,
@@ -49,6 +51,11 @@ def tv(show: str, season: int, episode: int | None) -> VideoFields:
         ("1917.2019.DVDRip.avi", movie("1917", 2019)),
         ("The.Godfather.1972.x265.mkv", movie("The Godfather", 1972)),
         ("The.Godfather.1972.HEVC.mkv", movie("The Godfather", 1972)),
+        ("The Godfather (1972) {imdb-tt0068646}.mkv", movie("The Godfather", 1972)),
+        ("10000 BC (2008) [tmdbid-7840].mkv", movie("10000 BC", 2008)),
+        # Names with many large numbers.
+        ("The Godfather (1972) {tmdb-9999} 3840x2160.mkv", movie("The Godfather", 1972)),
+        ("The Godfather (1972) [1080p][9999F12A].mkv", movie("The Godfather", 1972)),
         # GX is a camera prefix only before a digit.
         ("GXTitle (1995).mkv", movie("GXTitle", 1995)),
         # Accepted limit: written like a movie, so taken for one.
@@ -67,8 +74,13 @@ def test_movie_names(guessit: Any, name: str, expected: VideoFields) -> None:
         ("Friends.S10E17E18.mkv", tv("Friends", 10, 17)),
         ("Show.S00E01.mkv", tv("Show", 0, 1)),
         ("Show.S01.mkv", tv("Show", 1, None)),
-        # Numbers that SQLite could not store.
+        ("Show.S2015E03.mkv", tv("Show", 2015, 3)),
+        # An episode number that SQLite could not store.
         ("Show.S01E99999999999999999999.mkv", tv("Show", 1, None)),
+        ("Show.S01E02.tvdb-121361.mkv", tv("Show", 1, 2)),
+        ("Show.2022.S38E8903.1080p.mkv", tv("Show", 38, 8903)),
+        ("Show 20200102 S25E40.mkv", tv("Show", 25, 40)),
+        ("Show - S01E02 [A1E23456].mkv", tv("Show", 1, 2)),
         ("Show Name - Season 2 Episode 5.mkv", tv("Show Name", 2, 5)),
         ("The.Daily.Show.2020-01-02.S01E02.mkv", tv("The Daily Show", 1, 2)),
         # Not a date, so not a camera name.
@@ -130,6 +142,8 @@ def test_tv_names(guessit: Any, name: str, expected: VideoFields) -> None:
         "Holiday 2012 TS.mp4",
         "Wedding DVD 2008.mp4",
         "Christmas 1994 VHSRip.avi",
+        # A season that SQLite could not store.
+        "99999999999999999999x01 Show.mkv",
         "Show.S99999999999999999999E01.mkv",
         # Several seasons in one file.
         "Show.S01-S03.mkv",
@@ -137,6 +151,27 @@ def test_tv_names(guessit: Any, name: str, expected: VideoFields) -> None:
 )
 def test_home_names(guessit: Any, name: str) -> None:
     assert classify(name) == HOME
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a processor-time timer")
+@pytest.mark.parametrize(
+    "name",
+    [
+        # guessit lists every number in between: hours of work and all the memory.
+        "Show.S01-S9999999.mkv",
+        "Show.1x01-1x9999999.mkv",
+        "S01-S9999." * 24 + "mkv",
+    ],
+)
+def test_a_name_that_keeps_guessit_busy_is_given_up(
+    guessit: Any, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(metadata_video, "_MAX_SECONDS", 0.3)
+    before = signal.getsignal(signal.SIGPROF)
+    assert classify(name) == HOME
+    assert classify(name, "Heat (1995).mkv") == movie("Heat", 1995)
+    assert signal.getsignal(signal.SIGPROF) is before
+    assert signal.getitimer(signal.ITIMER_PROF)[0] == 0
 
 
 @pytest.mark.parametrize(
