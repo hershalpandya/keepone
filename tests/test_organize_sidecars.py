@@ -140,6 +140,11 @@ def test_full_and_stem_sidecars_move_with_photo_and_video(tmp_path: Path) -> Non
         _tag_media(cat, "v1", "video", "2024", "07")
         _tag_media(cat, "p2", "photo", "2023", "01")
         _tag_media(cat, "v2", "video", "2023", "02")
+        _add_file(cat, "master", "inbox/heat.mkv", sha256="m1")
+        _add_file(cat, "master", "inbox/heat.xmp", sha256="x5")
+        _tag_media(cat, "m1", "video", "1995")
+        _put_tag(cat, "sha256:m1", "video_type", "movie")
+        _put_tag(cat, "sha256:m1", "title", "Heat")
 
         plan = build_organize_plan(cat)
         by_src = {r.src_path: r for r in plan.rows}
@@ -175,6 +180,9 @@ def test_full_and_stem_sidecars_move_with_photo_and_video(tmp_path: Path) -> Non
         assert by_src["inbox/CLIP_4004.xmp"].reason == (
             f"{SIDECAR_REASON_PREFIX}inbox/CLIP_4004.MOV"
         )
+
+        assert by_src["inbox/heat.mkv"].dst_path == "Videos/Movies/Heat (1995)/heat.mkv"
+        assert by_src["inbox/heat.xmp"].dst_path == "Videos/Movies/Heat (1995)/heat.xmp"
 
 
 def test_full_match_preferred_over_stem_match(tmp_path: Path) -> None:

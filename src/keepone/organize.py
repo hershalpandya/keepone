@@ -656,6 +656,22 @@ def _select_rule(
         rule_key = f"document.{cat}"
         anchor_facet = cat
         anchor_value = cat_vals[0]
+    elif kind_norm == "video":
+        type_vals = resolved.get("video_type", ("home",))
+        if len(type_vals) > 1:
+            return (
+                None,
+                None,
+                None,
+                None,
+                f"ambiguous tag: video_type ({', '.join(type_vals)})",
+            )
+        video_type = type_vals[0].casefold()
+        rule_key = f"video.{video_type}"
+        if video_type == "home" and rule_key not in config.templates:
+            rule_key = "video"
+        if rule_key not in config.templates:
+            return None, None, None, None, f"no layout template for video_type: {type_vals[0]}"
     else:
         rule_key = kind_norm
 

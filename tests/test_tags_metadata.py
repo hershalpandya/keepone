@@ -355,3 +355,322 @@ def test_every_imported_location_is_kept(imported, catalog, tmp_path):
     import_tags(other, tmp_path / "again.jsonl")
     _auto(other)
     assert _tags(other)["location"] == ["Shelbyville, US (auto)", "Springfield, US (auto)"]
+
+
+FACETS = (
+    "camera", "location", "year", "month", "video_type", "title", "show", "season",
+    "artist", "album_artist", "album",
+)
+NAMED_TRACK = "rips/2018-01-02 track.mp3"
+NAMED_CLIP = "downloads/clip_20180102.mkv"
+TRACK = {"exif_checked": 0, "audio_checked": 1, "artist": "Band", "album": "Record", "music_year": 1995}
+MOVIE = {
+    "exif_checked": 0, "video_checked": 1, "video_type": "movie", "title": "Film",
+    "release_year": 1995,
+}
+EPISODE = {
+    "exif_checked": 0, "video_checked": 1, "video_type": "tv", "show": "Serial", "season": 1,
+    "episode": 3,
+}
+NAMED_DATE = {"year": "2018", "month": "01"}
+BAND = {"artist": "Band", "album_artist": "Band", "album": "Record"}
+# One row for each set of Tags that only one extractor can make.
+ROWS = {
+    "exif": {
+        "sent": {"path": "Camera/IMG_1.jpg", "other_path": DATED, **ELSEWHERE},
+        "kept": {
+            "camera": "Acme One", "location": "Springfield, US", "year": "2015", "month": "07",
+        },
+        "here": {"exif_checked": 1, "camera": "Acme Two"},
+        "with_here": {"camera": "Acme Two", **NAMED_DATE},
+        "nothing": {"exif_checked": 1},
+        "with_nothing": NAMED_DATE,
+        "unrelated": {"exif_checked": 0, "audio_checked": 1},
+    },
+    "audio": {
+        "sent": {"path": "Music/a.mp3", "other_path": NAMED_TRACK, **TRACK},
+        "kept": {**BAND, "year": "1995"},
+        "here": {**TRACK, "artist": "Duo", "music_year": 2001},
+        "with_here": {"artist": "Duo", "album_artist": "Duo", "album": "Record", "year": "2001"},
+        "nothing": {"exif_checked": 0, "audio_checked": 1},
+        "with_nothing": NAMED_DATE,
+        "unrelated": {"exif_checked": 1},
+    },
+    "movie": {
+        "sent": {"path": "Films/a.mkv", "other_path": NAMED_CLIP, **MOVIE},
+        "kept": {"video_type": "movie", "title": "Film", "year": "1995"},
+        "here": {**MOVIE, "title": "Other Film", "release_year": 2001},
+        "with_here": {"video_type": "movie", "title": "Other Film", "year": "2001"},
+        "nothing": {"exif_checked": 0, "video_checked": 1},
+        "with_nothing": {"video_type": "home", **NAMED_DATE},
+        "unrelated": {"exif_checked": 1},
+    },
+    "tv": {
+        "sent": {"path": "Shows/a.mkv", "other_path": NAMED_CLIP, **EPISODE},
+        "kept": {"video_type": "tv", "show": "Serial", "season": "01"},
+        "here": {**EPISODE, "show": "Other Serial", "season": 12},
+        "with_here": {"video_type": "tv", "show": "Other Serial", "season": "12", **NAMED_DATE},
+        "nothing": {"exif_checked": 0, "video_checked": 1},
+        "with_nothing": {"video_type": "home", **NAMED_DATE},
+        "unrelated": {"exif_checked": 1},
+    },
+}
+
+
+def _projected(catalog):
+    """The auto Tags that Media Metadata has a say in, one value per facet."""
+    tags = _tags(catalog)
+    assert all(len(tags[f]) == 1 for f in FACETS if f in tags), tags
+    return {f: tags[f][0].removesuffix(" (auto)") for f in FACETS if f in tags}
+
+
+def _imported_view(row):
+    # The date of a TV episode is not imported: it is derived from the names here.
+    return row["kept"] | (NAMED_DATE if row["kept"].get("video_type") == "tv" else {})
+
+
+@pytest.mark.parametrize("tag_first", [False, True], ids=["fresh", "already tagged from its name"])
+@pytest.mark.parametrize("row", ROWS.values(), ids=ROWS.keys())
+def test_each_kind_of_imported_tags_stays_and_is_stable(imported, row, tag_first):
+    other = imported(tag_first=tag_first, **row["sent"])
+    _auto(other)
+    assert _projected(other) == _imported_view(row)
+    _auto(other)
+    third = _auto(other)
+    assert (third.tags_written, third.tags_pruned) == (0, 0)
+    assert _projected(other) == _imported_view(row)
+
+
+@pytest.mark.parametrize("row", ROWS.values(), ids=ROWS.keys())
+def test_each_kind_of_imported_tags_waits_until_the_content_is_hashed_here(imported, row):
+    sent = row["sent"]
+    other = imported(**sent | {"other_path": None})
+    _auto(other)
+    assert {r["facet"] for r in other.db.execute("SELECT facet FROM tags")} == row["kept"].keys()
+
+    _add(other, sent["other_path"], store="hdd", sha256="a")
+    _auto(other)
+    assert _projected(other) == _imported_view(row)
+
+
+@pytest.mark.parametrize("found", ["here", "nothing", "unrelated"])
+@pytest.mark.parametrize("row", ROWS.values(), ids=ROWS.keys())
+def test_only_the_same_extractor_replaces_imported_tags(imported, row, found):
+    other = imported(**row["sent"])
+    _cache(other, **row[found])
+    _auto(other)
+    expected = {"here": "with_here", "nothing": "with_nothing"}.get(found)
+    assert _projected(other) == (row[expected] if expected else _imported_view(row))
+
+
+@pytest.mark.parametrize("camera", ["cached", "imported"])
+def test_an_imported_movie_with_a_camera_is_a_home_video(imported, camera):
+    other = imported(**ROWS["movie"]["sent"])
+    if camera == "cached":
+        _cache(other, camera="Acme One", taken_year=2015, taken_month=7)
+    else:
+        other.db.execute(
+            "INSERT INTO tags VALUES ('sha256:a', 'camera', 'Acme One', 'acme one',"
+            " 'auto', 'active', 0)"
+        )
+    _auto(other)
+    tags = _projected(other)
+    assert (tags["video_type"], tags["camera"]) == ("home", "Acme One")
+    assert "title" not in tags
+    if camera == "cached":
+        assert (tags["year"], tags["month"]) == ("2015", "07")
+
+
+def test_two_imported_video_types_settle_on_the_newest(imported, catalog, tmp_path):
+    other = imported(**ROWS["movie"]["sent"])
+    _cache(catalog, **EPISODE)
+    _auto(catalog)
+    export_tags(catalog, tmp_path / "again.jsonl")
+    import_tags(other, tmp_path / "again.jsonl")
+    for _ in range(2):
+        _auto(other)
+        assert _projected(other) == _imported_view(ROWS["tv"])
+
+
+@pytest.mark.parametrize("how", ["manual", "rule"])
+@pytest.mark.parametrize("row", [ROWS["movie"], ROWS["tv"]], ids=["movie", "tv"])
+def test_confirming_an_imported_video_type_keeps_its_names(imported, tmp_path, row, how):
+    other = imported(**row["sent"])
+    video_type = row["kept"]["video_type"]
+    rules = None
+    if how == "manual":
+        add_tags(other, "sha256:a", [f"video_type:{video_type}"])
+    else:
+        rules = tmp_path / "rules.toml"
+        rules.write_text(f'[tags.video_type]\n"{video_type}" = ["downloads"]\n')
+    for _ in range(2):
+        _auto(other, rules_path=rules)
+        tags = _tags(other)
+        assert tags.pop("video_type") == [f"{video_type} ({how})"]
+        names = {f: v for f, v in row["kept"].items() if f != "video_type"}
+        assert {f: tags[f] for f in names} == {f: [f"{v} (auto)"] for f, v in names.items()}
+
+
+def test_an_imported_movie_with_a_title_by_hand_stays_a_movie(imported):
+    other = imported(**ROWS["movie"]["sent"])
+    add_tags(other, "sha256:a", ["title:My Film"])
+    _auto(other)
+    tags = _tags(other)
+    assert (tags["video_type"], tags["title"]) == (["movie (auto)"], ["My Film (manual)"])
+    assert _date(other) == (["1995 (auto)"], None)
+
+
+def test_an_imported_album_without_an_artist_stays(imported):
+    other = imported(**ROWS["audio"]["sent"] | {"artist": None})
+    _auto(other)
+    assert _projected(other) == {"album": "Record", "year": "1995"}
+
+
+def test_imported_music_tags_do_not_stay_on_a_video(imported):
+    other = imported(**ROWS["audio"]["sent"] | {"other_path": NAMED_CLIP})
+    _auto(other)
+    assert _projected(other) == {"video_type": "home", **NAMED_DATE}
+
+
+def test_every_video_has_a_type_before_any_metadata_is_read(catalog):
+    _add(catalog, NAMED_CLIP, sha256="a")
+    _auto(catalog)
+    assert _projected(catalog) == {"video_type": "home", **NAMED_DATE}
+
+
+@pytest.mark.parametrize("guessed_first", [False, True], ids=["new", "month guessed before"])
+@pytest.mark.parametrize("name", ["a", "2018-01-02 a"], ids=["mtime", "dated name"])
+@pytest.mark.parametrize(("release", "ext"), [(MOVIE, "mkv"), (TRACK, "mp3")], ids=["movie", "track"])
+def test_a_release_year_never_has_a_month(catalog, release, ext, name, guessed_first):
+    _add(catalog, f"{name}.{ext}", sha256="a")
+    if guessed_first:
+        _auto(catalog)
+        assert _date(catalog)[1] is not None
+    # A capture date does not beat the release year either.
+    _cache(catalog, **release | {"exif_checked": 1, "taken_year": 2015, "taken_month": 7})
+    _auto(catalog)
+    assert _date(catalog) == (["1995 (auto)"], None)
+
+
+@pytest.mark.parametrize(
+    ("year", "counts"), [(1899, False), (1942, True), (1959, True), (2027, True), (2028, False)]
+)
+@pytest.mark.parametrize("kind", ["movie", "track"])
+def test_release_years_reach_back_before_capture_dates(catalog, kind, year, counts):
+    movie = kind == "movie"
+    _add(catalog, NAMED_CLIP if movie else NAMED_TRACK, sha256="a")
+    _cache(catalog, **(MOVIE | {"release_year": year} if movie else TRACK | {"music_year": year}))
+    _auto(catalog)
+    expected = ([f"{year} (auto)"], None) if counts else (["2018 (auto)"], ["01 (auto)"])
+    assert _date(catalog) == expected
+    if movie:
+        assert _projected(catalog)["video_type"] == ("movie" if counts else "home")
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [
+        MOVIE | {"title": None},
+        MOVIE | {"release_year": None},
+        EPISODE | {"show": None},
+        EPISODE | {"season": None},
+    ],
+    ids=["movie without title", "movie without year", "tv without show", "tv without season"],
+)
+def test_an_incomplete_movie_or_episode_is_a_home_video(catalog, cached):
+    _add(catalog, NAMED_CLIP, sha256="a")
+    _cache(catalog, **cached)
+    _auto(catalog)
+    assert _projected(catalog) == {"video_type": "home", **NAMED_DATE}
+
+
+@pytest.mark.parametrize("captured", [True, False], ids=["capture date", "dated name"])
+@pytest.mark.parametrize("how", ["manual", "rule", "removed"])
+def test_a_movie_corrected_to_home_gets_a_home_date_and_no_title(catalog, tmp_path, how, captured):
+    _add(catalog, NAMED_CLIP, sha256="a")
+    taken = {"exif_checked": 1, "taken_year": 2015, "taken_month": 7} if captured else {}
+    _cache(catalog, **MOVIE | taken)
+    _auto(catalog)
+    rules = None
+    if how == "manual":
+        add_tags(catalog, "sha256:a", ["video_type:Home"])
+    elif how == "removed":
+        remove_tags(catalog, "sha256:a", ["video_type:movie"])
+    else:
+        rules = tmp_path / "rules.toml"
+        rules.write_text('[tags.video_type]\n"Home" = ["downloads"]\n')
+
+    for _ in range(2):
+        _auto(catalog, rules_path=rules)
+        tags = _tags(catalog)
+        assert [v.split()[0].casefold() for v in tags["video_type"]] == ["home"]
+        assert "title" not in tags
+        assert _date(catalog) == (
+            (["2015 (auto)"], ["07 (auto)"]) if captured else (["2018 (auto)"], ["01 (auto)"])
+        )
+
+
+def test_a_movie_by_hand_without_a_release_year_has_no_date(catalog):
+    _add(catalog, NAMED_CLIP, sha256="a")
+    _auto(catalog)
+    add_tags(catalog, "sha256:a", ["video_type:movie"])
+    _auto(catalog)
+    assert _date(catalog) == (None, None)
+    assert "title" not in _tags(catalog)
+
+
+@pytest.mark.parametrize(
+    ("correct", "year"),
+    [
+        (lambda c: add_tags(c, "sha256:a", ["year:1990"]), ["1990 (manual)"]),
+        (lambda c: remove_tags(c, "sha256:a", ["year:1995"]), None),
+    ],
+    ids=["replaced", "removed"],
+)
+def test_no_month_appears_when_the_release_year_is_corrected(catalog, correct, year):
+    _add(catalog, NAMED_CLIP, sha256="a")
+    _cache(catalog, **MOVIE)
+    _auto(catalog)
+    correct(catalog)
+    _auto(catalog)
+    assert _date(catalog) == (year, None)
+
+
+@pytest.mark.parametrize(
+    ("path", "cached", "manual", "removed", "ruled", "expected"),
+    [
+        (
+            NAMED_TRACK, TRACK, "album:Mine", "artist:Band", "album_artist",
+            {"album": ["Mine (manual)"], "album_artist": ["Ruled (rule)"]},
+        ),
+        (
+            NAMED_CLIP, EPISODE, "show:Mine", "season:01", "title",
+            {"show": ["Mine (manual)"], "title": ["Ruled (rule)"]},
+        ),
+    ],
+    ids=["music", "tv"],
+)
+def test_corrections_beat_cached_names(
+    catalog, tmp_path, path, cached, manual, removed, ruled, expected
+):
+    _add(catalog, path, sha256="a")
+    _cache(catalog, **cached)
+    _auto(catalog)
+    add_tags(catalog, "sha256:a", [manual])
+    remove_tags(catalog, "sha256:a", [removed])
+    rules = tmp_path / "rules.toml"
+    rules.write_text(f'[tags.{ruled}]\n"Ruled" = ["{path.split("/")[0]}"]\n')
+    for _ in range(2):
+        _auto(catalog, rules_path=rules)
+        tags = _tags(catalog)
+        assert {f: tags[f] for f in expected} == expected
+        assert removed.split(":")[0] not in tags
+
+
+@pytest.mark.parametrize(("own", "expected"), [(None, "Band"), ("Various", "Various")])
+def test_the_album_artist_falls_back_to_the_artist(catalog, own, expected):
+    _add(catalog, NAMED_TRACK, sha256="a")
+    _cache(catalog, **TRACK, album_artist=own)
+    _auto(catalog)
+    assert _projected(catalog)["album_artist"] == expected
+    assert not {"video_type", "title"} & _tags(catalog).keys()

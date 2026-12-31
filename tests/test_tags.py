@@ -369,3 +369,18 @@ def test_error_paths(catalog, tmp_path):
     with pytest.raises(ValueError):
         add_tags(catalog, "ssd:a.jpg", ["person:Mom", "broken"])
     assert list(catalog.db.execute("SELECT * FROM tags")) == []
+
+
+@pytest.mark.parametrize(
+    "facet", ["camera", "video_type", "album_artist", "artist", "album", "title", "show", "season"]
+)
+def test_media_facets_hold_one_value(catalog, tmp_path, facet):
+    ssd = catalog.add_store("ssd", str(tmp_path / "ssd"), provider="ssd")
+    catalog.upsert_file(ssd.id, "a.bin", 10, 1.0, hashes={"sha256": "h1"})
+    catalog.commit()
+
+    add_tags(catalog, "ssd:a.bin", [f"{facet}:First", "location:Home"])
+    add_tags(catalog, "ssd:a.bin", [f"{facet}:Second", "location:Away"])
+
+    tags = {(t.facet, t.value) for t in show_tags(catalog, "ssd:a.bin")[0].tags}
+    assert tags == {(facet, "Second"), ("location", "Home"), ("location", "Away")}

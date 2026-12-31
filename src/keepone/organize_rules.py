@@ -28,6 +28,8 @@ DOCUMENT_CATEGORIES: tuple[str, ...] = ("school", "job", "topic")
 DEFAULT_LAYOUT: dict[str, str] = {
     "photo": "Photos/{year}/{year}-{month}{ event?}",
     "video": "Videos/Home/{year}/{year}-{month}{ event?}",
+    "video.movie": "Videos/Movies/{title} ({year})",
+    "video.tv": "Videos/TV/{show}/Season {season}",
     "music": "Music/{album_artist}/{album}{ ({year?})}",
     "document.school": "Documents/School/{school}/{subpath?}",
     "document.job": "Documents/Work/{job}/{subpath?}",
@@ -39,6 +41,9 @@ DEFAULT_LAYOUT: dict[str, str] = {
 
 _ILLEGAL_CHARS_RE = re.compile(r'[/\\:*?"<>|]')
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TRAILING_DOTS_SPACE_RE = re.compile(r"[\s.]+$")
+# Common file systems allow 255 bytes per name; the rest is room for template text.
+_MAX_VALUE_BYTES = 200
 _PLACEHOLDER_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _SIMPLE_OPTIONAL_RE = re.compile(r"^(\s*)([a-zA-Z][a-zA-Z0-9_-]*)\?(\s*)$")
 
@@ -51,6 +56,15 @@ def sanitize_segment(text: str) -> str:
     if cleaned in ("", ".", ".."):
         return ""
     return cleaned
+
+
+def _trim_value(value: str) -> str:
+    """Cut a sanitised value to the byte limit at a character boundary."""
+    encoded = value.encode("utf-8")
+    if len(encoded) <= _MAX_VALUE_BYTES:
+        return value
+    cut = encoded[:_MAX_VALUE_BYTES].decode("utf-8", errors="ignore")
+    return _TRAILING_DOTS_SPACE_RE.sub("", cut)
 
 
 def sanitize_subpath(subpath: str) -> str:
@@ -139,6 +153,8 @@ class CompiledTemplate:
                 val = sanitize_subpath(raw_val)
             else:
                 val = sanitize_segment(raw_val)
+                if tok.name != "atomic_name":  # an existing folder keeps its name
+                    val = _trim_value(val)
 
             if not val:
                 if tok.optional:

@@ -117,6 +117,8 @@ def test_load_organize_rules_defaults_and_missing_explicit(tmp_path: Path) -> No
     assert set(DEFAULT_LAYOUT) == {
         "photo",
         "video",
+        "video.movie",
+        "video.tv",
         "music",
         "document.school",
         "document.job",
@@ -469,3 +471,155 @@ UCLA = ["ucla"]
         assert row.action == "move"
         assert row.dst_path == "Study/UCLA/CS 32/hw1.pdf"
         assert row.rule == "document.school"
+
+
+# ---------------------------------------------------------------------------
+# Video dispatch by video_type
+# ---------------------------------------------------------------------------
+
+_MOVIE = (("video_type", "movie"), ("title", "Heat"), ("year", "1995"))
+_TV = (("video_type", "tv"), ("show", "Lost"), ("season", "02"))
+_DATED = (("year", "2019"), ("month", "07"))
+
+
+@pytest.mark.parametrize(
+    ("tags", "rules_toml", "rule", "expected"),
+    [
+        (_MOVIE, "", "video.movie", "Videos/Movies/Heat (1995)"),
+        (_TV, "", "video.tv", "Videos/TV/Lost/Season 02"),
+        ((("video_type", "Home"), *_DATED), "", "video", "Videos/Home/2019/2019-07"),
+        (_DATED, "", "video", "Videos/Home/2019/2019-07"),
+        (
+            _DATED,
+            '[layout.video]\nhome = "Family/{year}"\n',
+            "video.home",
+            "Family/2019",
+        ),
+        (
+            _MOVIE,
+            '[layout.video]\nmovie = "Films/{title}"\n',
+            "video.movie",
+            "Films/Heat",
+        ),
+        (_TV, '[layout]\n"video.tv" = "Series/{show}"\n', "video.tv", "Series/Lost"),
+        (
+            (("video_type", "Concert"), ("year", "2019")),
+            '[layout.video]\nconcert = "Concerts/{year}"\n',
+            "video.concert",
+            "Concerts/2019",
+        ),
+        (
+            _MOVIE,
+            '[[override]]\ntags = { video_type = "movie" }\nto = "Kids/{title}"\n',
+            "override[1]",
+            "Kids/Heat",
+        ),
+    ],
+)
+def test_video_destination_follows_video_type(
+    tmp_path: Path,
+    tags: tuple[tuple[str, str], ...],
+    rules_toml: str,
+    rule: str,
+    expected: str,
+) -> None:
+    rules = tmp_path / "rules.toml"
+    rules.write_text(rules_toml, encoding="utf-8")
+    with _make_catalog(tmp_path) as cat:
+        _add_file(cat, "master", "in/clip.mkv", sha256="v1")
+        _put_tag(cat, "sha256:v1", "kind", "video")
+        for facet, value in tags:
+            _put_tag(cat, "sha256:v1", facet, value)
+
+        (row,) = build_organize_plan(cat, rules_path=rules).rows
+
+        assert (row.action, row.rule, row.dst_path) == ("move", rule, f"{expected}/clip.mkv")
+
+
+@pytest.mark.parametrize(
+    ("tags", "reason"),
+    [
+        (
+            (*_MOVIE, ("video_type", "tv")),
+            "ambiguous tag: video_type (movie, tv)",
+        ),
+        ((("video_type", "Concert"), *_DATED), "no layout template for video_type: Concert"),
+        ((("video_type", "movie"), ("year", "1995")), "missing required tag(s): title"),
+        ((("video_type", "movie"), ("title", "Heat")), "missing required tag(s): year"),
+        ((("video_type", "tv"), ("season", "02")), "missing required tag(s): show"),
+        ((("video_type", "tv"), ("show", "Lost")), "missing required tag(s): season"),
+    ],
+)
+def test_unplaceable_video_goes_to_review_with_original_path(
+    tmp_path: Path, tags: tuple[tuple[str, str], ...], reason: str
+) -> None:
+    with _make_catalog(tmp_path) as cat:
+        _add_file(cat, "master", "in/clip.mkv", sha256="v1")
+        _put_tag(cat, "sha256:v1", "kind", "video")
+        for facet, value in tags:
+            _put_tag(cat, "sha256:v1", facet, value)
+
+        (row,) = build_organize_plan(cat).rows
+
+        assert (row.action, row.dst_path, row.reason) == ("review", "_Review/in/clip.mkv", reason)
+
+
+# ---------------------------------------------------------------------------
+# Hostile and over-long tag values
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    ["a/b\\c", "..", "../../x", "..\\..\\x", "/etc/passwd", "a\x00\n\x1fb", "...", "\x01\x02", "漢" * 200],
+)
+def test_hostile_tag_values_cannot_escape_or_overflow_a_folder(
+    tmp_path: Path, hostile: str
+) -> None:
+    # facet -> (tags of the file, top folder, path parts including the file name)
+    cases: dict[str, tuple[tuple[tuple[str, str], ...], str, int]] = {
+        "title": (_MOVIE, "Videos/Movies/", 4),
+        "show": (_TV, "Videos/TV/", 5),
+        "season": (_TV, "Videos/TV/", 5),
+        "album_artist": ((("album_artist", "Band"), ("album", "LP")), "Music/", 4),
+        "album": ((("album_artist", "Band"), ("album", "LP")), "Music/", 4),
+    }
+    with _make_catalog(tmp_path) as cat:
+        for facet, (tags, _top, _depth) in cases.items():
+            _add_file(cat, "master", f"in/{facet}.bin", sha256=facet)
+            kind = "music" if facet.startswith("album") else "video"
+            _put_tag(cat, f"sha256:{facet}", "kind", kind)
+            for name, value in {**dict(tags), facet: hostile}.items():
+                _put_tag(cat, f"sha256:{facet}", name, value)
+
+        by_src = {r.src_path: r for r in build_organize_plan(cat).rows}
+
+        for facet, (_tags, top, depth) in cases.items():
+            row = by_src[f"in/{facet}.bin"]
+            if row.action == "review":
+                assert row.reason == f"missing required tag(s): {facet}"
+                assert row.dst_path == f"_Review/in/{facet}.bin"
+                continue
+            parts = row.dst_path.split("/")
+            assert row.dst_path.startswith(top)
+            assert len(parts) == depth
+            assert not {"", ".", ".."} & set(parts)
+            assert "\\" not in row.dst_path
+            assert all(len(p.encode("utf-8")) <= 255 for p in parts)
+
+
+@pytest.mark.parametrize(
+    ("title", "folder"),
+    [
+        ("漢" * 200, "漢" * 66),
+        ("a" * 198 + " . tail", "a" * 198),
+        ("a" * 200, "a" * 200),
+    ],
+)
+def test_long_placeholder_value_is_cut_to_200_bytes(title: str, folder: str) -> None:
+    assert parse_template("{title} (x)").render({"title": title}) == (f"{folder} (x)", ())
+
+
+def test_a_long_atomic_folder_name_is_not_cut() -> None:
+    name = "漢" * 80  # 240 bytes: an existing folder can be called this
+    assert parse_template("Code/{atomic_name}").render({"atomic_name": name}) == (f"Code/{name}", ())

@@ -1,10 +1,12 @@
 """Automatic tagging using built-in heuristics and ``rules.toml``.
 
-Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``,
-``found-on``, and ``camera`` and ``location`` from cached Media Metadata) and
-user-defined ``rule`` tags from ``[tags.<facet>]`` in ``rules.toml`` for every
+Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``, ``found-on``,
+and from cached Media Metadata ``camera``, ``location``, ``video_type`` with
+``title`` or ``show`` and ``season``, ``artist``, ``album_artist`` and ``album``)
+and user-defined ``rule`` tags from ``[tags.<facet>]`` in ``rules.toml`` for every
 non-empty hashed content group in the catalog while respecting
-``manual > rule > auto`` precedence and ``removed`` tombstones.
+``manual > rule > auto`` precedence and ``removed`` tombstones. It reads only the
+Catalog.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog, KnownPath
 from .matching import Member
-from .metadata import MediaMetadata, metadata_by_key
+from .metadata import MediaMetadata, metadata_by_key, valid_release_year
 from .tags import (
     SINGLE_VALUED_FACETS,
     _build_content_index,
@@ -31,7 +33,48 @@ from .tags_rules import default_rules_path, load_rules
 from .units import PHOTO_EXTS, VIDEO_EXTS
 
 _MIN_YEAR = 1970
-_METADATA_FACETS = frozenset({"year", "month", "camera", "location"})
+
+
+@dataclass(frozen=True)
+class _ImportedRule:
+    """``auto`` Tags that only one extractor could have made."""
+
+    checked: str  # MediaMetadata column: the extractor ran in this Catalog
+    kind: str | None  # content kind it applies to; None for every kind
+    markers: frozenset[tuple[str, str | None]]  # (facet, value_norm or any)
+    facets: frozenset[str]
+
+
+# video_type:home is no marker: it needs no extractor.
+_IMPORTED_RULES = (
+    _ImportedRule(
+        "exif_checked",
+        None,
+        frozenset({("camera", None), ("location", None)}),
+        frozenset({"camera", "location", "year", "month"}),
+    ),
+    _ImportedRule(
+        "audio_checked",
+        "music",
+        frozenset({("artist", None), ("album_artist", None), ("album", None)}),
+        frozenset({"artist", "album_artist", "album", "year"}),
+    ),
+    _ImportedRule(
+        "video_checked",
+        "video",
+        frozenset({("video_type", "movie"), ("title", None)}),
+        frozenset({"video_type", "title", "year"}),
+    ),
+    _ImportedRule(
+        "video_checked",
+        "video",
+        frozenset({("video_type", "tv"), ("show", None), ("season", None)}),
+        frozenset({"video_type", "show", "season"}),
+    ),
+)
+# The facets that name each video type
+_VIDEO_NAMES: dict[str, tuple[str, ...]] = {"movie": ("title",), "tv": ("show", "season")}
+_VIDEO_FACETS = frozenset({"video_type"}.union(*_VIDEO_NAMES.values()))
 
 _EXT_TO_KIND: dict[str, str] = {}
 for _kind, _exts in (
@@ -270,21 +313,30 @@ def extract_date(
 
 
 def _imported_metadata_tags(
-    rows: Sequence[sqlite3.Row], meta: MediaMetadata | None
+    rows: Sequence[sqlite3.Row], meta: MediaMetadata | None, kind: str | None = None
 ) -> list[sqlite3.Row]:
-    """Active ``auto`` date, camera and location rows that were read in another Catalog.
+    """Active ``auto`` rows that were read from the content in another Catalog.
 
-    Only Media Metadata gives an ``auto`` camera or location, so on content that was
-    never inspected here they came from an import, and the date with them.
+    Where an extractor never ran here, the Tags that only it could have made came
+    from an import. ``kind`` is None for content whose kind is not known here.
     """
-    if meta is not None and meta.exif_checked:
-        return []
-    found = [
+    auto = [r for r in rows if r["origin"] == "auto" and r["status"] == "active"]
+    facets: set[str] = set()
+    for rule in _IMPORTED_RULES:
+        if meta is not None and getattr(meta, rule.checked):
+            continue
+        if kind is not None and rule.kind not in (None, kind):
+            continue
+        if any(
+            (r["facet"], None) in rule.markers or (r["facet"], r["value_norm"]) in rule.markers
+            for r in auto
+        ):
+            facets |= rule.facets
+    return [
         r
-        for r in rows
-        if r["origin"] == "auto" and r["status"] == "active" and r["facet"] in _METADATA_FACETS
+        for r in auto
+        if r["facet"] in facets and (r["facet"], r["value_norm"]) != ("video_type", "home")
     ]
-    return found if any(r["facet"] in ("camera", "location") for r in found) else []
 
 
 def _settle_imported(
@@ -320,6 +372,105 @@ def _settle_imported(
     return kept
 
 
+@dataclass(frozen=True)
+class _Media:
+    """What a video or a track was released as."""
+
+    tags: dict[str, str | None]
+    release_year: str | None = None
+    release_only: bool = False  # the release year or nothing: no month, no guessed year
+
+
+def _cached_video(
+    meta: MediaMetadata | None, max_year: int
+) -> tuple[str, dict[str, str], str | None]:
+    """``(video_type, names, release year)``; an incomplete movie or episode is ``home``."""
+    if meta is not None:
+        if meta.video_type == "movie" and meta.title:
+            year = valid_release_year(meta.release_year, max_year)
+            if year is not None:
+                return "movie", {"title": meta.title}, str(year)
+        if meta.video_type == "tv" and meta.show and meta.season is not None:
+            return "tv", {"show": meta.show, "season": f"{meta.season:02d}"}, None
+    return "home", {}, None
+
+
+def _video_source(
+    meta: MediaMetadata | None, imported: dict[str, str], max_year: int
+) -> tuple[str, dict[str, str], str | None]:
+    """``_cached_video``, or what was imported. A camera always means ``home``."""
+    if (meta is not None and meta.camera) or "camera" in imported:
+        return "home", {}, None
+    video_type = imported.get("video_type", "").casefold()
+    if not video_type:  # set by hand or rule since the import: the names still tell
+        video_type = next((t for t, names in _VIDEO_NAMES.items() if imported.keys() & names), "")
+    if video_type in _VIDEO_NAMES:
+        names = {f: imported[f] for f in _VIDEO_NAMES[video_type] if f in imported}
+        return video_type, names, imported.get("year") if video_type == "movie" else None
+    return _cached_video(meta, max_year)
+
+
+def _video_media(
+    meta: MediaMetadata | None,
+    imported: dict[str, str],
+    *,
+    chosen: str | None,
+    tombstones: set[tuple[str, str]],
+    max_year: int,
+) -> _Media:
+    """``chosen`` is the manual or rule video type. Names and release year belong
+    to the source type, so they are dropped when the content is corrected to another."""
+    source, names, year = _video_source(meta, imported, max_year)
+    effective = chosen or ("home" if ("video_type", source) in tombstones else source)
+    if effective != source:
+        names, year = {}, None
+    return _Media({"video_type": effective, **names}, year, release_only=effective == "movie")
+
+
+def _music_media(
+    meta: MediaMetadata | None, imported: dict[str, str], max_year: int
+) -> _Media:
+    tags: dict[str, str | None] = {}
+    year = None
+    if meta is not None:
+        tags = {
+            "artist": meta.artist,
+            "album_artist": meta.album_artist or meta.artist,
+            "album": meta.album,
+        }
+        cached_year = valid_release_year(meta.music_year, max_year)
+        year = None if cached_year is None else str(cached_year)
+    if year is None and imported.keys() & {"artist", "album_artist", "album"}:
+        year = imported.get("year")
+    return _Media(tags, year, release_only=year is not None)
+
+
+def _date_tags(
+    media: _Media,
+    kept: dict[tuple[str, str], str],
+    derived: tuple[str | None, str | None],
+    hand_set: set[str],
+) -> tuple[dict[tuple[str, str], str], dict[str, str | None]]:
+    """Choose between the imported date and the date of this Catalog.
+
+    Returns the imported Tags that stay and the date to add to them.
+    """
+    facets = {facet for facet, _ in kept}
+    # Only beside a camera or location is an imported year a capture date.
+    captured = bool(facets & {"camera", "location"})
+    dropped: set[str]
+    date_tags: dict[str, str | None]
+    if media.release_only:
+        dropped, date_tags = {"year", "month"}, {"year": media.release_year}
+    elif captured and "year" in facets | hand_set:
+        dropped, date_tags = set(), {}
+    else:
+        # Without a year the imported month says little: derive the whole date here.
+        dropped = {"month"} if captured else {"year", "month"}
+        date_tags = {"year": derived[0], "month": derived[1]}
+    return {key: value for key, value in kept.items() if key[0] not in dropped}, date_tags
+
+
 def auto_tag(
     catalog: Catalog,
     *,
@@ -353,6 +504,7 @@ def auto_tag(
         ck: ms for ck, ms in idx.group_members.items() if ms and ms[0].size > 0
     }
     ts = time.time() if now is None else now
+    max_year = (current_year if current_year is not None else datetime.now(UTC).year) + 1
     tags_written = 0
     tags_pruned = 0
 
@@ -402,21 +554,41 @@ def auto_tag(
         taken = None
         if meta is not None and meta.taken_year is not None:
             taken = (meta.taken_year, meta.taken_month)
-        year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
-        projected = {"year": year, "month": month}
-        imported = _imported_metadata_tags(existing_rows, meta)
+        derived = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
+        kept: dict[tuple[str, str], str] = {}
+        imported = _imported_metadata_tags(existing_rows, meta, kind)
         if imported:
             # An earlier run may have dated this content from its own paths alone.
             own = extract_date(ms, current_year=current_year)
-            kept = _settle_imported(imported, computed=(year, month), own=own)
-            facets = {facet for facet, _ in kept}
-            if "year" in facets | manual_single_facets | rule_single_facets:
-                projected = {}
-            else:
-                # Without a year the imported month says little: derive the whole date here.
-                kept = {key: value for key, value in kept.items() if key[0] != "month"}
-            auto_desired.update(kept)
-        elif meta is not None:
+            kept = _settle_imported(imported, computed=derived, own=own)
+
+        single = {facet: value for (facet, _), value in kept.items()}
+        media = _Media({})
+        if kind == "video":
+            chosen = next(
+                (
+                    r["value_norm"]
+                    for r in existing_rows
+                    if r["facet"] == "video_type"
+                    and r["origin"] == "manual"
+                    and r["status"] == "active"
+                ),
+                next((vn for facet, vn in rule_desired if facet == "video_type"), None),
+            )
+            media = _video_media(
+                meta, single, chosen=chosen, tombstones=tombstones, max_year=max_year
+            )
+        elif kind == "music":
+            media = _music_media(meta, single, max_year)
+
+        kept, date_tags = _date_tags(
+            media, kept, derived, manual_single_facets | rule_single_facets
+        )
+        auto_desired.update(
+            {key: value for key, value in kept.items() if key[0] not in _VIDEO_FACETS}
+        )
+        projected = date_tags | media.tags
+        if meta is not None:
             projected |= {"camera": meta.camera, "location": meta.location}
         for facet, projected_value in projected.items():
             if projected_value:

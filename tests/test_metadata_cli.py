@@ -1,6 +1,7 @@
 """``keepone metadata`` driven through the command line, with the fake ExifTool."""
 
 import hashlib
+import importlib
 import json
 import os
 import sys
@@ -42,6 +43,18 @@ PARIS = fake_media(
 )
 
 
+def _load(name):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+# Imported once, here: a package first imported inside a test would be dropped from
+# sys.modules afterwards without its submodules, and later tests would get a broken one.
+_EXTRAS = {name: _load(name) for name in ("mutagen", "guessit")}
+
+
 def photo(n: int) -> bytes:
     return fake_media({"Model": f"cam{n}"})
 
@@ -54,6 +67,20 @@ def key(data: bytes) -> str:
 def no_geocoder(monkeypatch):
     """Tests see no geocoding package unless they ask for the stub."""
     monkeypatch.setitem(sys.modules, GEO_PACKAGE, None)
+
+
+@pytest.fixture(autouse=True)
+def install_extra(monkeypatch):
+    """Tests see no mutagen or guessit, installed or not, unless they ask for one."""
+    for name in _EXTRAS:
+        monkeypatch.setitem(sys.modules, name, None)
+
+    def install(name: str) -> None:
+        if _EXTRAS[name] is None:
+            pytest.skip(f"{name} is not installed")
+        monkeypatch.setitem(sys.modules, name, _EXTRAS[name])
+
+    return install
 
 
 @pytest.fixture
@@ -147,8 +174,8 @@ def test_reads_once_caches_and_refreshes_without_touching_files(env):
 
 
 def test_dry_run_reads_and_writes_nothing(env, fake_rclone, monkeypatch):
-    env.drive("ssd", {"a.jpg": PARIS})
-    env.cloud("gdrive", {"b.jpg": photo(1)})
+    env.drive("ssd", {"a.jpg": PARIS, "song.mp3": b"song", "clip.mp4": photo(2)})
+    env.cloud("gdrive", {"b.jpg": photo(1), "cloud.mp3": b"cloud song"})
     # A row under a weaker key, as a cloud-only scan would have left it.
     weak = f"md5:{hashlib.md5(PARIS).hexdigest()}"
     env.save(MediaMetadata(weak, gps_lat=1.0, gps_lon=2.0))
@@ -156,10 +183,13 @@ def test_dry_run_reads_and_writes_nothing(env, fake_rclone, monkeypatch):
 
     out = env.run("metadata", "--dry-run")
     assert "exiftool          ready (13.68)" in out
-    for name in ("mutagen", "guessit", "reverse_geocoder"):
-        assert name in out
-    assert "local reads: 1" in out
-    assert "cloud header reads: 1\n" in out
+    for name in _EXTRAS:
+        assert f"{name:<17} unavailable: not installed" in out
+    assert "reverse_geocoder" in out
+    assert "local reads: 2" in out
+    assert "local music reads: 1" in out
+    assert "video names to classify: 1" in out
+    assert "cloud header reads: 2\n" in out
     assert "geocoding lookups: 1" in out
     assert list(env.rows()) == [weak]
     assert env.reads() == [] and calls == []
@@ -389,7 +419,7 @@ def test_without_exiftool_it_says_so_and_still_geocodes(env, monkeypatch, add_ge
     monkeypatch.setenv("PATH", str(env.root / "empty-bin"))
 
     out = env.run("metadata")
-    assert "Nothing inspected: exiftool was not found on PATH" in out
+    assert "Photos and videos not inspected: exiftool was not found on PATH" in out
     assert env.rows()[key(PARIS)].location == "Paris, FR"
     assert key(photo(1)) not in env.rows()
 
@@ -398,7 +428,7 @@ def test_an_unsafe_exiftool_is_reported_and_never_given_a_file(env, monkeypatch)
     env.drive("ssd", {"a.jpg": PARIS})
     monkeypatch.setenv("FAKE_EXIFTOOL_VERSION", "12.37")
     out = env.run("metadata")
-    assert "Nothing inspected: exiftool 12.37 is not supported: before 12.38" in out
+    assert "Photos and videos not inspected: exiftool 12.37 is not supported: before 12.38" in out
     assert "can make it run commands" in out
     assert env.reads() == []
     assert env.rows() == {}
@@ -450,3 +480,57 @@ def test_help_says_another_store_may_be_read(env):
     with pytest.raises(SystemExit):
         env.run("metadata", "--help")
     assert "another mounted store" in " ".join(env.capsys.readouterr().out.split())
+
+
+_SKIPPED = {
+    "mutagen": "Music tags skipped for 1 item(s): mutagen not installed;"
+    " install 'keepone[organize]' and run again.",
+    "guessit": "Video names skipped for 1 item(s): guessit not installed;"
+    " install 'keepone[organize]' and run again.",
+}
+
+
+@pytest.mark.parametrize(
+    ("files", "exiftool", "skipped"),
+    [
+        (("song.mp3",), True, ("mutagen",)),
+        (("clip.mp4",), True, ("guessit",)),
+        (("song.mp3", "clip.mp4"), True, ("mutagen", "guessit")),
+        (("song.mp3", "clip.mp4"), False, ("mutagen", "guessit")),
+    ],
+    ids=["mutagen", "guessit", "both", "and-exiftool"],
+)
+def test_a_missing_extractor_skips_only_its_part(env, monkeypatch, files, exiftool, skipped):
+    contents = {"a.jpg": PARIS, "song.mp3": b"song", "clip.mp4": photo(1)}
+    env.drive("ssd", {name: contents[name] for name in ("a.jpg", *files)})
+    if not exiftool:
+        monkeypatch.setenv("PATH", str(env.root / "empty-bin"))
+
+    out = env.run("metadata")
+    for package, message in _SKIPPED.items():
+        assert (message in out) == (package in skipped)
+    assert ("Photos and videos not inspected: exiftool was not found" in out) != exiftool
+    read = [name for name in ("a.jpg", "clip.mp4") if exiftool and name in ("a.jpg", *files)]
+    assert set(env.rows()) == {key(contents[name]) for name in read}
+    assert all((r.audio_checked, r.video_checked) == (0, 0) for r in env.rows().values())
+
+
+def test_an_extractor_installed_later_runs_alone(env, install_extra):
+    env.drive("ssd", {"a.jpg": PARIS, "song.mp3": b"song", "clip.mp4": photo(1)})
+    env.run("metadata")
+    assert len(env.reads()) == 2
+
+    install_extra("mutagen")
+    out = env.run("metadata")
+    assert "local reads: 0" in out and "local music reads: 1" in out
+    assert "Read tags of 1 music file(s)" in out
+    assert env.rows()[key(b"song")].audio_checked == 1
+    assert env.rows()[key(photo(1))].video_checked == 0
+
+    install_extra("guessit")
+    out = env.run("metadata")
+    assert "local music reads: 0" in out and "Classified 1 video name(s)" in out
+    row = env.rows()[key(photo(1))]
+    assert (row.video_type, row.video_checked, row.exif_checked) == ("home", 1, 1)
+    assert "already inspected: 3" in env.run("metadata")
+    assert len(env.reads()) == 2
