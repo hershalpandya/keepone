@@ -71,6 +71,9 @@ jobs:
       - name: Verify pre-commit scope routing
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.13'
         run: bash tests/pre-commit-scope.sh
+      - name: Verify the skill scan script
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.13'
+        run: bash tests/scan-skills.sh
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.17"
@@ -200,6 +203,37 @@ jobs:
           assert failures == 0, f"expected failures == 0, got {failures}"
           assert errors == 0, f"expected errors == 0, got {errors}"
           PY
+
+  # Same pinned version as hershalpandya/skills: the copied baselines belong to it.
+  skillspector:
+    name: SkillSpector skill scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check out SkillSpector v2.13.9
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: NVIDIA/SkillSpector
+          ref: 9af01233e8f77a83c230829787e243e56d5c24e7
+          path: .skillspector
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.17"
+          require-checksums: true
+          enable-cache: false
+      - name: Install SkillSpector from its own hash-locked uv.lock
+        working-directory: .skillspector
+        run: |
+          uv sync --locked --no-dev --python 3.13
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Scan every skill, static analysis only
+        run: |
+          skillspector --version
+          bash scripts/scan-skills.sh
 
   grype:
     name: Grype vulnerability scan
