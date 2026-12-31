@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from conftest import write
 
-from keepone.catalog import Catalog, StoreRecord
+from keepone.catalog import Catalog, StoreRecord, remote_join
+from keepone.cloud import run_rclone_bytes
 from keepone.quickxor import QuickXorHash
 from keepone.stores import QUARANTINE_DIR, Store, UnsupportedOperation
 
@@ -167,6 +168,110 @@ def check_verify(fx: StoreFixture) -> None:
     root.rename(root.with_name(root.name + "-gone"))
     with pytest.raises(FileNotFoundError):
         fx.store.verify(cat)
+
+
+def check_read_bytes(fx: StoreFixture) -> None:
+    root = fx.root
+    raw = bytes(range(256))
+    write(root, "docs/bin.dat", raw)
+    write(root, "docs/empty.bin", b"")
+    (root / "docs/empty_dir").mkdir(parents=True)
+    write(root, "docs/nonempty_dir/child.bin", b"child")
+
+    # Head reads (default and explicit)
+    assert fx.store.read_bytes("docs/bin.dat") == raw
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=10) == raw[:10]
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=10, from_end=False) == raw[:10]
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=len(raw), from_end=False) == raw
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=len(raw) + 50, from_end=False) == raw
+
+    # Tail reads
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=10, from_end=True) == raw[-10:]
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=len(raw), from_end=True) == raw
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=len(raw) + 50, from_end=True) == raw
+
+    # Empty file
+    assert fx.store.read_bytes("docs/empty.bin", max_bytes=16, from_end=False) == b""
+    assert fx.store.read_bytes("docs/empty.bin", max_bytes=16, from_end=True) == b""
+
+    # Zero max_bytes
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=0, from_end=False) == b""
+    assert fx.store.read_bytes("docs/bin.dat", max_bytes=0, from_end=True) == b""
+
+    # Negative max_bytes
+    with pytest.raises(ValueError):
+        fx.store.read_bytes("docs/bin.dat", max_bytes=-1)
+    with pytest.raises(ValueError):
+        fx.store.read_bytes("docs/bin.dat", max_bytes=-1, from_end=True)
+
+    # Missing paths
+    with pytest.raises(FileNotFoundError):
+        fx.store.read_bytes("docs/missing.bin")
+    with pytest.raises(FileNotFoundError):
+        fx.store.read_bytes("docs/missing.bin", max_bytes=0)
+    with pytest.raises(FileNotFoundError):
+        fx.store.read_bytes("docs/missing.bin", max_bytes=10, from_end=True)
+
+    # Directories (empty and non-empty, head and tail)
+    for folder in ("docs/empty_dir", "docs/nonempty_dir"):
+        for from_end in (False, True):
+            with pytest.raises(FileNotFoundError):
+                fx.store.read_bytes(folder, max_bytes=16, from_end=from_end)
+
+    # Path traversal and absolute paths
+    for bad_path in ("../escape.bin", "/abs/path.bin"):
+        with pytest.raises(ValueError):
+            fx.store.read_bytes(bad_path)
+    if not fx.store.is_local:
+        for bad_path in ("docs/../docs/bin.dat", "C:/win.bin"):
+            with pytest.raises(ValueError):
+                fx.store.read_bytes(bad_path)
+
+    # Unavailable store
+    root.rename(root.with_name(root.name + "-gone"))
+    with pytest.raises(FileNotFoundError):
+        fx.store.read_bytes("docs/bin.dat")
+
+
+def check_rclone_cat(root: Path, remote_root: str) -> None:
+    """Pin ``rclone cat`` itself: run on real rclone and on the fake, so they cannot drift."""
+    payload = bytes(range(256))
+    write(root, "sample.bin", payload)
+    write(root, "empty.bin", b"")
+    (root / "empty_dir").mkdir()
+    # No byte repeats across these files, so a sorted comparison identifies every slice.
+    write(root, "tree/a.bin", b"abcde")
+    write(root, "tree/b.bin", b"fghij")
+    write(root, "tree/short.bin", b"k")
+    write(root, "tree/sub/deep/c.bin", b"lmnop")
+
+    def cat(rel: str, *limit: str) -> tuple[int, bytes]:
+        proc = run_rclone_bytes(["cat", *limit, remote_join(remote_root, rel)], check=False)
+        return proc.returncode, proc.stdout
+
+    size = len(payload)
+    everything = b"abcdefghijklmnop"
+    # limit -> (output for sample.bin, output for tree/ in any order)
+    cases: list[tuple[tuple[str, ...], bytes, bytes]] = [
+        ((), payload, everything),
+        (("--head", "3"), payload[:3], b"abcfghklmn"),
+        (("--tail", "3"), payload[-3:], b"cdehijknop"),
+        (("--head", str(size)), payload, everything),
+        (("--tail", str(size)), payload, everything),
+        (("--head", str(size + 50)), payload, everything),
+        (("--tail", str(size + 50)), payload, everything),
+        # 0 means "no limit", not "no bytes".
+        (("--head", "0"), payload, everything),
+        (("--tail", "0"), payload, everything),
+    ]
+    for limit, file_output, tree_output in cases:
+        assert cat("sample.bin", *limit) == (0, file_output), limit
+        assert cat("empty.bin", *limit) == (0, b""), limit
+        assert cat("empty_dir", *limit) == (0, b""), limit
+        # A folder prints every file below it, with the limit applied to each file.
+        rc, out = cat("tree", *limit)
+        assert (rc, sorted(out)) == (0, sorted(tree_output)), limit
+        assert cat("missing.bin", *limit)[0] == 3, limit
 
 
 def check_read_text(fx: StoreFixture) -> None:

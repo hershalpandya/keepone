@@ -28,6 +28,8 @@ from store_contract_checks import (
     check_move,
     check_prune_empty_dirs,
     check_quarantine,
+    check_rclone_cat,
+    check_read_bytes,
     check_read_text,
     check_verify,
 )
@@ -94,6 +96,10 @@ def test_real_rclone_quarantine(real_store: StoreFixture) -> None:
 
 def test_real_rclone_verify(real_store: StoreFixture) -> None:
     check_verify(real_store)
+
+
+def test_real_rclone_read_bytes(real_store: StoreFixture) -> None:
+    check_read_bytes(real_store)
 
 
 def test_real_rclone_read_text(real_store: StoreFixture) -> None:
@@ -200,6 +206,12 @@ def test_probe_exit_codes_missing_dir_vs_file(tmp_path: Path, real_rclone_config
 
     for label, rc, expected_rc in results:
         assert rc == expected_rc, f"{label}: expected rc={expected_rc}, got {rc}"
+
+
+def test_probe_cat_contract(tmp_path: Path, real_rclone_config: Path) -> None:
+    del real_rclone_config
+    root = tmp_path / "remote"
+    check_rclone_cat(root, f"localtest:{root}")
 
 
 def test_probe_lsjson_stat_shapes(tmp_path: Path, real_rclone_config: Path) -> None:
