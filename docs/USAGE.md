@@ -132,9 +132,80 @@ rule Tags, `found-on`, and dates remain intact.
 A **Tag** is `facet:value`, for example `person:Mom`. It belongs to the content,
 so all copies share it. Your files are never changed.
 
+### Read dates, music and film details
+
+`keepone metadata` reads **Media Metadata** (when and where a photo was taken, which camera,
+artist and album, movie or TV names) into the **Catalog**. `tags auto` then turns it into
+**Tags**. Run `scan` first (and `hash --all` on drives), then this, then `tags auto`.
+
+It uses optional tools. Install the ones you want:
+
+| For | Install |
+|---|---|
+| photos and videos | [ExifTool](https://exiftool.org) 12.38 or newer |
+| music tags, movie and TV names | `pip install -e ".[organize]"` (mutagen and guessit; `keepone[organize]`) |
+| place names from GPS | `pip install -e ".[geo]"` (reverse_geocoder; `keepone[geo]`) |
+
+```bash
+keepone metadata --dry-run         # what is installed, and what would be read
+keepone metadata                   # read everything not read yet
+keepone metadata ssd               # only content that has a copy on this Store
+keepone metadata --refresh         # read again what was already read
+keepone metadata --local-only      # download nothing: leave out cloud-only files
+```
+
+`STORE` only limits which content is chosen: another plugged-in drive's copy may be the one
+read. You can stop and run it again; finished files are saved. For example:
+
+```text
+$ keepone metadata --dry-run
+Extractors:
+  exiftool          ready (13.72)
+  mutagen           ready
+  guessit           ready
+  reverse_geocoder  unavailable: not installed
+Photos, videos and music:
+  local reads: 1
+  local music reads: 1
+  video names to classify: 4
+  cloud header reads: 6 (at most 520.2 KB)
+  already inspected: 0
+  geocoding lookups: 0 (cached coordinates; new reads may add more)
+Dry run: no media file was opened and nothing was saved.
+```
+
+Good to know:
+
+* A missing tool only means that step is skipped. It is picked up on the next run after you
+  install it. Until then, music goes to `_Review/` and films are filed as home videos.
+* A cloud-only file costs at most 512 KB of download. `--dry-run` shows the total. If the output
+  says a file "may hold metadata outside the part that is read", plug in a drive with a copy and
+  run `--refresh`. Some photos, and songs with large cover art, miss a value without that message.
+* `--refresh` on a cloud-only file can replace a good date with a weaker one. Prefer to run it
+  with the drive plugged in.
+* A movie needs a title and a year in its file name, and also the year in brackets or a release
+  marker such as `1080p`. `Birthday 2015.mp4` is a home video, but `Birthday (2015).mp4` counts as
+  a movie. `Example.Film.1972.mkv` is a home video until you add the Tags yourself:
+  `keepone tags add "ssd:Films/Example.Film.1972.mkv" video_type:movie "title:Example Film" year:1972`.
+  To turn a wrong movie back, add `video_type:home` and run `tags auto`.
+* A camera recorded in a video, or a camera-like file name (`VID_…`, `IMG_…`, a leading date),
+  means a home video. Old names are remembered, so renaming `VID_0001.mkv` does not change that.
+* Only file names count, not folder names: `Season 1/Episode 04.mkv` is a home video.
+* After renaming a video, `scan` (and `hash --all` on a drive), then run
+  `keepone metadata --refresh` to classify it again.
+* Songs without an album artist are filed by artist, so a compilation is split. Add one
+  `album_artist` Tag to the whole folder to keep it together.
+* `location` is the nearest known city, even for a photo taken at sea.
+* A video shot near midnight at the end of a month can land in the next or previous month.
+* `tags.jsonl` carries **Tags**, not the cached details. On another computer, run
+  `keepone metadata` there too.
+
+### Add and change Tags
+
 ```bash
 keepone hash ssd --all                              # only hashed files can be tagged
 keepone tags suggest                                # print starter rules from folder names
+keepone metadata                                    # optional: see above
 keepone tags auto                                   # compute automatic and rule Tags
 keepone tags add "ssd:Pictures/Paris" person:Mom    # a file or a whole folder
 keepone tags add --where kind:photo --where paris "event:Paris trip 2014"
@@ -148,9 +219,14 @@ keepone tags summary                                # add --facet person for one
 current locations.
 
 `tags auto` sets `kind`, `year`, `month` and `found-on`, plus the rules in
-`rules.toml`. The date comes from the file name, else the year in a folder name (with the month only for `YYYY/YYYY-MM`),
-else the oldest file date. Run it again whenever files or rules change. It
+`rules.toml`. From **Media Metadata** it also sets `camera`, `location` (such as `Paris, FR`),
+`video_type` (`home`, `movie` or `tv`), `title`, `show`, `season`, `artist`, `album_artist` and `album`.
+The date is the capture date read by `metadata`, else the date in the file name, else the year in a
+folder name (with the month only for `YYYY/YYYY-MM`), else the oldest file date. Movies and dated
+music get the release year and no month. Run `tags auto` again whenever files or rules change. It
 never undoes your manual Tags or removals.
+
+`camera`, `artist`, `album`, `title`, `show` and similar hold one value: adding one replaces the other.
 
 Move Tags and **Known Paths** to another catalog, or back them up (`tags.jsonl` is written
 readable only by you and carries `(Store, rel_path)` **Known Paths**, without historical `mtime`):
@@ -171,7 +247,7 @@ keepone find kind:photo --store ssd --json
 ```
 
 `facet:value` matches the **whole** value, ignoring case: `location:Paris` does not
-find `location:Paris, France`. A plain word matches part of any current path,
+find `location:Paris, FR`. Quote a value with spaces: `"location:Paris, FR"`. A plain word matches part of any current path,
 historical **Known Path**, or Tag value.
 
 ## 7. Organise the Library
@@ -214,6 +290,8 @@ These are the built-in templates:
 |---|---|
 | `photo` | `Photos/{year}/{year}-{month}{ event?}` |
 | `video` | `Videos/Home/{year}/{year}-{month}{ event?}` |
+| `video.movie` | `Videos/Movies/{title} ({year})` |
+| `video.tv` | `Videos/TV/{show}/Season {season}` |
 | `music` | `Music/{album_artist}/{album}{ ({year?})}` |
 | `document.school` | `Documents/School/{school}/{subpath?}` |
 | `document.job` | `Documents/Work/{job}/{subpath?}` |
@@ -224,8 +302,9 @@ These are the built-in templates:
 
 These go to `_Review/` until you add a Tag or a rule:
 
-* photos and videos dated only by a folder year, because they have no month (`photo` template below);
-* music, because nothing sets `album_artist` and `album` automatically yet;
+* photos and home videos dated only by a folder year, because they have no month (`photo` template below);
+* music with no `album`, or with neither `artist` nor `album_artist`;
+* a movie with no `title` or `year` Tag, or a TV episode with no `show` or `season`;
 * documents with no `school`, `job` or `topic` Tag, or with more than one of them;
 * loose code files outside a project;
 * kinds with no template: `archive` (which includes `.iso`), `email` and `other`;
@@ -265,6 +344,7 @@ One file holds tag rules and layout. It lives next to the catalog
 [layout]
 photo = "Photos/{year}/{year}{-{month?}}{ event?}"   # allow photos with no month
 archive = "Archives/{subpath?}"
+"video.movie" = "Films/{title} ({year})"                 # keep the quotes
 
 # Send matching files somewhere specific; the first match wins
 [[override]]
@@ -279,6 +359,8 @@ to = "Documents/Mom/{subpath?}"
 * **Patterns** match whole words, ignoring case and punctuation. `"UCLA/CS 31"` matches a
   `CS 31` folder directly inside a `UCLA` folder.
 * **`[[override]]`** needs `to`, and `match`, `tags` or both. With both, both must match.
+* **Keys with a dot**, such as `"video.movie"`, always work in quotes. Without quotes (or as a
+  `[layout.video]` table) they cannot stand beside a plain `video = "..."` key.
 * **Templates** build a folder path; file names stay the same. `{name}` is
   required: a file without that Tag goes to `_Review/`. `{name?}` may be missing.
   Spaces or text inside the braces, as in `{ event?}` and `{-{month?}}`, disappear with it.
@@ -305,6 +387,7 @@ before pointing KeepOne at real data.
 ### Prerequisites
 
 * `rclone` installed and connected to Google Drive (`rclone config`).
+* ExifTool 12.38 or newer installed, for the `metadata` step.
 * A throwaway Drive folder such as `"gdrive:KeepOne SmokeTest"` (never your real Library).
 * An isolated temp catalog passed **before** every subcommand:
   `--catalog /tmp/keepone-smoke.db`.
@@ -317,6 +400,7 @@ before pointing KeepOne at real data.
   * a 0-byte file (e.g. `empty.txt`).
 * Inside `"gdrive:KeepOne SmokeTest"`:
   * one Google Doc (`Size: -1`),
+  * one photo with a capture date that exists only in Drive (upload it by hand),
   * optionally, two Drive files sharing the same filename in one folder (to verify duplicate-path protection).
 
 ### 2. Run the throwaway workflow
@@ -334,6 +418,9 @@ keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smok
 keepone --catalog /tmp/keepone-smoke.db consolidate --from smoke-local --to smoke-drive
 keepone --catalog /tmp/keepone-smoke.db verify smoke-drive   # exit 0 when clean; 2 on duplicate/corrupt/missing/warning
 
+keepone --catalog /tmp/keepone-smoke.db metadata --dry-run
+keepone --catalog /tmp/keepone-smoke.db metadata
+
 keepone --catalog /tmp/keepone-smoke.db tags auto
 keepone --catalog /tmp/keepone-smoke.db organize plan --store smoke-drive --out /tmp/keepone-smoke-organize.csv
 keepone --catalog /tmp/keepone-smoke.db organize apply /tmp/keepone-smoke-organize.csv --dry-run
@@ -348,6 +435,7 @@ keepone --catalog /tmp/keepone-smoke.db organize undo RUN_ID
 * [ ] **Google Docs (`Size: -1`, no hash):** counted under `without hash` during `scan` and under `no content (e.g. Google Docs)` when `gdrive` is the `--from` source during `consolidate` (does not fail the exit code; e.g. run `consolidate --from smoke-drive --to smoke-local --dry-run`). `--drive-skip-gdocs` is passed only when the source is `gdrive` (in both `consolidate` and `restore`).
 * [ ] **Duplicate filenames sharing one Drive path** (if seeded): `scan` prints `  error: duplicate cloud filename ...; run 'rclone dedupe' before trusting or modifying it` (first 20; exit `0`) and skips `mark_missing`; `verify` lists them under `UNREADABLE` with exit code `2`; `consolidate` refuses to count them as copied on the destination (and `restore` / populated `consolidate` skip known source duplicates); live (non-`--dry-run`) batch `organize apply`/`undo` refuses moves touching them (`organize apply --dry-run` uses `lsjson --stat` and will not detect Drive duplicates). Resolve on the throwaway folder with `rclone dedupe --dry-run` first, then `rclone dedupe`.
 * [ ] **Provider hashes:** confirm `MD5`, `SHA-1`, and `SHA-256` appear in `rclone lsjson --hash` without downloading file contents, and `verify` matches them.
+* [ ] **Cloud-only metadata:** `metadata --dry-run` counts the Drive-only photo under `cloud header reads`, `metadata` downloads at most 512 KB of it, and after `tags auto` `tags show smoke-drive:<its path>` has the capture `year` and `month`. Note how long it takes: speed on real Drive is unmeasured.
 * [ ] **0-byte file hashes:** check whether Drive returns hashes or empty `{}` for `empty.txt`, and confirm `keepone verify smoke-drive` counts it as `OK` (not `not hashed`).
 * [ ] **Server-side `moveto` & empty dirs:** confirm `organize apply` moves server-side (no re-upload) using the upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file; swaps take 2 `moveto` steps and `carry_empty_dirs()`/`prune_empty_dirs()` issue extra `lsjson --max-depth 1`, `lsjson -R`, and `rmdir` calls outside the snapshot), preserves `.git/refs/heads` via `rclone mkdir`, and `organize undo RUN_ID` restores cleanly.
 * [ ] **Transfer limit behavior** (optional): `--max-transfer` uses `--cutoff-mode soft`; `rclone` exit code `8` prints `  warning: reached --max-transfer limit ...; rerun to transfer remaining files` (exit `1` on `consolidate`; `restore` prints `restore` instead of `transfer`).

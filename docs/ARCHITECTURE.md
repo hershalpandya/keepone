@@ -54,6 +54,8 @@ flowchart TB
     RC["cloud.py<br/>runs rclone, parses lsjson"]
     SCAN["scanner.py + hashing.py + quickxor.py<br/>list · hash"]
     CAT[("catalog.py · SQLite")]
+    MEDIA["metadata*.py<br/>keepone metadata"]
+    EXT["ExifTool · mutagen · guessit ·<br/>reverse_geocoder (all optional)"]
     MATCH["matching.py<br/>link files by size + any hash"]
     REPORT["report.py"]
     PLAN["planner.py → plan.csv"]
@@ -66,10 +68,13 @@ flowchart TB
     RULES[/"rules.toml"/]
     HUMAN(("You review the CSV"))
 
-    CLI -.-> SCAN & REPORT & PLAN & XFER & TAGS & ORG
+    CLI -.-> SCAN & REPORT & PLAN & XFER & TAGS & ORG & MEDIA
     CLOUD --> RC
     Stores --> SCAN --> CAT --> MATCH
     MATCH --> REPORT & PLAN & XFER & TAGS
+    Stores -->|"read files or cloud head/tail"| MEDIA
+    EXT --- MEDIA
+    MEDIA --> CAT
     UNITS --> PLAN & EXEC & XFER & ORG & CLI & TAGS
     PLAN --> HUMAN --> EXEC --> Stores
     RULES --> TAGS & ORG
@@ -164,22 +169,32 @@ src/keepone/
   executor.py        re-verify, Quarantine, undo, purge, cloud delete lists
   transfer.py        Transfer: consolidate and restore between any Stores, verified
   tags.py            Content Keys, manual Tags, key promotion
-  tags_auto.py       kind, year, month, found-on; applies tag rules
+  tags_auto.py       kind, year, month, found-on; Media Metadata Tags; applies tag rules
   tags_rules.py      [tags.*] in rules.toml
   tags_suggest.py    starter rules from folder names
   tags_query.py      find, --where, summary
   tags_io.py         tags.jsonl export and import
+  metadata.py        cached Media Metadata rows: load, save, merge
+  metadata_extract.py   choose what to inspect, read mounted copies
+  metadata_exiftool.py  ExifTool process and its answers
+  metadata_audio.py  music tags (mutagen)
+  metadata_video.py  movie, TV or home, by name (guessit)
+  metadata_geo.py    place names (reverse_geocoder)
+  metadata_cloud.py  cloud-only content
+  metadata_partial.py   which bytes of a partly read file hold metadata
   units.py           Atomic Folder and Sidecar pair detection (shared)
   organize_rules.py  [layout] templates and [[override]]
   organize.py        organise plan: Atomic Folders, Sidecars, _Review → organize.csv
   organize_exec.py   apply and undo an organise plan
-tests/               pytest suite (temp folders, fake rclone, and CI real-rclone local-folder remote; never real data)
+tests/               pytest suite (temp folders, fake rclone and ExifTool, and CI real rclone and ExifTool; never real data)
 ```
 
 KeepOne needs Python 3.11 or newer and only the standard library, plus the external rclone
-tool for cloud Stores.
+tool for cloud Stores. `keepone metadata` can also use ExifTool and two optional extras,
+`keepone[organize]` (mutagen, guessit) and `keepone[geo]` (reverse_geocoder); see
+[ADR-0008](adr/0008-optional-content-keyed-media-metadata.md).
 
-## 7. Data model (catalog.db, schema version 5)
+## 7. Data model (catalog.db, schema version 6)
 
 ```mermaid
 erDiagram
@@ -246,6 +261,32 @@ erDiagram
         real mtime
         real first_seen_at
     }
+    MEDIA_METADATA {
+        text content_key PK "sha256:..., else md5, sha1, quickxor"
+        int taken_year
+        int taken_month
+        text taken_at "wall clock as written"
+        text camera
+        real gps_lat
+        real gps_lon
+        text location "City, CC"
+        text artist
+        text album_artist
+        text album
+        int music_year
+        int track
+        text video_type "home | movie | tv"
+        text title
+        text show
+        int season
+        int episode
+        int release_year
+        int exif_checked "extractor version; 0 = never"
+        int audio_checked
+        int video_checked
+        int geo_checked
+        real updated_at
+    }
     META {
         text key PK
         text value "schema_version"
@@ -276,25 +317,28 @@ organiser-generated destinations during `organize apply` so an immediate `organi
 never leaves undone folders behind. Existing v4 **Catalogs** backfill `known_paths` from `files` and
 `journal.original_path` on migration to schema version 5.
 
+`media_metadata` also has no foreign key to `files` and joins through the
+[Content Key](../GLOSSARY.md). When a stronger hash becomes known, rows are merged under the
+stronger key, so content is not read again.
+
 ## 8. Planned components (designed, not built)
 
 ```mermaid
 flowchart LR
-    subgraph Built["Built (Slices 0–2.3, local-remote rclone)"]
+    subgraph Built["Built (Slices 0–3, local-remote rclone)"]
         CAT[("catalog.db")]
         UNITS["units.py<br/>Atomic Folders · Sidecar pairs"]
         TAGS["tags*.py"]
         ORG["organize*.py"]
         RULES[/"rules.toml"/]
+        MEDIA["metadata*.py"]
     end
-    META["Slice 3: media metadata (optional extra)<br/>ExifTool · mutagen · guessit ·<br/>rclone cat --head"]
     XMP[/"Slice 4: tags export-xmp<br/>writes Sidecars"/]
     UI["Slice 5: Companion UI (localhost)<br/>Stores & Stats · Rule Studio ·<br/>Review Desk · Facet Search"]
-    META -.-> TAGS
+    MEDIA --> CAT
     TAGS -.-> XMP
     UI <-.-> CAT & RULES & ORG
 ```
 
-Slice 3 will ship as an optional extra, `keepone[organize]`, so that the core keeps
-no Python dependencies. Slice status is in
+Slice status is in
 [PLAN.md section 0](PLAN.md#0-current-status-and-next-steps-december-2026).
