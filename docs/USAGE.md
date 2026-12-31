@@ -194,7 +194,7 @@ Good to know:
 * Only file names count, not folder names: `Season 1/Episode 04.mkv` is a home video.
 * After renaming a video, `scan` (and `hash --all` on a drive), then run
   `keepone metadata --refresh` to classify it again. Old names are remembered and still count: a
-  better name can make a home video a movie, but renaming does not turn a wrong movie back, nor
+  better name can make a home video a movie, but an ordinary new name does not turn a wrong movie back, nor
   `VID_0001.mkv` into a movie. Add the Tags yourself for those.
 * Songs without an album artist are filed by artist, so a compilation is split. Add one
   `album_artist` Tag to the whole folder to keep it together.
