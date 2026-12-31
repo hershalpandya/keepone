@@ -1,6 +1,7 @@
 """``keepone metadata`` driven through the command line, with the fake ExifTool."""
 
 import hashlib
+import importlib
 import json
 import os
 import sys
@@ -42,7 +43,16 @@ PARIS = fake_media(
 )
 
 
-_EXTRAS = ("mutagen", "guessit")
+def _load(name):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+# Imported once, here: a package first imported inside a test would be dropped from
+# sys.modules afterwards without its submodules, and later tests would get a broken one.
+_EXTRAS = {name: _load(name) for name in ("mutagen", "guessit")}
 
 
 def photo(n: int) -> bytes:
@@ -62,16 +72,13 @@ def no_geocoder(monkeypatch):
 @pytest.fixture(autouse=True)
 def install_extra(monkeypatch):
     """Tests see no mutagen or guessit, installed or not, unless they ask for one."""
-    before = {name: sys.modules.get(name) for name in _EXTRAS}
     for name in _EXTRAS:
         monkeypatch.setitem(sys.modules, name, None)
 
     def install(name: str) -> None:
-        if before[name] is None:
-            monkeypatch.delitem(sys.modules, name)
-            pytest.importorskip(name)
-        else:
-            monkeypatch.setitem(sys.modules, name, before[name])
+        if _EXTRAS[name] is None:
+            pytest.skip(f"{name} is not installed")
+        monkeypatch.setitem(sys.modules, name, _EXTRAS[name])
 
     return install
 
