@@ -10,7 +10,17 @@ from pathlib import Path
 import pytest
 from conftest import record_rclone_calls, write
 from fake_exiftool import MAGIC, fake_media, fake_movie
-from test_metadata_audio import MPEG, _id3v1, _m4a, _mp3
+from test_metadata_audio import (
+    MPEG,
+    _aiff,
+    _id3v1,
+    _m4a,
+    _mp3,
+    _mutagen_module,
+    _ogg,
+    _wav,
+    _wma,
+)
 from test_metadata_cli import PARIS, Env, env, install_extra, key, no_geocoder, photo
 from test_metadata_organize_cli import facets
 from test_metadata_partial import ALBUM, ARTIST, _frame, _id3, _mp3_with_cover, _text_frame
@@ -126,7 +136,7 @@ def test_a_moov_that_does_not_fit_is_said_once_and_not_read_again(
 
     out = cloud.run("metadata")
 
-    assert "1 cloud file(s) hold metadata outside the part that is read" in out
+    assert "1 cloud file(s) may hold metadata outside the part that is read" in out
     assert "--refresh" in out
     row = only_row(cloud)
     assert (row.exif_checked, row.audio_checked) == ((1, 0) if name == "clip.mp4" else (0, 1))
@@ -147,6 +157,8 @@ def test_a_moov_that_does_not_fit_is_said_once_and_not_read_again(
         ("cover-after-text", (ARTIST, ALBUM), [HEAD_BYTES], False),
         ("cover-before-text", (None, None), [HEAD_BYTES], True),
         ("album-behind-cover", (None, None), [HEAD_BYTES], True),
+        ("tag-ends-with-the-head", (ARTIST, ALBUM), [HEAD_BYTES], False),
+        ("broken-small-file", (None, None), [1000], False),
     ],
 )
 def test_mp3_tags_beyond_the_head(cloud, install_extra, tmp_path, case, fields, cats, unfit):
@@ -154,6 +166,11 @@ def test_mp3_tags_beyond_the_head(cloud, install_extra, tmp_path, case, fields, 
     v1 = built(tmp_path, _id3v1)[len(MPEG) :]
     if case == "id3v1-only":
         data = MPEG * 70 + v1
+    elif case == "tag-ends-with-the-head":
+        small = len(_mp3_with_cover(3, False, 0)) - len(MPEG)
+        data = _mp3_with_cover(3, False, HEAD_BYTES - small - 200) + MPEG * 70
+    elif case == "broken-small-file":
+        data = _mp3_with_cover(3, False, BIG)[:1000].replace(b"TPE1", b"ta!b")
     elif case == "album-behind-cover":
         picture = _frame(3, "APIC", b"\0image/jpeg\0\x03\0" + bytes(BIG))
         frames = _text_frame(3, "TPE1", ARTIST) + picture + _text_frame(3, "TALB", ALBUM)
@@ -192,6 +209,29 @@ def test_an_m4a_named_mp3_gets_only_one_tail(cloud, install_extra, pad):
 
     assert only_row(cloud).audio_checked == 1
     assert [n for _, n in served(cloud)] == [HEAD_BYTES, TAIL_BYTES]
+
+
+@pytest.mark.parametrize("make", [_ogg, _wma, _wav, _aiff], ids=["ogg", "wma", "wav", "aiff"])
+@pytest.mark.parametrize("big", [True, False], ids=["big", "small"])
+def test_music_whose_tags_are_out_of_reach_is_counted(cloud, install_extra, tmp_path, make, big):
+    install_extra("mutagen")
+    path = tmp_path / f"song.{make.__name__[1:]}"
+    make(path)
+    if big:
+        audio = _mutagen_module("_file").File(path)
+        if make in (_wav, _aiff):
+            comment = _mutagen_module("id3").COMM(encoding=0, text=["x" * BIG])
+            audio.tags.add(comment)
+        else:
+            audio["comment"] = ["x" * BIG]
+        audio.save()
+    cloud.cloud("gdrive", {path.name: path.read_bytes()})
+
+    out = cloud.run("metadata")
+
+    row = only_row(cloud)
+    assert (row.artist, row.audio_checked) == (None if big else "Art", 1)
+    assert ("may hold metadata outside the part" in out) == big
 
 
 def test_each_store_is_listed_once_and_each_file_is_read_once(cloud, install_extra, tmp_path):

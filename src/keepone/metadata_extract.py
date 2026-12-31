@@ -93,7 +93,7 @@ class ReadStats:
     read: int = 0
     errors: list[str] = field(default_factory=list)
     downloaded: int = 0  # bytes received from cloud Stores
-    unfit: int = 0  # cloud files whose metadata lies outside the part that is read
+    unfit: int = 0  # cloud files that may hold metadata outside the part that is read
 
 
 def _is_media(path: str) -> bool:

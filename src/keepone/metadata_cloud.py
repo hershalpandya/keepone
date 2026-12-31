@@ -37,6 +37,7 @@ from .metadata_extract import (
 from .metadata_partial import (
     HEAD_BYTES,
     ID3V1_BYTES,
+    SILENCE,
     TAIL_BYTES,
     Moov,
     drop_cut_tag,
@@ -288,14 +289,19 @@ def _music_fields(
     if content is None:
         return None
     data, fits = content
-    fields = parse(data)
     # Not after a tail was read for a moov, in an M4A file named .mp3: one tail is the limit.
-    only_head = fits and data is head.data
-    if larger and only_head and fields == AudioFields() and name.lower().endswith(".mp3"):
+    only_head = larger and fits and data is head.data
+    if only_head and data.startswith(b"ID3"):
+        data += SILENCE  # the tag can end so late that no whole MPEG frame follows
+    fields = parse(data)
+    if only_head and fields == AudioFields() and name.lower().endswith(".mp3"):
         tail = cloud.tail(head, min(ID3V1_BYTES, head.copy.size - len(head.data)))
         if tail is None:
             return None
-        fields = parse(head.data + tail)
+        fields = parse(data + tail)
+    # WAV and AIFF can hold their tags after the sound.
+    if larger and fields == AudioFields() and data.startswith((b"RIFF", b"FORM")):
+        fits = False
     return fields, fits
 
 

@@ -26,8 +26,9 @@ _MAX_CHILDREN_WALKED = 100_000
 _READ_FRAMES = frozenset({b"TPE1", b"TPE2", b"TALB", b"TDRC", b"TRCK"})
 _FRAME_ID = re.compile(rb"[A-Z0-9]+")
 _FLAC_COMMENT = 4
+_ASF_HEADER = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
 # mutagen takes a buffer for an MP3 only when MPEG frames follow the tag.
-_SILENCE = (b"\xff\xfb\x90\x00" + bytes(413)) * 4
+SILENCE = (b"\xff\xfb\x90\x00" + bytes(413)) * 4
 
 
 class Moov(Enum):
@@ -149,8 +150,24 @@ def _flac_blocks(head: bytes) -> Iterator[tuple[int, int]]:
         pos = end
 
 
+def _ogg_comment_is_cut(head: bytes) -> bool:
+    """Whether the pages up to the end of the second packet, the comments, run past ``head``."""
+    pos = packets = 0
+    while packets < 2:
+        if pos + 27 > len(head):
+            return True
+        body = pos + 27 + head[pos + 26]
+        lengths = head[pos + 27 : body]
+        end = body + sum(lengths)
+        if end > len(head):
+            return True
+        packets += sum(length < 255 for length in lengths)  # 255 means: goes on
+        pos = end
+    return False
+
+
 def tag_is_cut(head: bytes) -> bool:
-    """Whether ``head`` starts with an ID3v2 tag or FLAC metadata that runs past its end."""
+    """Whether ``head`` starts with tags that run past its end: ID3v2, FLAC, Ogg or WMA."""
     if head.startswith(b"ID3"):
         if len(head) < 10:
             return True
@@ -163,6 +180,10 @@ def tag_is_cut(head: bytes) -> bool:
             if head[pos] & 0x80:
                 return False
         return True
+    if head.startswith(b"OggS"):
+        return _ogg_comment_is_cut(head)
+    if head.startswith(_ASF_HEADER):
+        return int.from_bytes(head[16:24], "little") > len(head)
     return False
 
 
@@ -199,7 +220,7 @@ def _cut_id3(head: bytes) -> bytes | None:
     if pos == 10:
         return None
     declared = bytes((pos - 10) >> shift & 0x7F for shift in (21, 14, 7, 0))
-    return head[:6] + declared + head[10:pos] + _SILENCE
+    return head[:6] + declared + head[10:pos] + SILENCE
 
 
 def _cut_flac(head: bytes) -> bytes | None:
@@ -221,8 +242,11 @@ def drop_cut_tag(head: bytes) -> bytes | None:
     """A buffer mutagen can read, holding only what is whole of a tag that runs past ``head``.
 
     A field is then complete or absent, never shortened. None when the tag is not cut, when
-    nothing useful is whole, or when the layout is not safe to repair.
+    nothing useful is whole, or when the layout is not safe to repair. Only ID3v2 and FLAC
+    are repaired.
     """
     if not tag_is_cut(head):
         return None
-    return _cut_id3(head) if head.startswith(b"ID3") else _cut_flac(head)
+    if head.startswith(b"ID3"):
+        return _cut_id3(head)
+    return _cut_flac(head) if head.startswith(b"fLaC") else None

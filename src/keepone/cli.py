@@ -311,7 +311,7 @@ def _inspect_cloud(c: Catalog, plan: MetadataPlan, exiftool: ExifToolStatus) -> 
         echo(f"Read {stats.read:,} cloud file(s), {human(stats.downloaded)} downloaded")
         if stats.unfit:
             echo(
-                f"{stats.unfit:,} cloud file(s) hold metadata outside the part that is read;"
+                f"{stats.unfit:,} cloud file(s) may hold metadata outside the part that is read;"
                 " run with --refresh while a drive holding a copy is plugged in to read it in full."
             )
         _print_read_errors(stats)
