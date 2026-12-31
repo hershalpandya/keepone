@@ -102,6 +102,36 @@ def test_real_rclone_read_bytes(real_store: StoreFixture) -> None:
     check_read_bytes(real_store)
 
 
+def test_real_rclone_listed_for_reading(
+    real_store: StoreFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = real_store.store
+    data = bytes(range(256))
+    write(real_store.root, "docs/sample.bin", data)
+    write(real_store.root, "docs/unasked.bin", b"other")
+    commands: list[str] = []
+    real_popen = subprocess.Popen
+
+    # subprocess.run() starts its process through Popen, so this sees each process once.
+    def spy_popen(args: list[str], *pos: Any, **kw: Any) -> Any:
+        commands.append(args[1])
+        return real_popen(args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+
+    with store.listed_for_reading(["docs/sample.bin", "docs/missing.bin"]) as entries:
+        assert list(entries) == ["docs/sample.bin"]
+        entry = entries["docs/sample.bin"]
+        assert entry.size == len(data)
+        assert entry.mtime is not None
+        for name in ("md5", "sha1", "sha256"):
+            assert entry.hashes[name] == hashlib.new(name, data).hexdigest()
+        assert store.read_bytes("docs/sample.bin", max_bytes=10) == data[:10]
+        assert store.read_bytes("docs/sample.bin", max_bytes=10, from_end=True) == data[-10:]
+
+    assert commands == ["lsjson", "cat", "cat"]
+
+
 def test_real_rclone_read_text(real_store: StoreFixture) -> None:
     check_read_text(real_store)
 

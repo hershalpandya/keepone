@@ -18,6 +18,11 @@ Behaviour switches (environment variables):
   FAKE_RCLONE_DUPLICATES=a,b      comma-separated rel paths emitted twice in list `lsjson` modes
                                   (not `--stat`) sharing the same Path
   FAKE_RCLONE_CHECK_ERROR=a,b     comma-separated substrings producing `! <rel>` in `check`
+  FAKE_RCLONE_CAT_FAIL=substr     `cat` of a path containing substr writes half of the bytes it
+                                  would have served, prints an error and exits 1
+  FAKE_RCLONE_CAT_SHORT=substr    like CAT_FAIL, but exits 0 and prints no error
+  FAKE_RCLONE_SERVED_LOG=file     `cat` appends one JSON line per file it prints:
+                                  {"path": the file's path, "bytes": bytes really written}
 
 Marker files (in a remote folder or any parent; all `.fake-rclone-*` files are hidden from
 listings):
@@ -567,15 +572,29 @@ def run_main(
         # separately, and 0 means no limit. Real rclone's order across folders is not fixed.
         head = int(opt(args, "--head") or 0)
         tail = int(opt(args, "--tail") or 0)
+        fail = active_env.get("FAKE_RCLONE_CAT_FAIL")
+        short = active_env.get("FAKE_RCLONE_CAT_SHORT")
+        log = active_env.get("FAKE_RCLONE_SERVED_LOG")
+        rc = 0
         for file in [p for _, p in sorted(walk(path))] if path.is_dir() else [path]:
+            name = str(file) if path.is_dir() else pos[0]
             data = file.read_bytes()
             if head > 0:
                 data = data[:head]
             if tail > 0:
                 data = data[-tail:]
+            failing = bool(fail and fail in name)
+            if failing or (short and short in name):
+                data = data[: len(data) // 2]
             out_stream.write(data)
+            if log:
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"path": name, "bytes": len(data)}) + "\n")
+            if failing:
+                _write_text(err_stream, f"cat failed (simulated): {name}\n")
+                rc = 1
         out_stream.flush()
-        return 0
+        return rc
 
     if cmd == "mkdir":
         target = Path(pos[0])

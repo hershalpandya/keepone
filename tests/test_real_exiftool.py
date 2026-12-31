@@ -24,6 +24,7 @@ from keepone.metadata_exiftool import (
     NoAnswerError,
     find_exiftool,
     parse_exif,
+    read_buffer,
 )
 
 pytestmark = [
@@ -43,6 +44,17 @@ TINY_JPEG = (
     b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x3f"
     b"\xff\xd9"
 )
+
+PHOTO_TAGS = (
+    "-DateTimeOriginal=2019:07:04 12:34:56",
+    "-Make=Acmecorp Imaging",
+    "-Model=Snapshooter 5000",
+    "-GPSLatitude=33.4567",
+    "-GPSLatitudeRef=S",
+    "-GPSLongitude=70.6612",
+    "-GPSLongitudeRef=W",
+)
+CREATED = datetime(2020, 5, 6, 7, 8, 9)
 
 
 def tagged_jpeg(path: Path, *tags: str) -> Path:
@@ -73,6 +85,17 @@ def moov(created: datetime) -> bytes:
         + struct.pack(">24xI", 1)
     )
     return box(b"moov", box(b"mvhd", mvhd))
+
+
+@pytest.fixture
+def exe() -> str:
+    path = find_exiftool().path
+    assert path is not None
+    return path
+
+
+def tags_of(answer: dict[str, object]) -> dict[str, object]:
+    return {name: value for name, value in answer.items() if name != "SourceFile"}
 
 
 @pytest.fixture
@@ -154,3 +177,58 @@ def test_one_process_and_no_answer_for_a_missing_or_unreadable_file(
         tool.read(locked)
     assert tool.read(second)["Model"] == "B"
     assert len(started) == 1
+
+
+def test_a_buffer_gives_the_same_tags_as_the_file(tool: ExifTool, exe: str, tmp_path: Path) -> None:
+    jpeg = tagged_jpeg(tmp_path / "a.jpg", *PHOTO_TAGS)
+    mp4 = write(tmp_path, "a.mp4", FTYP + moov(CREATED))
+    for path in (jpeg, mp4):
+        from_file = tags_of(tool.read(path))
+        assert parse_exif(from_file, max_year=2030).taken_at is not None
+        assert tags_of(read_buffer(exe, path.read_bytes())) == from_file
+
+
+def test_a_head_cut_in_the_picture_data_gives_every_tag(exe: str, tmp_path: Path) -> None:
+    data = tagged_jpeg(tmp_path / "a.jpg", *PHOTO_TAGS).read_bytes()
+    full = parse_exif(read_buffer(exe, data), max_year=2030)
+    head = data[:-2] + bytes(512 * 1024)  # picture data with no end marker
+    assert parse_exif(read_buffer(exe, head[: 512 * 1024]), max_year=2030) == full
+    assert None not in vars(full).values()
+
+
+def test_a_movie_buffer_needs_its_whole_moov(exe: str) -> None:
+    mdat = box(b"mdat", bytes(600_000))
+    index = moov(CREATED)
+    head = (FTYP + mdat + index)[: 256 * 1024]
+    assert tags_of(read_buffer(exe, head)) == {}
+    created = {"CreateDate": "2020:05:06 07:08:09"}
+    assert tags_of(read_buffer(exe, FTYP + index)) == created
+    assert tags_of(read_buffer(exe, (FTYP + index + mdat)[: 256 * 1024])) == created
+    # The date in mvhd is all there, but the moov around it is not.
+    longer = box(b"moov", index[8:] + box(b"free", bytes(500)))
+    assert tags_of(read_buffer(exe, (FTYP + longer)[:-100])) == {}
+
+
+# Noise larger than a pipe holds: ExifTool gives up early and the pipe breaks.
+@pytest.mark.parametrize("data", [b"", bytes(range(8)) * 65536], ids=["empty", "noise"])
+def test_the_fake_and_exiftool_agree_on_an_error_entry(
+    data: bytes, exe: str, fake_exiftool: Path
+) -> None:
+    real, fake = read_buffer(exe, data), read_buffer(str(fake_exiftool), data)
+    assert real.keys() == fake.keys() == {"SourceFile", "Error"}
+    assert real["SourceFile"] == fake["SourceFile"] == "-"
+
+
+def test_a_cut_jpeg_header_never_gives_a_shortened_value(tool: ExifTool, tmp_path: Path) -> None:
+    # Cut files on disk and one running process: stdin needs a new process for every cut.
+    path = tagged_jpeg(tmp_path / "a.jpg", *PHOTO_TAGS)
+    data = path.read_bytes()
+    full = vars(parse_exif(tool.read(path), max_year=2030))
+    header = data.index(b"\xff\xda")  # where the picture data starts
+    seen: set[str] = set()
+    for length in range(1, header, header // 60):
+        cut = write(tmp_path, f"cut{length}.jpg", data[:length])
+        for name, value in vars(parse_exif(tool.read(cut), max_year=2030)).items():
+            assert value in (full[name], None), (length, name)
+            seen.update([name] if value is not None else [])
+    assert seen == set(full)  # some cuts were late enough to give each field

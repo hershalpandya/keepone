@@ -2,8 +2,9 @@
 
 :func:`plan_metadata` only looks; ``--dry-run`` and the real run share its plan.
 :func:`read_local` (photos and videos), :func:`read_music`, :func:`classify_names`
-(videos, from their names alone) and :func:`geocode` do the work. A cloud Store is
-never asked for anything: that would run rclone.
+(videos, from their names alone) and :func:`geocode` do the work on mounted drives.
+Content that is only in the cloud is read by :mod:`keepone.metadata_cloud`; planning
+never runs rclone.
 """
 
 from __future__ import annotations
@@ -20,7 +21,13 @@ from typing import BinaryIO, TypeVar
 
 from .catalog import Catalog, KnownPath, StoreRecord
 from .matching import Member
-from .metadata import MediaMetadata, get_metadata, metadata_by_key, save_metadata
+from .metadata import (
+    MediaMetadata,
+    get_metadata,
+    keep_unfound,
+    metadata_by_key,
+    save_metadata,
+)
 from .metadata_audio import AUDIO_VERSION, AudioFields, read_audio
 from .metadata_exiftool import (
     EXIF_VERSION,
@@ -44,7 +51,7 @@ _MAX_FAILURES_IN_A_ROW = 3
 
 @dataclass(frozen=True)
 class Copy:
-    """A copy on a mounted local Store, as the last scan saw it."""
+    """A copy on a mounted local Store or on a cloud Store, as the last scan saw it."""
 
     store: StoreRecord
     rel_path: str
@@ -53,7 +60,9 @@ class Copy:
 
 
 @dataclass(frozen=True)
-class LocalRead:
+class PlannedRead:
+    """One content to read and the copies it can be read from, best first."""
+
     content_key: str
     copies: tuple[Copy, ...]
 
@@ -63,11 +72,13 @@ class MetadataPlan:
     keys: list[str] = field(default_factory=list)  # every selected Content Key
     alias_to_canonical: dict[str, str] = field(default_factory=dict)
     conflict_keys: set[str] = field(default_factory=set)
-    local: list[LocalRead] = field(default_factory=list)  # photos and videos, for ExifTool
-    music: list[LocalRead] = field(default_factory=list)
+    local: list[PlannedRead] = field(default_factory=list)  # photos and videos, for ExifTool
+    music: list[PlannedRead] = field(default_factory=list)
+    # The same two for content with no mounted copy: these hold its cloud copies.
+    cloud: list[PlannedRead] = field(default_factory=list)
+    cloud_music: list[PlannedRead] = field(default_factory=list)
     # Videos to classify: (Content Key, its paths in preference order).
     names: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
-    cloud: int = 0
     inspected: int = 0
     cloud_left_out: int = 0  # --local-only
     unplugged: int = 0
@@ -81,6 +92,8 @@ class MetadataPlan:
 class ReadStats:
     read: int = 0
     errors: list[str] = field(default_factory=list)
+    downloaded: int = 0  # bytes received from cloud Stores
+    unfit: int = 0  # cloud files that may hold metadata outside the part that is read
 
 
 def _is_media(path: str) -> bool:
@@ -91,6 +104,12 @@ def _name_order(members: Sequence[Member], known: Sequence[KnownPath]) -> tuple[
     """Present paths before Known Paths, each sorted by Store name, then path."""
     present = sorted((m.store.name, p) for m in members for p in (m.rel_path, *m.aliases))
     return tuple(p for _, p in present + sorted((k.store_name, k.rel_path) for k in known))
+
+
+def _copies(members: Sequence[Member]) -> tuple[Copy, ...]:
+    return tuple(
+        Copy(m.store, rel, m.size, m.mtime) for m in members for rel in (m.rel_path, *m.aliases)
+    )
 
 
 def plan_metadata(
@@ -137,13 +156,9 @@ def plan_metadata(
         if not (need_exif or need_audio or need_names):
             plan.inspected += 1
             continue
-        copies = tuple(
-            Copy(m.store, rel, m.size, m.mtime)
-            for m in members
-            if is_mounted(m.store)
-            for rel in (m.rel_path, *m.aliases)
-        )
-        cloud_only = not copies and not all(m.store.is_local for m in members)
+        copies = _copies([m for m in members if is_mounted(m.store)])
+        in_cloud = () if copies else _copies([m for m in members if not m.store.is_local])
+        cloud_only = bool(in_cloud)
         if cloud_only and local_only:
             plan.cloud_left_out += 1
             continue
@@ -152,9 +167,9 @@ def plan_metadata(
         if not (need_exif or need_audio):
             continue  # names are classified without opening a file
         if copies:
-            (plan.music if need_audio else plan.local).append(LocalRead(key, copies))
+            (plan.music if need_audio else plan.local).append(PlannedRead(key, copies))
         elif cloud_only:
-            plan.cloud += 1
+            (plan.cloud_music if need_audio else plan.cloud).append(PlannedRead(key, in_cloud))
         else:
             plan.unplugged += 1
 
@@ -238,7 +253,7 @@ class _Batch:
 
     def __init__(self, catalog: Catalog) -> None:
         self._catalog = catalog
-        self._pending: list[tuple[str, dict[str, object], float]] = []
+        self._pending: list[tuple[str, dict[str, object], float, bool]] = []
         self._saved_at = time.monotonic()
 
     def __enter__(self) -> _Batch:
@@ -253,10 +268,19 @@ class _Batch:
         self.save()
 
     def add(
-        self, key: str, found: ExifFields | AudioFields | VideoFields, checked: str, version: int
+        self,
+        key: str,
+        found: ExifFields | AudioFields | VideoFields,
+        checked: str,
+        version: int,
+        *,
+        partial: bool = False,
     ) -> None:
-        """Queue one extractor's fields; ``checked`` is its version column."""
-        self._pending.append((key, {**asdict(found), checked: version}, time.time()))
+        """Queue one extractor's fields; ``checked`` is its version column.
+
+        ``partial`` says that only part of the file was read.
+        """
+        self._pending.append((key, {**asdict(found), checked: version}, time.time(), partial))
 
     def save_if_due(self) -> bool:
         due = (
@@ -268,9 +292,14 @@ class _Batch:
         return due
 
     def save(self) -> None:
-        """Replace the queued fields and keep everything else in each row."""
-        for key, changes, read_at in self._pending:
+        """Replace the queued fields and keep everything else in each row.
+
+        A partial read replaces only what it found.
+        """
+        for key, changes, read_at, partial in self._pending:
             old = get_metadata(self._catalog, key) or MediaMetadata(key)
+            if partial:
+                changes = keep_unfound(old, changes)
             row = replace(old, **changes, updated_at=read_at)  # type: ignore[arg-type]
             if (old.gps_lat, old.gps_lon) != (row.gps_lat, row.gps_lon):
                 row = replace(row, location=None, geo_checked=0)
@@ -289,6 +318,15 @@ def _still_answers(tool: ExifTool, executable: str) -> bool:
     except NoAnswerError:
         pass
     return True
+
+
+def _stop_unless_answering(tool: ExifTool, executable: str, failures: int) -> None:
+    """Called after failures in a row: bad files side by side must not stop every later run."""
+    if not _still_answers(tool, executable):
+        raise RuntimeError(
+            f"exiftool failed on {failures} files in a row and no longer"
+            " answers; stopping. Finished files are saved."
+        )
 
 
 def read_local(
@@ -324,12 +362,7 @@ def read_local(
                     stats.errors.append(f"{name}: {exc}")
                     failures += 1
                     if failures >= _MAX_FAILURES_IN_A_ROW:
-                        # Bad files side by side must not stop every later run here.
-                        if not _still_answers(tool, executable):
-                            raise RuntimeError(
-                                f"exiftool failed on {failures} files in a row and no longer"
-                                " answers; stopping. Finished files are saved."
-                            ) from exc
+                        _stop_unless_answering(tool, executable, failures)
                         failures = 0
                 else:
                     failures = 0

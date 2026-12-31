@@ -7,7 +7,7 @@ import os
 import posixpath
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,6 +33,7 @@ from .base import (
     Store,
     StoreCapabilities,
     StoreEntry,
+    UnsupportedOperation,
     VerifyResult,
     ancestors,
     is_protected_path,
@@ -168,6 +169,8 @@ class RcloneCloudStore(Store):
         self._duplicate_paths: frozenset[str] = frozenset()
         self._duplicate_keys: frozenset[str] = frozenset()
         self._snapshot: _BatchSnapshot | None = None
+        #: Files found by an open ``listed_for_reading()``, by path key.
+        self._listed: dict[str, StoreEntry] | None = None
 
     def _key(self, rel: str) -> str:
         return path_key(rel, case_sensitive=self.CASE_SENSITIVE)
@@ -413,6 +416,40 @@ class RcloneCloudStore(Store):
         )
         return snapshot
 
+    @contextmanager
+    def listed_for_reading(
+        self, rel_paths: Iterable[str]
+    ) -> Iterator[Mapping[str, StoreEntry]]:
+        """List the Store once so that ``read_bytes()`` of these files only runs ``cat``.
+
+        Yields the entries of the requested paths that are files, keyed as requested.
+        Invalid and duplicate paths are left out. Cannot be nested.
+        """
+        if self._listed is not None:
+            raise RuntimeError("listed_for_reading() cannot be nested")
+        if not rclone_available():
+            raise RuntimeError("rclone is not installed — see https://rclone.org/install/")
+        wanted: dict[str, list[str]] = {}
+        for rel_path in rel_paths:
+            try:
+                key = self._key(self._validate_rel_path(rel_path))
+            except ValueError:
+                continue  # read_bytes() raises for it
+            wanted.setdefault(key, []).append(rel_path)
+        listed: dict[str, StoreEntry] = {}
+        for entry in self._iter_remote(prefixes=[], on_skip=None):
+            key = self._key(entry.rel_path)
+            if key in wanted:
+                listed[key] = entry
+        # A second copy can come late in the listing, so drop duplicates only now.
+        for key in self._duplicate_keys:
+            listed.pop(key, None)
+        self._listed = listed
+        try:
+            yield {rel: entry for key, entry in listed.items() for rel in wanted[key]}
+        finally:
+            self._listed = None
+
     def exists_live(self, rel_path: str) -> bool:
         return self._entry_exists(self._validate_rel_path(rel_path))
 
@@ -546,20 +583,42 @@ class RcloneCloudStore(Store):
                 raise
         return dst_norm
 
+    def _listed_entry(self, rel_path: str) -> StoreEntry | None:
+        if self._listed is None:
+            return None
+        try:
+            return self._listed.get(self._key(self._validate_rel_path(rel_path)))
+        except ValueError:
+            return None
+
     def read_bytes(
         self, rel_path: str, *, max_bytes: int = 262144, from_end: bool = False
     ) -> bytes:
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be non-negative: {max_bytes!r}")
-        self._require_available()
-        rel_norm = self._validate_rel_path(rel_path)
+        listed = self._listed_entry(rel_path)
+        if listed is None:
+            self._require_available()
+            rel_norm = self._validate_rel_path(rel_path)
+        else:
+            rel_norm = listed.rel_path
         if self.is_duplicate(rel_norm):
             raise DuplicateCloudPathError(duplicate_path_message(rel_norm))
-        entry = self._stat_path(rel_norm)
-        if entry is None or entry.get("IsDir"):
-            raise FileNotFoundError(f"file not found: {rel_path}")
+        if listed is None:
+            entry = self._stat_path(rel_norm)
+            if entry is None or entry.get("IsDir"):
+                raise FileNotFoundError(f"file not found: {rel_path}")
+            size = int(entry.get("Size", -1))
+        else:
+            size = listed.size
         if max_bytes == 0:
             return b""
+        # rclone 1.76.1 sends no byte range for the tail of such a file and downloads all of it.
+        if from_end and size < 0:
+            raise UnsupportedOperation(
+                f"cannot read the end of {rel_path!r}: its size is unknown, "
+                "so rclone would download the whole file"
+            )
         flag = "--tail" if from_end else "--head"
         proc = run_rclone_bytes(
             ["cat", flag, str(max_bytes), remote_join(self.root, rel_norm)],

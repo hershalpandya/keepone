@@ -81,6 +81,23 @@ _GROUPS = (
 )
 
 
+def keep_unfound(old: MediaMetadata, changes: Mapping[str, Any]) -> dict[str, Any]:
+    """``changes`` for a read that saw only part of a file, applied on top of ``old``.
+
+    A unit it found nothing for keeps the old values, and no version goes down.
+    """
+    kept = dict(changes)
+    for checked, units in _GROUPS:
+        if checked not in changes:
+            continue
+        kept[checked] = max(getattr(old, checked), kept[checked])
+        for unit in units:
+            if all(changes.get(name) is None for name in unit):
+                for name in unit:
+                    kept.pop(name, None)
+    return kept
+
+
 def _from_row(row: sqlite3.Row) -> MediaMetadata:
     return MediaMetadata(**{name: row[name] for name in _COLUMNS})
 

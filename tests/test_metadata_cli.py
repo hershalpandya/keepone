@@ -189,24 +189,23 @@ def test_dry_run_reads_and_writes_nothing(env, fake_rclone, monkeypatch):
     assert "local reads: 2" in out
     assert "local music reads: 1" in out
     assert "video names to classify: 1" in out
-    assert "cloud header reads: 2\n" in out
+    assert f"cloud header reads: 2 (at most {len(photo(1)) + 10} B)\n" in out
     assert "geocoding lookups: 1" in out
     assert list(env.rows()) == [weak]
     assert env.reads() == [] and calls == []
 
 
-def test_cloud_stores_are_never_asked(env, fake_rclone, monkeypatch):
+def test_a_mounted_copy_is_read_rather_than_the_cloud(env, fake_rclone, monkeypatch):
     env.drive("ssd", {"a.jpg": PARIS, "not-on-gdrive.jpg": photo(2)})
     env.cloud("gdrive", {"a.jpg": PARIS, "only.jpg": photo(1)})
     calls = record_rclone_calls(monkeypatch)
 
     out = env.run("metadata", "--local-only")
-    assert "left out by --local-only: 1" in out and "cloud header reads: 0" in out
+    assert "left out by --local-only: 1" in out and "cloud header reads: 0\n" in out
 
     # Naming the cloud store still reads the shared content from the mounted drive.
     before = len(env.reads())
-    out = env.run("metadata", "gdrive", "--refresh")
-    assert "cloud header reads: 1 (not read yet: cloud reading is not built)" in out
+    out = env.run("metadata", "gdrive", "--refresh", "--local-only")
     assert env.reads()[before:] == [str(env.root / "ssd" / "a.jpg")]
     assert set(env.rows()) == {key(PARIS), key(photo(2))}
     assert calls == []

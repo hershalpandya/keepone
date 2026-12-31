@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -264,6 +265,8 @@ def test_readonly_store_defaults_raise_unsupported_eagerly() -> None:
         s.read_bytes("a.txt")
     with pytest.raises(UnsupportedOperation):
         s.read_text("a.txt")
+    with pytest.raises(UnsupportedOperation):
+        s.listed_for_reading(["a.txt"])
     with pytest.raises(UnsupportedOperation):
         s.prune_empty_dirs(["a"])
 
@@ -798,6 +801,151 @@ def test_cloud_read_bytes_dispatches_head_vs_tail_and_skips_cat_for_zero(
     assert store.read_bytes("sample.bin", max_bytes=0, from_end=False) == b""
     assert store.read_bytes("sample.bin", max_bytes=0, from_end=True) == b""
     assert cat_calls == []
+
+
+def test_cloud_read_bytes_never_returns_more_than_max_bytes(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "sample.bin", b"0123456789")
+    fake_rclone.setattr(
+        "keepone.stores.cloud.run_rclone_bytes",
+        lambda args, *, check=True: subprocess.CompletedProcess(args, 0, b"0123456789", b""),
+    )
+    store = GenericRcloneStore(id=1, name="rc", provider="rclone", root=str(root))
+
+    assert store.read_bytes("sample.bin", max_bytes=4) == b"0123"
+    assert store.read_bytes("sample.bin", max_bytes=4, from_end=True) == b"6789"
+
+
+def test_cloud_listed_for_reading_lists_once_then_only_cats(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "a.bin", b"aaaa1111")
+    write(root, "sub/b.bin", b"bbbb2222")
+    write(root, "other.bin", b"other")
+    (root / "folder").mkdir()
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    calls = record_rclone_calls(fake_rclone)
+
+    def commands() -> list[str]:
+        out = ["stat" if "--stat" in c else c[0] for c in calls]
+        calls.clear()
+        return out
+
+    wanted = ["a.bin", "sub/b.bin", "gone.bin", "folder", "../escape.bin"]
+    with store.listed_for_reading(wanted) as entries:
+        assert sorted(entries) == ["a.bin", "sub/b.bin"]
+        assert entries["sub/b.bin"].size == 8
+        assert entries["sub/b.bin"].hashes["md5"] == hashlib.md5(b"bbbb2222").hexdigest()
+        assert entries["sub/b.bin"].mtime is not None
+        assert store.read_bytes("a.bin", max_bytes=4) == b"aaaa"
+        assert store.read_bytes("sub/b.bin", max_bytes=4, from_end=True) == b"2222"
+        assert store.read_bytes("a.bin", max_bytes=0) == b""
+        assert commands() == ["lsjson", "cat", "cat"]
+
+        # A path that was not asked for is checked as usual.
+        assert store.read_bytes("other.bin") == b"other"
+        assert commands() == ["lsjson", "stat", "cat"]
+        with pytest.raises(FileNotFoundError):
+            store.read_bytes("gone.bin")
+        with pytest.raises(RuntimeError, match="nested"), store.listed_for_reading([]):
+            pass
+        calls.clear()
+
+    assert store.read_bytes("a.bin") == b"aaaa1111"
+    assert commands() == ["lsjson", "stat", "cat"]
+
+    with pytest.raises(KeyError), store.listed_for_reading(["a.bin"]):
+        raise KeyError("caller failed")
+    calls.clear()
+    assert store.read_bytes("a.bin") == b"aaaa1111"
+    assert commands() == ["lsjson", "stat", "cat"]
+
+
+def test_cloud_listed_for_reading_leaves_out_and_remembers_duplicates(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "dup.bin", b"0123456789")
+    write(root, "clean.bin", b"abcdefghij")
+    (root / ".fake-rclone-duplicates").write_text("dup.bin\n")
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+
+    with store.listed_for_reading(["dup.bin", "clean.bin"]) as entries:
+        assert list(entries) == ["clean.bin"]
+        with pytest.raises(DuplicateCloudPathError, match="rclone dedupe"):
+            store.read_bytes("dup.bin")
+    assert store.duplicate_paths == frozenset({"dup.bin"})
+
+
+def test_cloud_listed_for_reading_follows_onedrive_case_rule(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "Photos/Holiday.jpg", b"photo")
+    store = OneDriveStore(id=1, name="od", provider="onedrive", root=str(root))
+
+    with store.listed_for_reading(["photos/HOLIDAY.JPG", "Photos/Holiday.jpg"]) as entries:
+        assert sorted(entries) == ["Photos/Holiday.jpg", "photos/HOLIDAY.JPG"]
+        assert entries["photos/HOLIDAY.JPG"].rel_path == "Photos/Holiday.jpg"
+        assert store.read_bytes("PHOTOS/holiday.jpg") == b"photo"
+
+
+def test_cloud_listed_for_reading_failure_leaves_no_state(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "cloud"
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+
+    with (
+        pytest.raises(RuntimeError, match="rclone failed"),
+        store.listed_for_reading(["a.bin"]),
+    ):
+        pytest.fail("a failed listing must not open the context")
+
+    write(root, "a.bin", b"back again")
+    calls = record_rclone_calls(fake_rclone)
+    assert store.read_bytes("a.bin") == b"back again"
+    assert [c[0] for c in calls] == ["lsjson", "lsjson", "cat"]
+    with store.listed_for_reading(["a.bin"]) as entries:
+        assert list(entries) == ["a.bin"]
+
+
+@pytest.mark.parametrize("size", ["minus one", "absent"])
+def test_cloud_read_bytes_refuses_tail_of_unknown_size(
+    tmp_path: Path, fake_rclone: pytest.MonkeyPatch, size: str
+) -> None:
+    root = tmp_path / "cloud"
+    write(root, "report.gdoc", b"0123456789")
+    if size == "minus one":
+        fake_rclone.setenv("FAKE_RCLONE_GDOCS", "report.gdoc")
+    else:
+        fake = sys.modules["keepone_tests_fake_rclone"]
+        make = fake._make_file_entry
+
+        def make_without_size(*args: Any, **kwargs: Any) -> dict[str, object]:
+            entry = make(*args, **kwargs)
+            del entry["Size"]
+            return entry
+
+        fake_rclone.setattr(fake, "_make_file_entry", make_without_size)
+    store = GoogleDriveStore(id=1, name="gd", provider="gdrive", root=str(root))
+    calls = record_rclone_calls(fake_rclone)
+
+    def check() -> None:
+        calls.clear()
+        with pytest.raises(UnsupportedOperation, match="size is unknown"):
+            store.read_bytes("report.gdoc", max_bytes=4, from_end=True)
+        assert store.read_bytes("report.gdoc", max_bytes=0, from_end=True) == b""
+        assert [c for c in calls if c[0] == "cat"] == []
+        assert store.read_bytes("report.gdoc", max_bytes=4) == b"0123"
+
+    check()
+    with store.listed_for_reading(["report.gdoc"]) as entries:
+        assert entries["report.gdoc"].size == -1
+        check()
 
 
 def test_cloud_read_text_dir_raises_not_found_without_cat(
