@@ -20,7 +20,7 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 | ID | Requirement | Status |
 |----|-------------|--------|
 | S1 | Cover a large personal archive (e.g. decades of files) spread over external drives (**1 TB SSD**, **1 TB HDD**), **Google Drive**, and **OneDrive**. | ✅ all four can be catalogued |
-| S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe works on any type · 🟡 organising: music, films and shows need Slice 3 metadata |
+| S2 | Handle **all kinds of files**: photographs, home videos, movies, music (MP3…), documents, old programming projects, anything else. | ✅ dedupe works on any type · ✅ organising, including music, films and shows by **Media Metadata** |
 | S3 | Work with **very limited free space on a laptop** (e.g. ~30 GB free). Never require downloading everything to one place. | ✅ catalog only; cloud fingerprints read without download; uploads stream from the drive |
 | S4 | New storage may be **bought**: extra cloud storage as a "playground" and as the **final consolidated location**. | ✅ Google One 2 TB (chosen) |
 | S5 | An **always-on Linux PC** (e.g. Ubuntu) may be used as a hub as part of the setup. | 📐 start on laptop; dedicated hub optional later |
@@ -70,16 +70,16 @@ each storage device is connected), [GLOSSARY.md](../GLOSSARY.md), and
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| O1 | Reorganise the Master **by the dimension that suits each kind of data**: photos by year and event, music by artist and album, documents by school / job / topic, code by project. | 🟡 `organize`, by Tags and `[layout]`. Music artist/album and EXIF dates need Slice 3 |
+| O1 | Reorganise the Master **by the dimension that suits each kind of data**: photos by year and event, music by artist and album, documents by school / job / topic, code by project. | ✅ `organize`, by Tags and `[layout]`; `keepone metadata` supplies capture dates and music artist/album |
 | O2 | The task is too large to do by hand: the tool must **scan everything and suggest** an organisation and tags. | ✅ `tags suggest` reads **Known Paths** (current and historical folder names) across *all copies* of each file |
 | O3 | The owner confirms suggestions as **rules** (a simple text file), which the tool applies everywhere. | ✅ `rules.toml` |
-| O4 | **Tags** on every file: year, location, job, school, event, person(s), plus any facet the owner invents, so the Master is **searchable** (`find person:Mom year:2014`). | 🟡 `tags`, `find`. Kind, date and `found-on` are automatic; the rest comes from rules or by hand. GPS location needs Slice 3 |
+| O4 | **Tags** on every file: year, location, job, school, event, person(s), plus any facet the owner invents, so the Master is **searchable** (`find person:Mom year:2014`). | ✅ `tags`, `find`. Kind, date and `found-on` are automatic; camera, GPS location, music and video facets come from `keepone metadata` with the optional ExifTool 12.38+, mutagen, guessit and reverse_geocoder; the rest from rules or by hand |
 | O5 | Tags must be **independent of any operating system** and must **not change when files are moved or renamed**. | ✅ keyed by Content Key; `tags export` writes a portable `tags.jsonl` carrying Tags and **Known Paths** (you choose where; it is not copied into the Library for you) |
 | O6 | A file can be organised in **one** folder but found in **many** ways, through tags. | ✅ |
 | O7 | Organising is reviewable and undoable, like clean-up (plan CSV, journal, undo); moves inside the cloud happen on the provider's side (no re-upload). | ✅ `organize plan/apply/undo`; **Known Paths** keep re-runs idempotent |
 | O8 | Files the rules cannot place go to a **review folder**, never to a guessed location. | ✅ `_Review/` |
 | O9 | Photo tags also readable by photo apps (Lightroom, digiKam, darktable, Immich), without rewriting the original files. | 📐 Slice 4 writes XMP Sidecars. Existing Sidecars already move with their photo |
-| O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | 📐 Slice 3 · ❌ Immich/Paperless out of scope |
+| O10 | Optionally use automatic recognition: dates and GPS from photos (ExifTool). Immich and Paperless-ngx are **out of scope**. | ✅ `keepone metadata`, with the optional ExifTool for dates and GPS and reverse_geocoder for place names · ❌ Immich/Paperless out of scope |
 
 ## 6. Software and project
 

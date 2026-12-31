@@ -685,8 +685,8 @@ def test_real_rclone_reads_a_photo_and_a_movie(env, real_remote):
     assert rows == {key(picture): "Pocket 1", key(movie): "Pocket 2"}
 
 
-# This needs both programs. CI's real-tool jobs have only one each and fail on a skip, so the
-# test carries neither marker: it runs where both happen to be installed.
+# This needs both programs. CI's real-rclone job installs ExifTool too and fails on a skip.
+@pytest.mark.real_rclone
 @pytest.mark.skipif(
     shutil.which("rclone") is None or shutil.which("exiftool") is None,
     reason="needs both rclone and exiftool",

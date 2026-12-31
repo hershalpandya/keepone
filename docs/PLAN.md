@@ -9,17 +9,17 @@ Documents: **[REQUIREMENTS.md](REQUIREMENTS.md)** (final list, with status) ·
 
 ## 0. Current status and next steps (December 2026)
 
-**Built and tested:** Slices 0, 1, 2, 2.1, 2.2 and 2.3 (code and automated local-remote `rclone`
+**Built and tested:** Slices 0, 1, 2, 2.1, 2.2, 2.3 and 3 (code and automated local-remote `rclone`
 verification), on top of v0.2. That covers cataloguing, duplicate reports, clean-up with Quarantine,
 consolidation (including cloud empty directories in **Atomic Folders**), whole-unit protection,
-restore, Tags, **Known Paths**, `find`, and organising with undo. [USAGE.md](USAGE.md) explains
+restore, Tags, **Known Paths**, **Media Metadata**, `find`, and organising with undo. [USAGE.md](USAGE.md) explains
 every command.
 
 **Not yet tried on real Google Drive or OneDrive.** Automated cloud tests run against
 `tests/fake_rclone.py` and a pinned `rclone` binary using a local-folder remote. Live Google Drive
 and OneDrive OAuth smoke testing remains for the owner before any real data.
 
-**Not built:** Slices 3 to 5.
+**Not built:** Slices 4 and 5. Slice 3 still needs its `harden` pass.
 
 **Decisions:** see [REQUIREMENTS.md §7](REQUIREMENTS.md#7-decisions-resolved-december-2026).
 
@@ -36,13 +36,13 @@ and OneDrive OAuth smoke testing remains for the owner before any real data.
 
 | Slice | Status | What it delivers |
 |-------|--------|------------------|
-| **Slice 0: Store & Transfer foundation** | ✅ Shipped (#8, #9, #10) | `Store` classes, `Transfer` coordinator, `add-store`, one `scan` for drives and clouds ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)) |
-| **Slice 1: Core Tags** | ✅ Shipped (#19, #20, #21) | **Content Keys**, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
-| **Slice 2: Organiser** | ✅ Shipped (#30, #31, #33) | `organize plan/apply/undo`, `[layout]`, `[[override]]`, **Atomic Folders**, `_Review/`, **Sidecars** that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
-| **Slice 2.1: Placement memory** | ✅ Shipped (#36) | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
-| **Slice 2.2: Whole projects everywhere** | ✅ Shipped (#49, #50, #51, #52, #53) | Copies **Atomic Folders** and **Sidecar** pairs whole in `consolidate`, refuses colliding `name (2).ext` renames inside them, carries empty directories on `local -> local`, and protects them (plus hard-link aliases) in `plan`, `apply`, and cloud delete lists via shared `units.py` ([ADR-0007](adr/0007-whole-unit-protection.md)) |
-| **Slice 2.3: Real rclone** | 🟡 Code & local-remote CI shipped (#62–#67); Drive/OneDrive smoke test pending | Runs Store contract tests against a real `rclone` local-folder remote in CI; carries empty dirs inside **Atomic Folders** on cloud consolidation (`rclone mkdir`); uses a run-scoped `lsjson -R` snapshot for live cloud `organize apply`/`undo` (~1 `moveto` per file); guards duplicate cloud paths in `scan`/`verify`/`consolidate`/`organize`; handles 0-byte files and `--max-transfer` exit 8. Live Drive/OneDrive OAuth smoke test still pending ([USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist)) |
-| **Slice 3: Rich media metadata** | 📐 Designed | Dedicated resumable `keepone metadata [STORE]` populating schema v6 `media_metadata` (reconciled on hash promotion) and projected by `tags auto` into Tier 0 dates, camera, GPS `location`, music, and `video_type` (`home`/`movie`/`tv`) **Tags** plus `video.movie`/`video.tv` `[layout]` templates; core stays stdlib-only with direct `exiftool` subprocess, optional `keepone[organize]` (`mutagen`, `guessit`) and `keepone[geo]` (`reverse_geocoder`), and bounded in-memory cloud header/tail reads via `Store.read_bytes()` (`rclone cat --head`/`--tail`, ≤512 KB) ([ADR-0008](adr/0008-optional-content-keyed-media-metadata.md)) |
+| **Slice 0: Store & Transfer foundation** | ✅ Shipped | `Store` classes, `Transfer` coordinator, `add-store`, one `scan` for drives and clouds ([ADR-0001](adr/0001-rclone-backed-cloud-stores.md), [ADR-0002](adr/0002-store-and-transfer-separation.md)) |
+| **Slice 1: Core Tags** | ✅ Shipped | **Content Keys**, `tags` commands, `find`, `rules.toml`, `tags.jsonl` ([ADR-0003](adr/0003-content-keyed-external-tags.md), [ADR-0004](adr/0004-unified-rules-toml.md)) |
+| **Slice 2: Organiser** | ✅ Shipped | `organize plan/apply/undo`, `[layout]`, `[[override]]`, **Atomic Folders**, `_Review/`, **Sidecars** that move with their photo ([ADR-0005](adr/0005-file-granular-organize-moves.md)) |
+| **Slice 2.1: Placement memory** | ✅ Shipped | Content-keyed **Known Paths** in schema v5 (`known_paths`), keeping placement memory across `tags auto`, `organize plan`, `tags suggest`, `find`, `tags show`, and `tags.jsonl` export/import ([ADR-0006](adr/0006-content-keyed-known-paths.md)) |
+| **Slice 2.2: Whole projects everywhere** | ✅ Shipped | Copies **Atomic Folders** and **Sidecar** pairs whole in `consolidate`, refuses colliding `name (2).ext` renames inside them, carries empty directories on `local -> local`, and protects them (plus hard-link aliases) in `plan`, `apply`, and cloud delete lists via shared `units.py` ([ADR-0007](adr/0007-whole-unit-protection.md)) |
+| **Slice 2.3: Real rclone** | 🟡 Code & local-remote CI shipped; Drive/OneDrive smoke test pending | Runs Store contract tests against a real `rclone` local-folder remote in CI; carries empty dirs inside **Atomic Folders** on cloud consolidation (`rclone mkdir`); uses a run-scoped `lsjson -R` snapshot for live cloud `organize apply`/`undo` (~1 `moveto` per file); guards duplicate cloud paths in `scan`/`verify`/`consolidate`/`organize`; handles 0-byte files and `--max-transfer` exit 8. Live Drive/OneDrive OAuth smoke test still pending ([USAGE.md §10](USAGE.md#10-real-google-drive-smoke-test-checklist)) |
+| **Slice 3: Rich media metadata** | 🟡 Built; hardening pass pending; not tried on real Drive or OneDrive (#3 to #7) | Dedicated resumable `keepone metadata [STORE]` populating schema v6 `media_metadata` (reconciled on hash promotion) and projected by `tags auto` into Tier 0 dates, camera, GPS `location`, music, and `video_type` (`home`/`movie`/`tv`) **Tags** plus `video.movie`/`video.tv` `[layout]` templates; core stays stdlib-only with direct `exiftool` subprocess, optional `keepone[organize]` (`mutagen`, `guessit`) and `keepone[geo]` (`reverse_geocoder`), and bounded in-memory cloud header/tail reads via `Store.read_bytes()` (`rclone cat --head`/`--tail`, ≤512 KB) ([ADR-0008](adr/0008-optional-content-keyed-media-metadata.md)) |
 | **Slice 4: Photo app export** | 📐 Designed | `tags export-xmp` writes Sidecars. Moving Sidecars already works (Slice 2). First give `organize.csv` a parent column, instead of reading the photo's path out of `reason`, and extract a shared `partition_store_units` helper in `units.py` |
 | **Slice 5: Companion UI** | 📐 Designed | `keepone ui`, a local web page: Stores & Stats, Rule Studio, Review Desk, Facet Search. Not a file explorer. First open the catalog read-only for commands that only read, give clean-up and organise one shared journal module, consolidate hash-conflict detection across `catalog.py`/`matching.py`, extract a shared `content_index` module, move `transfer.py`'s content-group lookup / `ConsolidatePlan` into `matching.py`, unify `validate_rel_path`, avoid `RcloneCloudStore` imports outside `stores/`, and add a provider-owned `rclone` copy flags hook if another unhashable-doc provider is added |
 
@@ -395,12 +395,15 @@ So:
 The task is too big to tag by hand, so tags come from many places, each
 recorded with its **origin** so you can see why a file got a tag:
 
-| Facet | Automatic sources (now) | Later sources |
-|-------|-------------------------|---------------|
-| `kind` | file extension (photo, video, music, document, code, archive, software, email) | — |
-| `year`, `month` | date in the file name (`IMG_20120513`) → year in the innermost folder name (a month only from `YYYY/YYYY-MM`; skipping "Backup 2012"-style folders) → oldest file date on any copy | EXIF date via **ExifTool** |
-| `found-on` | which drive or cloud each copy was found on | — |
-| `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file | `location` from GPS via **reverse_geocoder** (offline) |
+| Facet | Automatic sources |
+|-------|-------------------|
+| `kind` | file extension (photo, video, music, document, code, archive, software, email) |
+| `year`, `month` | capture date (**ExifTool**) → date in the file name (`IMG_20120513`) → year in the innermost folder name (a month only from `YYYY/YYYY-MM`; skipping "Backup 2012"-style folders) → oldest file date on any copy. Movies and dated music use the release year |
+| `found-on` | which drive or cloud each copy was found on |
+| `camera`, `location` | photo and video **Media Metadata**; `location` from GPS via **reverse_geocoder** (offline) |
+| `artist`, `album_artist`, `album` | music tags (**mutagen**) |
+| `video_type`, `title`, `show`, `season` | video file names (**guessit**); a camera means a home video |
+| `school`, `job`, `person`, `event`, `location`, any facet you invent | **your rules file**: words matched against the folder and file names of **every copy** of the file |
 
 The trick that makes this work at multi-decade scale: **every copy contributes.**
 The same photo may be `Camera Roll/IMG_1234.jpg` on OneDrive (says nothing) and
@@ -453,7 +456,7 @@ flowchart LR
     end
     Copies --> AUTO["tags auto<br/>name dates · folder years ·<br/>rules · found-on · kind"]
     RULES[/"rules.toml<br/>(started from tags suggest)"/] --> AUTO
-    LATER["later: ExifTool · GPS →<br/>reverse_geocoder"] -.-> AUTO
+    MEDIA["keepone metadata<br/>ExifTool · mutagen · guessit ·<br/>reverse_geocoder"] --> AUTO
     AUTO --> T[("tags table<br/>sha256:… →<br/>year 2014 · event Paris trip 2014 ·<br/>person Mom · person Raj ·<br/>found-on hdd, ssd, onedrive")]
     USER(("You: tags add / remove")) --> T
     T --> FIND["keepone find person:Mom year:2014"]
@@ -462,7 +465,7 @@ flowchart LR
     T --> ORG["organiser templates<br/>Photos/{year}/{event}"]
 ```
 
-### Phase 6 — Organise the final library (Slice 2 built; metadata in Slice 3)
+### Phase 6 — Organise the final library (Slices 2 and 3 built)
 
 Goal: the Master ends up sorted by the dimension that suits each kind of
 data, for example photos by year, music by artist and album, documents by
@@ -474,7 +477,7 @@ school or job, and code by project.
    `<Store name>/<original path>`, then are *moved inside* the Master.
    On Google Drive a move inside the same Drive happens on Google's side
    (`rclone moveto`): nothing is re-uploaded, and it does not count
-   against the 750 GB/day limit. Live cloud `organize apply`/`undo` uses one upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file; see [USAGE.md §7](USAGE.md#7-organise-the-master) and [ADR-0005](adr/0005-file-granular-organize-moves.md)), so we can refine the rules and re-run as often as we like.
+   against the 750 GB/day limit. Live cloud `organize apply`/`undo` uses one upfront `rclone lsjson -R` snapshot (~1 `rclone moveto` per moved file; see [USAGE.md §7](USAGE.md#7-organise-the-library) and [ADR-0005](adr/0005-file-granular-organize-moves.md)), so we can refine the rules and re-run as often as we like.
 2. **Same safety pattern as cleanup.** `keepone organize plan` writes
    `organize.csv` (current path → proposed path → rule and reason). You
    review and edit it, `apply` performs the moves, and `organize undo RUN_ID` moves
@@ -492,22 +495,22 @@ school or job, and code by project.
 #### Library layout
 
 The built-in templates and what goes to `_Review/` are in
-[USAGE.md §7](USAGE.md#7-organise-the-library). Two parts of the agreed layout wait for
-Slice 3, which can recognise films and shows:
+[USAGE.md §7](USAGE.md#7-organise-the-library). Films and shows recognised by
+`keepone metadata` have their own templates:
 
 ```
 Videos/Movies/{title} ({year})/
-Videos/TV/{show}/Season {nn}/
+Videos/TV/{show}/Season {season}/
 ```
 
-Until then every video uses the `Videos/Home/` template.
+Every other video uses the `Videos/Home/` template.
 
 #### How each kind of data is recognised and placed
 
 | Kind | Detected by | Date / grouping comes from | Reuse |
 |------|-------------|----------------------------|-------|
-| Photos | extension + MIME (jpg, heic, png, raw…) | EXIF `DateTimeOriginal` → `CreateDate` → date in file name (`IMG_20120513_…`) → year in folder name → oldest mtime across copies. *Event* = original folder name unless generic (`DCIM`, `100CANON`, `Camera Roll`) | **ExifTool** (via `pyexiftool`): the reference reader that Phockup, Elodie and sortphotos all wrap |
-| Home videos | mov/mp4/avi/mts **with** camera metadata | QuickTime `CreateDate`, then same fallbacks | ExifTool |
+| Photos | extension (jpg, heic, png, raw…) | EXIF `DateTimeOriginal` → `CreateDate` → date in file name (`IMG_20120513_…`) → year in folder name → oldest mtime across copies. *Event* comes from your rules | **ExifTool**, run directly (no `pyexiftool`, [ADR-0008](adr/0008-optional-content-keyed-media-metadata.md)): the reference reader that Phockup, Elodie and sortphotos all wrap |
+| Home videos | every video not recognised as a movie or TV; camera metadata always means home | QuickTime `CreateDate`, then same fallbacks | ExifTool |
 | Movies / TV | video **without** camera metadata, name looks like a release. A movie needs a title and a year, and the year in brackets or a release marker such as `1080p`, `BluRay` or `x264`: `Birthday 2015.mp4` is a home video | title / year / season / episode parsed from the file name | **guessit** (Python) |
 | Music | mp3, m4a, flac, ogg, wma | ID3 / MP4 / Vorbis tags: album artist, album, year, track | **mutagen** for reading tags; **beets** (MusicBrainz) optionally to fix badly tagged albums before they move |
 | Documents | pdf, doc(x), xls(x), ppt(x), txt, pages… | **your rules** (below) + original folder names + oldest mtime | — |
@@ -550,23 +553,25 @@ of copies. So:
 
 #### Where the metadata is read
 
-*Planned for Slice 3.*
+*Built in Slice 3.*
 
-* **Local drives:** in the same pass that computes the fingerprints, so the
-  drive is read only once. ExifTool's batch mode gives about one process
-  per folder, not one per file.
-* **Cloud-only files:** only the first ~256 KB is fetched with
-  `rclone cat --head 262144` and given to ExifTool. EXIF sits at the start
-  of JPEG/HEIC files. For MP4/MOV whose metadata is at the end, fall back to
-  `--tail`. No full downloads.
+* **A separate command,** `keepone metadata`, reads it. It is not part of `scan` or `hash`,
+  and it can be stopped and run again.
+* **Local drives:** a mounted copy is always preferred. One long-running ExifTool process
+  serves many files.
+* **Cloud-only files:** only the first 256 KB (`rclone cat --head`) and, when that can help,
+  up to 256 KB from the end (`--tail`, for example MP4/MOV) are fetched, held in memory and
+  given to ExifTool or mutagen. No full downloads.
 
 ```mermaid
 flowchart LR
-    CAT[("catalog<br/>files + hashes")] --> META["metadata pass<br/>ExifTool · mutagen · guessit<br/>(local read or rclone cat --head)"]
-    META --> MT[("media table<br/>per SHA-256: date, camera,<br/>artist, album, title…")]
-    RULES[/"rules.toml<br/>school · job · topics"/] --> ORG
-    MT --> ORG["organize plan<br/>type → template → rules →<br/>_Review fallback"]
-    CAT --> ORG
+    CAT[("catalog<br/>files + hashes")] --> META["keepone metadata<br/>ExifTool · mutagen · guessit ·<br/>reverse_geocoder<br/>(local read or rclone cat)"]
+    META --> MT[("media_metadata table<br/>per Content Key: date, camera,<br/>artist, album, title…")]
+    RULES[/"rules.toml<br/>school · job · topics"/] --> AUTO
+    MT --> AUTO["tags auto"]
+    AUTO --> T[("Tags")]
+    T --> ORG["organize plan<br/>override → template →<br/>_Review fallback"]
+    RULES --> ORG
     ORG --> CSV[/"organize.csv<br/>old → new · rule · reason"/]
     CSV --> YOU(("You review"))
     YOU --> APPLY["organize apply<br/>rclone moveto (server-side)<br/>never overwrite · journal"]
@@ -627,9 +632,10 @@ and write code only for the glue none of them provide.
 | `sqlite3` (stdlib) | **Use** for the catalog: one file, zero setup, robust. (DuckDB considered; unnecessary at this scale.) |
 | `pytest` | **Use** for tests (dev dependency). |
 | `send2trash` | Not used: our same-drive quarantine is journaled and supports `undo`. |
-| `exiftool` + `pyexiftool` | **Slice 3**: photo/video dates and camera metadata (the reference tool; Phockup/Elodie/sortphotos wrap it). |
-| `mutagen` | **Slice 3**: music tags (artist, album, year, track). Pure Python. |
-| `guessit` | **Slice 3**: movie/TV title, year, season and episode from file names. |
+| `exiftool` | **Use** (optional program, run directly; `pyexiftool` is not used): photo/video dates, camera and GPS (the reference tool; Phockup/Elodie/sortphotos wrap it). |
+| `mutagen` | **Use** (`keepone[organize]`): music tags (artist, album, year, track). Pure Python. |
+| `guessit` | **Use** (`keepone[organize]`): movie/TV title, year, season and episode from file names. |
+| `reverse_geocoder` | **Use** (`keepone[geo]`): nearest city from GPS, offline. |
 | `beets` | Optional, before organising: fix bad music tags via MusicBrainz. |
 | `imagehash`, `osxphotos` | Later: similar-photo report; exporting an Apple Photos library with its albums. |
 | Existing PyPI "dupe finder" packages (dup-file-finder, fscatalog, hoardy, dedrive…) | Small/young projects, local-only or single-cloud; none matches across local + Google + OneDrive with a safety journal. |
