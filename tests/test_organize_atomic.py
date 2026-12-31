@@ -179,6 +179,13 @@ def test_outermost_marker_wins_for_nested_repos_and_bundles(tmp_path: Path) -> N
         _add_file(cat, "master", "old/outer_bundle/inner/.keepone-bundle", sha256=None)
         _add_file(cat, "master", "old/outer_bundle/inner/file.dat", sha256=None)
 
+        # A file tagged as a movie still belongs to its bundle
+        _add_file(cat, "master", "old/outer_bundle/heat.mkv", sha256="m1")
+        _put_tag(cat, "sha256:m1", "kind", "video")
+        _put_tag(cat, "sha256:m1", "video_type", "movie")
+        _put_tag(cat, "sha256:m1", "title", "Heat")
+        _put_tag(cat, "sha256:m1", "year", "1995")
+
         # Same directory with both .keepone-bundle and code marker -> bundle wins
         _add_file(cat, "master", "old/hybrid/.keepone-bundle", sha256=None)
         _add_file(cat, "master", "old/hybrid/Makefile", sha256=None)
@@ -202,6 +209,7 @@ def test_outermost_marker_wins_for_nested_repos_and_bundles(tmp_path: Path) -> N
             "old/outer_bundle/.keepone-bundle",
             "old/outer_bundle/inner/.keepone-bundle",
             "old/outer_bundle/inner/file.dat",
+            "old/outer_bundle/heat.mkv",
         ):
             inner = rel.removeprefix("old/outer_bundle/")
             assert by_src[rel].dst_path == f"Bundles/outer_bundle/{inner}"
