@@ -16,8 +16,9 @@ from dataclasses import dataclass, field
 from . import matching
 from .catalog import HASH_COLUMNS, Catalog, KnownPath
 from .matching import Member
+from .metadata import get_metadata, merge_metadata, save_metadata
 
-SINGLE_VALUED_FACETS = frozenset({"kind", "year", "month"})
+SINGLE_VALUED_FACETS = frozenset({"kind", "year", "month", "camera"})
 ORIGIN_RANK: dict[str, int] = {"auto": 1, "rule": 2, "manual": 3}
 
 
@@ -172,12 +173,15 @@ def _merge_known_path_mtime(a: float | None, b: float | None) -> float | None:
 
 
 def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> int:
-    """Promote stale/weaker Content Keys in ``tags`` and ``known_paths`` to their canonical key.
+    """Promote stale/weaker Content Keys to their canonical key.
+
+    Covers ``tags``, ``known_paths`` and ``media_metadata``.
 
     Collisions in ``tags`` on ``(facet, value_norm)`` are merged deterministically
     by origin precedence (``manual > rule > auto``), breaking same-origin ties by
     newer ``updated_at``. Collisions in ``known_paths`` on ``(store_name, rel_path)``
-    preserve the oldest non-null ``mtime`` and earliest ``first_seen_at``. Conflict
+    preserve the oldest non-null ``mtime`` and earliest ``first_seen_at``. Media
+    Metadata rows are combined by ``metadata.merge_metadata``. Conflict
     groups are skipped. Returns the number of distinct stale keys migrated.
     """
     idx = _index if _index is not None else _build_content_index(catalog)
@@ -195,7 +199,14 @@ def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> 
         for old_key in kp_keys
         if old_key in idx.alias_to_canonical and idx.alias_to_canonical[old_key] != old_key
     ]
-    if not stale_tag_pairs and not stale_kp_pairs:
+    stale_meta_pairs = [
+        (old_key, idx.alias_to_canonical[old_key])
+        for (old_key,) in catalog.db.execute(
+            "SELECT content_key FROM media_metadata ORDER BY content_key"
+        )
+        if old_key in idx.alias_to_canonical and idx.alias_to_canonical[old_key] != old_key
+    ]
+    if not stale_tag_pairs and not stale_kp_pairs and not stale_meta_pairs:
         return 0
 
     for old_key, new_key in stale_tag_pairs:
@@ -253,10 +264,14 @@ def reconcile_keys(catalog: Catalog, *, _index: _ContentIndex | None = None) -> 
             )
         catalog.db.execute("DELETE FROM known_paths WHERE content_key = ?", (old_key,))
 
+    for old_key, new_key in stale_meta_pairs:
+        stale = get_metadata(catalog, old_key)
+        assert stale is not None
+        save_metadata(catalog, merge_metadata(get_metadata(catalog, new_key), stale, new_key))
+        catalog.db.execute("DELETE FROM media_metadata WHERE content_key = ?", (old_key,))
+
     catalog.commit()
-    migrated = {old_key for old_key, _ in stale_tag_pairs} | {
-        old_key for old_key, _ in stale_kp_pairs
-    }
+    migrated = {old for old, _ in [*stale_tag_pairs, *stale_kp_pairs, *stale_meta_pairs]}
     return len(migrated)
 
 

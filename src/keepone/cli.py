@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sqlite3
@@ -15,6 +16,16 @@ from . import __version__
 from .catalog import Catalog, default_catalog_path, normalize_known_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
+from .metadata_exiftool import MIN_EXIFTOOL, ExifToolStatus, find_exiftool
+from .metadata_extract import (
+    MetadataPlan,
+    ReadStats,
+    geocode,
+    plan_metadata,
+    read_local,
+    rows_to_geocode,
+)
+from .metadata_geo import GeocoderError, geocoder_problem
 from .organize import (
     build_organize_plan,
     read_organize_plan,
@@ -39,6 +50,7 @@ from .tags import (
     export_tags,
     find_items,
     import_tags,
+    reconcile_keys,
     remove_tags,
     render_suggested_rules,
     show_tags,
@@ -174,6 +186,97 @@ def cmd_hash(args) -> int:
             echo("  (only files whose size matches another file; use --all before consolidating)")
         for e in st.errors[:20]:
             echo(f"  error: {e}")
+    return 0
+
+
+def _print_extractors(exiftool: ExifToolStatus, geo_problem: str | None) -> None:
+    echo("Extractors:")
+    state = f"ready ({exiftool.version})" if exiftool.usable else f"unavailable: {exiftool.problem}"
+    echo(f"  exiftool          {_safe_inline(state)}")
+    for name in ("mutagen", "guessit"):
+        found = "installed" if importlib.util.find_spec(name) else "not installed"
+        echo(f"  {name:<17} {found}, not used yet")
+    state = "ready" if geo_problem is None else f"unavailable: {geo_problem}"
+    echo(f"  reverse_geocoder  {state}")
+
+
+def _print_metadata_plan(plan: MetadataPlan, *, dry_run: bool) -> None:
+    echo("Photos and videos:")
+    echo(f"  local reads: {len(plan.local):,}")
+    note = "" if dry_run or not plan.cloud else " (not read yet: cloud reading is not built)"
+    echo(f"  cloud header reads: {plan.cloud:,}{note}")
+    echo(f"  already inspected: {plan.inspected:,}")
+    for label, count in (
+        ("on unplugged drives only", plan.unplugged),
+        ("cloud only, left out by --local-only", plan.cloud_left_out),
+        ("empty (0-byte) files", plan.empty),
+        ("hash-conflict groups", plan.conflicts),
+        ("unhashed cloud files (the provider gave no hash)", plan.unhashed_cloud),
+    ):
+        if count:
+            echo(f"  skipped, {label}: {count:,}")
+    for store, count in sorted(plan.unhashed.items()):
+        echo(
+            f"  skipped, unhashed files: {count:,}"
+            f" (run 'keepone hash {_safe_inline(store)} --all')"
+        )
+
+
+def cmd_metadata(args) -> int:
+    with _catalog(args) as c:
+        if args.store is not None:
+            c.store(args.store)  # validate before anything is written
+        exiftool = find_exiftool()
+        geo_problem = geocoder_problem()
+        if not args.dry_run:
+            reconcile_keys(c)
+        plan = plan_metadata(c, args.store, refresh=args.refresh, local_only=args.local_only)
+        if args.dry_run:
+            _print_extractors(exiftool, geo_problem)
+        _print_metadata_plan(plan, dry_run=args.dry_run)
+        if args.dry_run:
+            waiting = len(rows_to_geocode(c, plan, refresh=args.refresh))
+            echo(f"  geocoding lookups: {waiting:,} (cached coordinates; new reads may add more)")
+            echo("Dry run: no media file was opened and nothing was saved.")
+            return 0
+
+        if plan.local and not exiftool.usable:
+            need = ".".join(str(part) for part in MIN_EXIFTOOL)
+            echo(
+                f"Nothing inspected: {_safe_inline(str(exiftool.problem))}."
+                f" Install ExifTool {need}+ (https://exiftool.org) and run again."
+            )
+        elif plan.local:
+            assert exiftool.path is not None
+            stats = ReadStats()
+            try:
+                read_local(
+                    c,
+                    plan,
+                    exiftool.path,
+                    stats,
+                    progress=lambda i, n: echo(f"  … {i:,}/{n:,} files", file=sys.stderr),
+                )
+            finally:
+                echo(f"Read {stats.read:,} file(s)")
+                for e in stats.errors[:20]:
+                    echo(f"  error: {_safe_inline(e)}")
+                if len(stats.errors) > 20:
+                    echo(f"  … and {len(stats.errors) - 20:,} more error(s)")
+
+        rows = rows_to_geocode(c, plan, refresh=args.refresh)
+        if rows and geo_problem is not None:
+            echo(
+                f"Geocoding skipped for {len(rows):,} item(s): reverse_geocoder {geo_problem}."
+                " Coordinates are cached; install 'keepone[geo]' and run again."
+            )
+            return 0
+        try:
+            looked_up = geocode(c, rows)
+        except GeocoderError as e:
+            echo(f"  error: {_safe_inline(str(e))}")
+            looked_up = 0
+        echo(f"Geocoding lookups: {looked_up:,}")
     return 0
 
 
@@ -611,6 +714,26 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("store")
     a.add_argument("--all", action="store_true", help="hash every file, not only size collisions")
     a.set_defaults(func=cmd_hash)
+
+    a = sub.add_parser(
+        "metadata",
+        help="read date, camera and place from photos and videos into the catalog (read-only)",
+        description=(
+            "Read date, camera and GPS from photos and videos with ExifTool and cache them in"
+            " the catalog. Files are never changed."
+        ),
+    )
+    a.add_argument(
+        "store",
+        nargs="?",
+        default=None,
+        metavar="STORE",
+        help="only content with a copy on this store (it may be read from another mounted store)",
+    )
+    a.add_argument("--dry-run", action="store_true", help="show what would be read; open no media file and save nothing")
+    a.add_argument("--refresh", action="store_true", help="inspect again content already inspected")
+    a.add_argument("--local-only", action="store_true", help="leave out content with no mounted local copy but a cloud copy")
+    a.set_defaults(func=cmd_metadata)
 
     a = sub.add_parser("report", help="summary of stores and duplicates")
     a.add_argument("--top", type=int, default=20)

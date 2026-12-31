@@ -1,23 +1,26 @@
 """Automatic tagging using built-in heuristics and ``rules.toml``.
 
-Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``, and
-``found-on``) and user-defined ``rule`` tags from ``[tags.<facet>]`` in
-``rules.toml`` for every non-empty hashed content group in the catalog while
-respecting ``manual > rule > auto`` precedence and ``removed`` tombstones.
+Derives deterministic ``auto`` tags (``kind``, ``year``, ``month``,
+``found-on``, and ``camera`` and ``location`` from cached Media Metadata) and
+user-defined ``rule`` tags from ``[tags.<facet>]`` in ``rules.toml`` for every
+non-empty hashed content group in the catalog while respecting
+``manual > rule > auto`` precedence and ``removed`` tombstones.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 
 from .catalog import Catalog, KnownPath
 from .matching import Member
+from .metadata import MediaMetadata, metadata_by_key
 from .tags import (
     SINGLE_VALUED_FACETS,
     _build_content_index,
@@ -28,6 +31,7 @@ from .tags_rules import default_rules_path, load_rules
 from .units import PHOTO_EXTS, VIDEO_EXTS
 
 _MIN_YEAR = 1970
+_METADATA_FACETS = frozenset({"year", "month", "camera", "location"})
 
 _EXT_TO_KIND: dict[str, str] = {}
 for _kind, _exts in (
@@ -121,6 +125,15 @@ def classify_kind(filename: str) -> str:
     return _EXT_TO_KIND.get(ext, "other")
 
 
+def classify_content_kind(paths: Iterable[str]) -> str:
+    """Return the ``kind`` of the first path that has one, else ``"other"``."""
+    for path in paths:
+        kind = classify_kind(PurePosixPath(path).name)
+        if kind != "other":
+            return kind
+    return "other"
+
+
 def _is_backup_folder(segment: str) -> bool:
     lowered = segment.lower()
     if any(phrase in lowered for phrase in _BACKUP_PHRASES):
@@ -202,9 +215,11 @@ def extract_date(
     *,
     current_year: int | None = None,
     known_paths: Sequence[KnownPath] = (),
+    taken: tuple[int, int | None] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Derive ``(year, month)`` across copies and Known Paths using strict 3-tier precedence.
+    """Derive ``(year, month)`` across copies and Known Paths using strict 4-tier precedence.
 
+    0. ``taken``, the cached capture ``(year, month)``; its month is never filled from below
     1. Filename date (``YYYY[-_.]MM[-_.]DD``, ``YYYYMMDD``, or ``YYYY[-_.]MM``)
     2. Innermost non-backup folder: ``YYYY/YYYY-MM``, else a 4-digit year (no month guessed)
     3. Oldest UTC ``mtime`` across copies and Known Paths
@@ -213,6 +228,12 @@ def extract_date(
     """
     ref_year = current_year if current_year is not None else datetime.now(UTC).year
     max_year = ref_year + 1
+
+    # Tier 0: capture date read from the content itself
+    if taken is not None and _MIN_YEAR <= taken[0] <= max_year:
+        year, month = taken
+        return f"{year:04d}", f"{month:02d}" if month is not None else None
+
     paths = _union_paths(members, known_paths)
 
     # Tier 1: filename date
@@ -248,6 +269,57 @@ def extract_date(
     return None, None
 
 
+def _imported_metadata_tags(
+    rows: Sequence[sqlite3.Row], meta: MediaMetadata | None
+) -> list[sqlite3.Row]:
+    """Active ``auto`` date, camera and location rows that were read in another Catalog.
+
+    Only Media Metadata gives an ``auto`` camera or location, so on content that was
+    never inspected here they came from an import, and the date with them.
+    """
+    if meta is not None and meta.exif_checked:
+        return []
+    found = [
+        r
+        for r in rows
+        if r["origin"] == "auto" and r["status"] == "active" and r["facet"] in _METADATA_FACETS
+    ]
+    return found if any(r["facet"] in ("camera", "location") for r in found) else []
+
+
+def _settle_imported(
+    rows: Sequence[sqlite3.Row],
+    *,
+    computed: tuple[str | None, str | None],
+    own: tuple[str | None, str | None],
+) -> dict[tuple[str, str], str]:
+    """Keep the imported values, but only one for a single-valued facet.
+
+    A date this Catalog would not derive itself was read from the content and wins. Next
+    is ``computed``, then ``own``, which is derived without the imported Known Paths.
+    The newest value settles a tie.
+    """
+    guess_rank = {
+        (facet, value): rank
+        for rank, date_tags in ((2, own), (1, computed))
+        for facet, value in zip(("year", "month"), date_tags, strict=True)
+    }
+    ranked = sorted(
+        rows,
+        key=lambda r: (
+            guess_rank.get((r["facet"], r["value"]), 0), -r["updated_at"], r["value_norm"]
+        ),
+    )
+    kept: dict[tuple[str, str], str] = {}
+    settled: set[str] = set()
+    for r in ranked:
+        if r["facet"] in SINGLE_VALUED_FACETS and r["facet"] in settled:
+            continue
+        settled.add(r["facet"])
+        kept[(r["facet"], r["value_norm"])] = r["value"]
+    return kept
+
+
 def auto_tag(
     catalog: Catalog,
     *,
@@ -264,6 +336,7 @@ def auto_tag(
     idx = _build_content_index(catalog)
     reconciled = reconcile_keys(catalog, _index=idx)
     known_by_key = known_paths_by_key(catalog, _index=idx)
+    metadata = metadata_by_key(catalog, idx.alias_to_canonical, idx.conflict_keys)
 
     present_files = list(catalog.files(present_only=True))
     skipped_empty = sum(1 for r in present_files if r["size"] == 0)
@@ -287,27 +360,17 @@ def auto_tag(
         kps = known_by_key.get(ck, ())
         all_paths = _union_paths(ms, kps)
 
-        kind = "other"
-        for path in all_paths:
-            classified = classify_kind(PurePosixPath(path).name)
-            if classified != "other":
-                kind = classified
-                break
-
-        year, month = extract_date(ms, current_year=current_year, known_paths=kps)
-        found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
-
-        auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
-        if year is not None:
-            auto_desired[("year", year.casefold())] = year
-        if month is not None:
-            auto_desired[("month", month.casefold())] = month
-        for store_name in found_on:
-            auto_desired[("found-on", store_name.casefold())] = store_name
+        kind = classify_content_kind(all_paths)
 
         existing_rows = list(
             catalog.db.execute("SELECT * FROM tags WHERE content_key = ?", (ck,))
         )
+        found_on = sorted({m.store.name for m in ms} | {kp.store_name for kp in kps})
+
+        auto_desired: dict[tuple[str, str], str] = {("kind", kind.casefold()): kind}
+        for store_name in found_on:
+            auto_desired[("found-on", store_name.casefold())] = store_name
+
         existing_by_key = {(r["facet"], r["value_norm"]): r for r in existing_rows}
         tombstones = {
             (r["facet"], r["value_norm"])
@@ -334,6 +397,30 @@ def auto_tag(
                         continue
                     rule_single_facets.add(facet)
                 rule_desired[key] = value
+
+        meta = metadata.get(ck)
+        taken = None
+        if meta is not None and meta.taken_year is not None:
+            taken = (meta.taken_year, meta.taken_month)
+        year, month = extract_date(ms, current_year=current_year, known_paths=kps, taken=taken)
+        projected = {"year": year, "month": month}
+        imported = _imported_metadata_tags(existing_rows, meta)
+        if imported:
+            # An earlier run may have dated this content from its own paths alone.
+            own = extract_date(ms, current_year=current_year)
+            kept = _settle_imported(imported, computed=(year, month), own=own)
+            facets = {facet for facet, _ in kept}
+            if "year" in facets | manual_single_facets | rule_single_facets:
+                projected = {}
+            else:
+                # Without a year the imported month says little: derive the whole date here.
+                kept = {key: value for key, value in kept.items() if key[0] != "month"}
+            auto_desired.update(kept)
+        elif meta is not None:
+            projected |= {"camera": meta.camera, "location": meta.location}
+        for facet, projected_value in projected.items():
+            if projected_value:
+                auto_desired[(facet, projected_value.casefold())] = projected_value
 
         # Precedence: manual > rule > auto
         desired: dict[tuple[str, str], tuple[str, str]] = {}
@@ -387,7 +474,9 @@ def auto_tag(
                 )
                 tags_pruned += 1
 
-    # Prune stale active auto/rule tags for content keys no longer active/non-empty
+    # Prune stale active auto/rule tags for content keys no longer active/non-empty.
+    # Imported metadata tags wait for content that is not hashed here yet: unlike the
+    # others, they cannot be derived again.
     managed_keys = [
         r["content_key"]
         for r in catalog.db.execute(
@@ -396,13 +485,23 @@ def auto_tag(
         )
     ]
     for ck in managed_keys:
-        if ck not in active_non_empty:
-            cur = catalog.db.execute(
-                "DELETE FROM tags WHERE content_key = ?"
-                " AND origin IN ('auto', 'rule') AND status = 'active'",
-                (ck,),
-            )
-            tags_pruned += cur.rowcount
+        if ck in active_non_empty:
+            continue
+        rows = catalog.db.execute(
+            "SELECT * FROM tags WHERE content_key = ?"
+            " AND origin IN ('auto', 'rule') AND status = 'active'",
+            (ck,),
+        ).fetchall()
+        waiting: list[sqlite3.Row] = []
+        if ck not in idx.group_members and ck not in idx.conflict_keys:
+            waiting = _imported_metadata_tags(rows, metadata.get(ck))
+        for row in rows:
+            if row not in waiting:
+                catalog.db.execute(
+                    "DELETE FROM tags WHERE content_key = ? AND facet = ? AND value_norm = ?",
+                    (ck, row["facet"], row["value_norm"]),
+                )
+                tags_pruned += 1
 
     catalog.commit()
     return AutoTagResult(

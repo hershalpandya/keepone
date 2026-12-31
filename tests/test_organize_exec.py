@@ -139,7 +139,7 @@ def test_schema_v3_to_v4_migration_preserves_quarantine_journal(tmp_path: Path) 
 
     with Catalog(db_path) as cat:
         ver = cat.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-        assert int(ver) == SCHEMA_VERSION == 5
+        assert int(ver) == SCHEMA_VERSION == 6
         cols = {r[1] for r in cat.db.execute("PRAGMA table_info(journal)")}
         assert "dest_path" in cols
 

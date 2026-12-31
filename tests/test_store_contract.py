@@ -337,9 +337,9 @@ def test_registry_and_catalog_schema(catalog: Catalog, tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="unknown provider"):
         catalog.add_store("bad", str(tmp_path / "bad"), provider="dropbox")
 
-    # schema v5 uses stores table, store_id column, tags table, and known_paths table
+    # schema v6 uses stores table, store_id column, tags table, and known_paths table
     ver = catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-    assert ver == "5"
+    assert ver == "6"
     tables = {
         r[0] for r in catalog.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }

@@ -70,12 +70,12 @@ CREATE TABLE tags (
 """
 
 
-def test_new_catalog_initializes_schema_v5_with_known_paths(tmp_path: Path) -> None:
+def test_new_catalog_initializes_schema_v6_with_known_paths(tmp_path: Path) -> None:
     db_path = tmp_path / "catalog.db"
     with Catalog(db_path) as catalog:
-        assert SCHEMA_VERSION == 5
+        assert SCHEMA_VERSION == 6
         ver = catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-        assert ver == "5"
+        assert ver == "6"
         tables = {
             r["name"]
             for r in catalog.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -168,7 +168,7 @@ def test_schema_v4_to_v5_migration_backfills_files_and_journal(tmp_path: Path) -
     conn.close()
 
     with Catalog(db_path) as catalog:
-        assert catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "5"
+        assert catalog.db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "6"
         got = catalog.get_known_paths()
         assert got == [
             KnownPath("md5:md5_b", "gdrive", "Backup/b.pdf", 400.0, 900.0),

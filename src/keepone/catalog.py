@@ -22,7 +22,7 @@ from .stores.registry import KNOWN_PROVIDERS, LOCAL_PROVIDERS, create_store
 if TYPE_CHECKING:
     from .stores.base import Store
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -103,6 +103,33 @@ CREATE TABLE IF NOT EXISTS known_paths (
     PRIMARY KEY (content_key, store_name, rel_path)
 );
 CREATE INDEX IF NOT EXISTS ix_known_paths_store_path ON known_paths(store_name, rel_path);
+
+CREATE TABLE IF NOT EXISTS media_metadata (
+    content_key   TEXT PRIMARY KEY,
+    taken_year    INTEGER,
+    taken_month   INTEGER,
+    taken_at      TEXT,             -- 'YYYY-MM-DDTHH:MM:SS', wall clock as written, no zone
+    camera        TEXT,
+    gps_lat       REAL,
+    gps_lon       REAL,
+    location      TEXT,
+    artist        TEXT,
+    album_artist  TEXT,
+    album         TEXT,
+    music_year    INTEGER,
+    track         INTEGER,
+    video_type    TEXT,
+    title         TEXT,
+    show          TEXT,
+    season        INTEGER,
+    episode       INTEGER,
+    release_year  INTEGER,
+    exif_checked  INTEGER NOT NULL DEFAULT 0,   -- extractor version; 0 = never
+    audio_checked INTEGER NOT NULL DEFAULT 0,
+    video_checked INTEGER NOT NULL DEFAULT 0,
+    geo_checked   INTEGER NOT NULL DEFAULT 0,
+    updated_at    REAL NOT NULL
+);
 """
 
 HASH_COLUMNS = ("sha256", "md5", "sha1", "quickxor")

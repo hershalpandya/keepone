@@ -17,6 +17,7 @@ Repository = "https://github.com/hershalpandya/keepone"
 Issues = "https://github.com/hershalpandya/keepone/issues"
 
 [project.optional-dependencies]
+geo = ["reverse_geocoder>=1.5.1"]
 dev = [
     "pytest>=8",
     "quickxorhash>=1.0.5",
@@ -36,6 +37,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "real_rclone: tests requiring a real rclone binary on PATH (run in CI)",
+    "real_exiftool: tests requiring a real exiftool binary on PATH (run in CI)",
 ]
 
 [tool.ruff]
