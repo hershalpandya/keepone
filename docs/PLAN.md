@@ -508,7 +508,7 @@ Until then every video uses the `Videos/Home/` template.
 |------|-------------|----------------------------|-------|
 | Photos | extension + MIME (jpg, heic, png, raw…) | EXIF `DateTimeOriginal` → `CreateDate` → date in file name (`IMG_20120513_…`) → year in folder name → oldest mtime across copies. *Event* = original folder name unless generic (`DCIM`, `100CANON`, `Camera Roll`) | **ExifTool** (via `pyexiftool`): the reference reader that Phockup, Elodie and sortphotos all wrap |
 | Home videos | mov/mp4/avi/mts **with** camera metadata | QuickTime `CreateDate`, then same fallbacks | ExifTool |
-| Movies / TV | video **without** camera metadata, name looks like a release | title / year / season / episode parsed from the file name | **guessit** (Python) |
+| Movies / TV | video **without** camera metadata, name looks like a release. A movie needs a title and a year, and the year in brackets or a release marker such as `1080p`, `BluRay` or `x264`: `Birthday 2015.mp4` is a home video | title / year / season / episode parsed from the file name | **guessit** (Python) |
 | Music | mp3, m4a, flac, ogg, wma | ID3 / MP4 / Vorbis tags: album artist, album, year, track | **mutagen** for reading tags; **beets** (MusicBrainz) optionally to fix badly tagged albums before they move |
 | Documents | pdf, doc(x), xls(x), ppt(x), txt, pages… | **your rules** (below) + original folder names + oldest mtime | — |
 | Code projects | a folder containing `.git`, `setup.py`, `package.json`, `*.sln`, `pom.xml`, `Makefile`… | protected as one unit across `consolidate`, `plan`, `apply`, cloud delete lists, and `organize` ([ADR-0007](adr/0007-whole-unit-protection.md)) | — |

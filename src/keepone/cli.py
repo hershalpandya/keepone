@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import re
 import sqlite3
@@ -16,16 +15,20 @@ from . import __version__
 from .catalog import Catalog, default_catalog_path, normalize_known_path
 from .executor import apply_plan, export_cloud_deletes, purge_run, undo_run
 from .matching import find_groups
+from .metadata_audio import AudioLibraryError, audio_problem
 from .metadata_exiftool import MIN_EXIFTOOL, ExifToolStatus, find_exiftool
 from .metadata_extract import (
     MetadataPlan,
     ReadStats,
+    classify_names,
     geocode,
     plan_metadata,
     read_local,
+    read_music,
     rows_to_geocode,
 )
 from .metadata_geo import GeocoderError, geocoder_problem
+from .metadata_video import VideoLibraryError, video_problem
 from .organize import (
     build_organize_plan,
     read_organize_plan,
@@ -193,16 +196,20 @@ def _print_extractors(exiftool: ExifToolStatus, geo_problem: str | None) -> None
     echo("Extractors:")
     state = f"ready ({exiftool.version})" if exiftool.usable else f"unavailable: {exiftool.problem}"
     echo(f"  exiftool          {_safe_inline(state)}")
-    for name in ("mutagen", "guessit"):
-        found = "installed" if importlib.util.find_spec(name) else "not installed"
-        echo(f"  {name:<17} {found}, not used yet")
-    state = "ready" if geo_problem is None else f"unavailable: {geo_problem}"
-    echo(f"  reverse_geocoder  {state}")
+    for name, problem in (
+        ("mutagen", audio_problem()),
+        ("guessit", video_problem()),
+        ("reverse_geocoder", geo_problem),
+    ):
+        state = "ready" if problem is None else f"unavailable: {problem}"
+        echo(f"  {name:<17} {state}")
 
 
 def _print_metadata_plan(plan: MetadataPlan, *, dry_run: bool) -> None:
-    echo("Photos and videos:")
+    echo("Photos, videos and music:")
     echo(f"  local reads: {len(plan.local):,}")
+    echo(f"  local music reads: {len(plan.music):,}")
+    echo(f"  video names to classify: {len(plan.names):,}")
     note = "" if dry_run or not plan.cloud else " (not read yet: cloud reading is not built)"
     echo(f"  cloud header reads: {plan.cloud:,}{note}")
     echo(f"  already inspected: {plan.inspected:,}")
@@ -220,6 +227,76 @@ def _print_metadata_plan(plan: MetadataPlan, *, dry_run: bool) -> None:
             f"  skipped, unhashed files: {count:,}"
             f" (run 'keepone hash {_safe_inline(store)} --all')"
         )
+
+
+def _progress(done: int, total: int) -> None:
+    echo(f"  … {done:,}/{total:,} files", file=sys.stderr)
+
+
+def _print_read_errors(stats: ReadStats) -> None:
+    for e in stats.errors[:20]:
+        echo(f"  error: {_safe_inline(e)}")
+    if len(stats.errors) > 20:
+        echo(f"  … and {len(stats.errors) - 20:,} more error(s)")
+
+
+def _print_skipped_extra(what: str, count: int, package: str, problem: str) -> None:
+    echo(
+        f"{what} skipped for {count:,} item(s): {package} {problem};"
+        " install 'keepone[organize]' and run again."
+    )
+
+
+def _inspect_photos_and_videos(c: Catalog, plan: MetadataPlan, exiftool: ExifToolStatus) -> None:
+    if not plan.local:
+        return
+    if not exiftool.usable:
+        need = ".".join(str(part) for part in MIN_EXIFTOOL)
+        echo(
+            f"Photos and videos not inspected: {_safe_inline(str(exiftool.problem))}."
+            f" Install ExifTool {need}+ (https://exiftool.org) and run again."
+        )
+        return
+    assert exiftool.path is not None
+    stats = ReadStats()
+    try:
+        read_local(c, plan, exiftool.path, stats, progress=_progress)
+    finally:
+        echo(f"Read {stats.read:,} file(s)")
+        _print_read_errors(stats)
+
+
+def _inspect_music(c: Catalog, plan: MetadataPlan) -> None:
+    if not plan.music:
+        return
+    problem = audio_problem()
+    if problem is not None:
+        _print_skipped_extra("Music tags", len(plan.music), "mutagen", problem)
+        return
+    stats = ReadStats()
+    try:
+        read_music(c, plan, stats, progress=_progress)
+    except AudioLibraryError as e:
+        echo(f"  error: {_safe_inline(str(e))}")
+    finally:
+        echo(f"Read tags of {stats.read:,} music file(s)")
+        _print_read_errors(stats)
+
+
+def _inspect_video_names(c: Catalog, plan: MetadataPlan) -> None:
+    if not plan.names:
+        return
+    problem = video_problem()
+    if problem is not None:
+        _print_skipped_extra("Video names", len(plan.names), "guessit", problem)
+        return
+    stats = ReadStats()
+    try:
+        classify_names(c, plan, stats)
+    except VideoLibraryError as e:
+        echo(f"  error: {_safe_inline(str(e))}")
+    finally:
+        echo(f"Classified {stats.read:,} video name(s)")
 
 
 def cmd_metadata(args) -> int:
@@ -240,29 +317,10 @@ def cmd_metadata(args) -> int:
             echo("Dry run: no media file was opened and nothing was saved.")
             return 0
 
-        if plan.local and not exiftool.usable:
-            need = ".".join(str(part) for part in MIN_EXIFTOOL)
-            echo(
-                f"Nothing inspected: {_safe_inline(str(exiftool.problem))}."
-                f" Install ExifTool {need}+ (https://exiftool.org) and run again."
-            )
-        elif plan.local:
-            assert exiftool.path is not None
-            stats = ReadStats()
-            try:
-                read_local(
-                    c,
-                    plan,
-                    exiftool.path,
-                    stats,
-                    progress=lambda i, n: echo(f"  … {i:,}/{n:,} files", file=sys.stderr),
-                )
-            finally:
-                echo(f"Read {stats.read:,} file(s)")
-                for e in stats.errors[:20]:
-                    echo(f"  error: {_safe_inline(e)}")
-                if len(stats.errors) > 20:
-                    echo(f"  … and {len(stats.errors) - 20:,} more error(s)")
+        # Names last: they look at the camera that the ExifTool reads found.
+        _inspect_photos_and_videos(c, plan, exiftool)
+        _inspect_music(c, plan)
+        _inspect_video_names(c, plan)
 
         rows = rows_to_geocode(c, plan, refresh=args.refresh)
         if rows and geo_problem is not None:
@@ -717,10 +775,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser(
         "metadata",
-        help="read date, camera and place from photos and videos into the catalog (read-only)",
+        help="read facts about photos, videos and music into the catalog (read-only)",
         description=(
-            "Read date, camera and GPS from photos and videos with ExifTool and cache them in"
-            " the catalog. Files are never changed."
+            "Read date, camera and GPS from photos and videos with ExifTool, music tags with"
+            " mutagen, and movie or TV details from video file names with guessit, and cache"
+            " them in the catalog. Files are never changed."
         ),
     )
     a.add_argument(

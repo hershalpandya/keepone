@@ -79,7 +79,9 @@ jobs:
       - name: Install Python and dev dependencies
         run: |
           uv venv --python "${{ matrix.python-version }}"
-          uv pip install -e ".[dev]"
+          uv pip install -e ".[dev,organize]"
+          # Their tests skip without them, so fail here rather than pass without testing.
+          .venv/bin/python -c "import guessit, mutagen"
       - name: Lint and type-check Python
         run: |
           .venv/bin/python --version
@@ -96,6 +98,7 @@ jobs:
           uv pip install --python .venv-runtime/bin/python --no-deps .
           .venv-runtime/bin/keepone --help >/dev/null
           .venv-runtime/bin/python -m keepone --help >/dev/null
+          .venv-runtime/bin/keepone --catalog "$RUNNER_TEMP/bare.db" metadata --dry-run
 
   real-rclone:
     name: Real rclone contract & probes
