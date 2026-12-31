@@ -96,9 +96,8 @@ jobs:
         run: |
           uv venv --python "${{ matrix.python-version }}" .venv-runtime
           uv pip install --python .venv-runtime/bin/python --no-deps .
-          .venv-runtime/bin/keepone --help >/dev/null
           .venv-runtime/bin/python -m keepone --help >/dev/null
-          .venv-runtime/bin/keepone --catalog "$RUNNER_TEMP/bare.db" metadata --dry-run
+          bash tests/stdlib-smoke.sh .venv-runtime/bin
 
   real-rclone:
     name: Real rclone contract & probes
@@ -128,6 +127,11 @@ jobs:
           chmod +x "$RCLONE_BIN/rclone"
           echo "$RCLONE_BIN" >> "$GITHUB_PATH"
           "$RCLONE_BIN/rclone" version
+      # One real_rclone test also reads with real ExifTool; without it the test skips and fails the job.
+      - name: Install ExifTool from Ubuntu's signed packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libimage-exiftool-perl
+          exiftool -ver
       - name: Install Python and dev dependencies
         run: |
           uv venv --python "3.13"
